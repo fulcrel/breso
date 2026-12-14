@@ -13,6 +13,7 @@ use crate::models::{
     ProjectGroup, ProxyMode, ProxyProbeResult, ProxyProfile, SessionInfo, SessionStatus,
 };
 use crate::proxy_router::{resolve_route_policy, ProxyRouterManager, RoutePolicy};
+use crate::pty_shell::has_agy_cached_conversation;
 use crate::session_manager::{SessionManager, SpawnSessionRequest};
 use crate::task_store;
 use crate::themes::{self, TerminalTheme};
@@ -693,11 +694,7 @@ impl BresoWorkspace {
         let path_str = path.to_string_lossy().to_string();
         if let Some(existing) = self.config.projects.iter().find(|p| p.path == path_str) {
             let pid = existing.id.clone();
-            self.modal = ActiveModal::NewTask {
-                project_id: pid,
-                launch_mode: LaunchMode::ContinueLast,
-            };
-            cx.notify();
+            self.open_new_task_modal(&pid, cx);
             return;
         }
         let name = path
@@ -770,6 +767,8 @@ impl BresoWorkspace {
         self.proxy_menu_open = false;
         self.external_menu_open = false;
         self.new_task_title_input.update(cx, |i, cx| i.clear(cx));
+        // Unified rule for ALL directories (new or existing):
+        // if this directory has a prior session for the chosen agent, continue it; otherwise start fresh.
         self.modal = ActiveModal::NewTask {
             project_id: project_id.to_string(),
             launch_mode: LaunchMode::ContinueLast,
@@ -860,20 +859,32 @@ impl BresoWorkspace {
             }
         };
 
+        let has_sibling_live_agy = agent.id == "agy"
+            && self.sessions.list_infos().values().any(|other| {
+                other.project_id == project.id && other.agent_id == "agy" && other.is_live
+            });
+
         let override_args = match launch_mode {
             LaunchMode::Fresh => None,
             LaunchMode::ContinueLast => {
-                if !agent.resume_args.is_empty() {
-                    Some(agent.resume_args.clone())
-                } else {
+                if agent.resume_args.is_empty() {
                     None
+                } else if agent.id == "agy" {
+                    // Unified folder-scoped rule: only pass `agy --continue` when THIS exact folder
+                    // has a cached conversation (and no sibling tab already holds it); otherwise start fresh
+                    // so `agy --continue` never falls back to another folder's idle conversation.
+                    if !has_sibling_live_agy && has_agy_cached_conversation(&project.path) {
+                        Some(agent.resume_args.clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    Some(agent.resume_args.clone())
                 }
             }
             LaunchMode::PickHistory => {
                 if !agent.pick_args.is_empty() {
                     Some(agent.pick_args.clone())
-                } else if !agent.resume_args.is_empty() {
-                    Some(agent.resume_args.clone())
                 } else {
                     None
                 }
@@ -985,18 +996,6 @@ impl BresoWorkspace {
             }
         };
 
-        let override_args = if fresh_restart || agent.resume_args.is_empty() {
-            if fresh_restart {
-                task_store::remove_snapshot(session_id);
-            }
-            None
-        } else {
-            Some(agent.resume_args.clone())
-        };
-
-        let (cols, rows) = self.terminal_view.read(cx).grid_dims();
-        let hook_endpoint = self.hook_server.as_ref().map(|h| (h.port, h.token.clone()));
-
         let target_cwd = if std::path::Path::new(&info.cwd).is_dir() {
             info.cwd.clone()
         } else {
@@ -1007,6 +1006,29 @@ impl BresoWorkspace {
                 .map(|p| p.path.clone())
                 .unwrap_or_else(|| info.cwd.clone())
         };
+
+        // Unified folder-scoped rule for `agy`: only pass `--continue` when THIS exact folder has a
+        // cached conversation and no other live `agy` tab in this project already holds it.
+        let agy_can_continue = agent.id != "agy"
+            || (has_agy_cached_conversation(&target_cwd)
+                && !self.sessions.list_infos().values().any(|other| {
+                    other.id != session_id
+                        && other.project_id == info.project_id
+                        && other.agent_id == "agy"
+                        && other.is_live
+                }));
+
+        let override_args = if fresh_restart || agent.resume_args.is_empty() || !agy_can_continue {
+            if fresh_restart {
+                task_store::remove_snapshot(session_id);
+            }
+            None
+        } else {
+            Some(agent.resume_args.clone())
+        };
+
+        let (cols, rows) = self.terminal_view.read(cx).grid_dims();
+        let hook_endpoint = self.hook_server.as_ref().map(|h| (h.port, h.token.clone()));
 
         let req = SpawnSessionRequest {
             session_id: session_id.to_string(),

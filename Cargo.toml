@@ -7,7 +7,6 @@ description = "Lightweight, zero-telemetry native GPU desktop workspace for CLI 
 authors = ["Breso Contributors"]
 license = "MIT"
 repository = "https://github.com/fulcrel/breso"
-homepage = "https://github.com/fulcrel/breso"
 keywords = ["terminal", "ai", "coding-agent", "gpui", "proxy"]
 categories = ["development-tools", "command-line-utilities"]
 

@@ -90,6 +90,131 @@ pub fn write_session_hook_args(
 /// Creates a non-invasive temporary ZDOTDIR that loads the user's real zsh startup files
 /// first, restores ZDOTDIR, and THEN applies Breso's proxy mode and optional agent launch.
 /// This guarantees `~/.zshrc` never clobbers explicit Direct or Custom proxy switches.
+/// Checks `agy`'s non-auth per-directory last-conversation cache (`~/.gemini/antigravity-cli/cache/last_conversations.json`)
+/// so Breso can implement a unified "resume this folder if it has history, otherwise start fresh" policy
+/// without triggering `agy --continue`'s global fallback to another folder's idle conversation.
+/// Never reads any auth/oauth/token/settings file.
+pub fn has_agy_cached_conversation(cwd: &str) -> bool {
+    let Some(home) = dirs::home_dir() else {
+        return false;
+    };
+    let cache_path = home
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("cache")
+        .join("last_conversations.json");
+    let Ok(raw) = fs::read_to_string(&cache_path) else {
+        return false;
+    };
+    agy_cache_json_contains_cwd(&raw, cwd)
+}
+
+pub fn agy_cache_json_contains_cwd(raw_json: &str, cwd: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json) else {
+        return false;
+    };
+    let targets = normalized_cwd_candidates(cwd);
+    if targets.is_empty() {
+        return false;
+    }
+    json_value_matches_cwd(&val, &targets)
+}
+
+fn normalized_cwd_candidates(cwd: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_path = |p: &str| {
+        let trimmed = p.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            return;
+        }
+        let plain = trimmed.to_string();
+        if !out.contains(&plain) {
+            out.push(plain.clone());
+        }
+        let file_uri = format!("file://{trimmed}");
+        if !out.contains(&file_uri) {
+            out.push(file_uri);
+        }
+        let dash_slug: String = trimmed
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        if !out.contains(&dash_slug) {
+            out.push(dash_slug);
+        }
+        let under_slug: String = trimmed
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        if !out.contains(&under_slug) {
+            out.push(under_slug.clone());
+        }
+        let file_under = format!("file_{}", under_slug.trim_start_matches('_'));
+        if !out.contains(&file_under) {
+            out.push(file_under);
+        }
+    };
+    push_path(cwd);
+    if let Ok(canon) = fs::canonicalize(cwd) {
+        push_path(&canon.to_string_lossy());
+    }
+    out
+}
+
+fn normalize_candidate_entry(raw: &str) -> String {
+    let decoded = percent_encoding::percent_decode_str(raw.trim()).decode_utf8_lossy();
+    let s = decoded.trim();
+    if let Some(rest) = s.strip_prefix("file://localhost") {
+        rest.trim_end_matches('/').to_string()
+    } else if let Some(rest) = s.strip_prefix("file://") {
+        rest.trim_end_matches('/').to_string()
+    } else {
+        s.trim_end_matches('/').to_string()
+    }
+}
+
+fn matches_any_target(candidate: &str, targets: &[String]) -> bool {
+    let norm = normalize_candidate_entry(candidate);
+    if norm.is_empty() {
+        return false;
+    }
+    targets
+        .iter()
+        .any(|t| t == &norm || normalize_candidate_entry(t) == norm)
+}
+
+fn is_non_empty_json_entry(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Null => false,
+        serde_json::Value::String(s) => !s.trim().is_empty(),
+        serde_json::Value::Array(a) => !a.is_empty(),
+        serde_json::Value::Object(m) => !m.is_empty(),
+        serde_json::Value::Bool(b) => *b,
+        serde_json::Value::Number(_) => true,
+    }
+}
+
+fn json_value_matches_cwd(val: &serde_json::Value, targets: &[String]) -> bool {
+    match val {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                if matches_any_target(k, targets) && is_non_empty_json_entry(v) {
+                    return true;
+                }
+                if json_value_matches_cwd(v, targets) {
+                    return true;
+                }
+            }
+            false
+        }
+        serde_json::Value::Array(items) => items
+            .iter()
+            .any(|item| json_value_matches_cwd(item, targets)),
+        serde_json::Value::String(s) => matches_any_target(s, targets),
+        _ => false,
+    }
+}
+
 pub fn create_zsh_wrapper(p: &ZshWrapperParams<'_>) -> Result<PathBuf, String> {
     let dir = std::env::temp_dir().join(format!(
         "breso-zdot-{}-{}-{}",
@@ -562,5 +687,43 @@ mod tests {
         let agy_pos = zshrc.find("agy '--continue'").unwrap();
         assert!(source_pos < cd_pos && cd_pos < agy_pos);
         let _ = fs::remove_dir_all(&zdot);
+    }
+
+    #[test]
+    fn matches_agy_cached_conversation_strictly_by_exact_folder() {
+        let flat_map = r#"{
+            "/Users/dev/code/site": "3c200c49-9d8b-41ba-9505-285f15fbda63",
+            "file:///Users/dev/code/my%20app": "11111111-2222-3333-4444-555555555555"
+        }"#;
+        assert!(agy_cache_json_contains_cwd(
+            flat_map,
+            "/Users/dev/code/site"
+        ));
+        assert!(agy_cache_json_contains_cwd(
+            flat_map,
+            "/Users/dev/code/site/"
+        ));
+        assert!(agy_cache_json_contains_cwd(
+            flat_map,
+            "/Users/dev/code/my app"
+        ));
+        // Parent or sibling folder must NEVER falsely match a child folder's conversation
+        assert!(!agy_cache_json_contains_cwd(flat_map, "/Users/dev/code"));
+        assert!(!agy_cache_json_contains_cwd(
+            flat_map,
+            "/Users/dev/code/healthy"
+        ));
+        assert!(!agy_cache_json_contains_cwd(
+            flat_map,
+            "/Users/dev/code/site-v2"
+        ));
+
+        let nested = r#"{
+            "workspaces": [
+                {"workspaceDir": "/Users/dev/code/alpha", "conversationId": "aaa"}
+            ]
+        }"#;
+        assert!(agy_cache_json_contains_cwd(nested, "/Users/dev/code/alpha"));
+        assert!(!agy_cache_json_contains_cwd(nested, "/Users/dev/code/beta"));
     }
 }

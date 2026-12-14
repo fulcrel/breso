@@ -2,6 +2,7 @@ use crate::artifacts::{
     open_path_in_system, reveal_in_finder, ChangeKind, DiffLineKind, FileDiffPreview, FilePreview,
 };
 use crate::models::{ExternalTerminalKind, LaunchMode, ProxyMode, SessionStatus};
+use crate::pty_shell::has_agy_cached_conversation;
 use crate::themes;
 use crate::ui::workspace::{
     external_kind_label, ActiveModal, BresoWorkspace, QuickSwitchItem, SettingsTab,
@@ -70,13 +71,13 @@ impl BresoWorkspace {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let project_name = self
-            .config
-            .projects
-            .iter()
-            .find(|p| p.id == project_id)
+        let project_opt = self.config.projects.iter().find(|p| p.id == project_id);
+        let project_name = project_opt
             .map(|p| p.name.clone())
             .unwrap_or_else(|| "Project".to_string());
+        let project_path = project_opt.map(|p| p.path.clone()).unwrap_or_default();
+        let agy_has_folder_history =
+            !project_path.is_empty() && has_agy_cached_conversation(&project_path);
 
         let mut installed = Vec::new();
         let mut missing = Vec::new();
@@ -151,7 +152,7 @@ impl BresoWorkspace {
                     .items_center()
                     .gap_1p5()
                     .child(mode_pill(
-                        "Continue Last",
+                        "Continue or New",
                         launch_mode == LaunchMode::ContinueLast,
                         cx.listener(move |this, _, _w, cx| {
                             this.modal = ActiveModal::NewTask {
@@ -212,9 +213,19 @@ impl BresoWorkspace {
             let cmd_preview = if agent.command.is_empty() {
                 "Interactive zsh".to_string()
             } else if launch_mode == LaunchMode::ContinueLast && !agent.resume_args.is_empty() {
-                format!("{} (continue in folder)", agent.command)
+                if agent.id == "agy" {
+                    if agy_has_folder_history {
+                        "agy --continue (resume folder)".to_string()
+                    } else {
+                        "agy (no folder history · new)".to_string()
+                    }
+                } else {
+                    format!("{} (continue or new)", agent.command)
+                }
             } else if launch_mode == LaunchMode::PickHistory && !agent.pick_args.is_empty() {
-                format!("{} (pick history)", agent.command)
+                format!("{} {}", agent.command, agent.pick_args.join(" "))
+            } else if launch_mode == LaunchMode::PickHistory {
+                format!("{} (fresh · use /resume inside)", agent.command)
             } else {
                 format!("{} (new in folder)", agent.command)
             };
