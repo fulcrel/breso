@@ -1,14 +1,24 @@
 use crate::models::{
-    default_agent_presets, default_no_proxy_rules, default_sidebar_density, AppConfig,
-    ProjectGroup, ProjectLayoutPatch,
+    default_agent_presets, default_no_proxy_rules, default_sidebar_density, AgentHookKind,
+    AppConfig, CURRENT_CONFIG_SCHEMA_VERSION,
 };
-use std::collections::{HashMap, HashSet};
+use crate::platform;
+use std::collections::HashSet;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+static LAST_RECOVERY_NOTICE: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn take_last_recovery_notice() -> Option<String> {
+    LAST_RECOVERY_NOTICE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+}
 
 pub fn config_file_path() -> Result<PathBuf, String> {
-    let base = dirs::home_dir().ok_or_else(|| "Unable to locate home directory".to_string())?;
-    Ok(base.join(".config").join("breso").join("config.json"))
+    Ok(platform::config_root_dir().join("config.json"))
 }
 
 pub fn load_config() -> AppConfig {
@@ -32,13 +42,26 @@ pub fn load_config() -> AppConfig {
     cfg
 }
 
-pub fn backup_corrupt_file(path: &std::path::Path, reason: &str) {
+pub fn backup_corrupt_file(path: &Path, reason: &str) {
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let backup = path.with_extension(format!("json.corrupt.{ts}"));
     let _ = fs::copy(path, &backup);
+    let notice = format!(
+        "Recovered {} (backup saved to {})",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.json"),
+        backup
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("backup")
+    );
+    *LAST_RECOVERY_NOTICE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(notice);
     eprintln!(
         "[Breso] Failed to parse {}: {reason}. Backed up to {}",
         path.display(),
@@ -49,53 +72,53 @@ pub fn backup_corrupt_file(path: &std::path::Path, reason: &str) {
 pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
     let path = config_file_path()?;
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Failed to create config dir: {e}"))?;
-        restrict_dir_permissions(parent);
+        platform::ensure_private_dir(parent)?;
     }
 
     let tmp_path = path.with_extension(format!("json.tmp.{}", uuid::Uuid::new_v4()));
     let serialized = serde_json::to_string_pretty(cfg)
         .map_err(|e| format!("Failed to serialize config: {e}"))?;
-    fs::write(&tmp_path, serialized).map_err(|e| format!("Failed to write temp config: {e}"))?;
-    restrict_file_permissions(&tmp_path);
-    fs::rename(&tmp_path, &path).map_err(|e| {
+    platform::write_private_file(&tmp_path, serialized.as_bytes())?;
+    platform::atomic_rename_with_retry(&tmp_path, &path).inspect_err(|_| {
         let _ = fs::remove_file(&tmp_path);
-        format!("Failed to persist config: {e}")
     })?;
     Ok(())
 }
 
-#[cfg(unix)]
-pub fn restrict_dir_permissions(path: &std::path::Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
-}
-
-#[cfg(not(unix))]
-pub fn restrict_dir_permissions(_path: &std::path::Path) {}
-
-#[cfg(unix)]
-pub fn restrict_file_permissions(path: &std::path::Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-}
-
-#[cfg(not(unix))]
-pub fn restrict_file_permissions(_path: &std::path::Path) {}
-
 pub fn ensure_defaults(cfg: &mut AppConfig) {
+    cfg.schema_version = CURRENT_CONFIG_SCHEMA_VERSION;
+
     if cfg.agents.is_empty() {
         cfg.agents = default_agent_presets();
     } else {
+        // Backfill missing metadata on builtin agents WITHOUT overwriting explicit user customizations
+        // (name, command, args, hidden, custom_env, default_proxy_mode, popularity_rank).
         for preset in default_agent_presets() {
             if let Some(existing) = cfg.agents.iter_mut().find(|a| a.id == preset.id) {
                 if existing.builtin {
-                    existing.name = preset.name;
-                    existing.popularity_rank = preset.popularity_rank;
-                    existing.resume_args = preset.resume_args;
-                    existing.pick_args = preset.pick_args;
-                    existing.install_command = preset.install_command;
-                    existing.docs_url = preset.docs_url;
+                    if existing.badge.is_none() {
+                        existing.badge = preset.badge;
+                    }
+                    if existing.accent_color.is_none() {
+                        existing.accent_color = preset.accent_color;
+                    }
+                    if existing.hook_kind == AgentHookKind::None
+                        && preset.hook_kind != AgentHookKind::None
+                    {
+                        existing.hook_kind = preset.hook_kind;
+                    }
+                    if existing.resume_args.is_empty() && !preset.resume_args.is_empty() {
+                        existing.resume_args = preset.resume_args;
+                    }
+                    if existing.pick_args.is_empty() && !preset.pick_args.is_empty() {
+                        existing.pick_args = preset.pick_args;
+                    }
+                    if existing.install_command.is_none() {
+                        existing.install_command = preset.install_command;
+                    }
+                    if existing.docs_url.is_none() {
+                        existing.docs_url = preset.docs_url;
+                    }
                 }
             } else {
                 cfg.agents.push(preset);
@@ -128,91 +151,13 @@ pub fn ensure_defaults(cfg: &mut AppConfig) {
     }
 }
 
-/// Apply sidebar ordering, group assignments, collapse flags, and density without touching
-/// unrelated config fields (proxy profiles, agents, theme, etc.).
-#[allow(dead_code)]
-pub fn apply_sidebar_layout(
-    cfg: &mut AppConfig,
-    patches: &[ProjectLayoutPatch],
-    project_groups: Vec<ProjectGroup>,
-    sidebar_density: Option<String>,
-) {
-    let mut cleaned_groups = Vec::new();
-    let mut seen_group_ids = HashSet::new();
-    for mut g in project_groups {
-        let trimmed = g.name.trim().to_string();
-        if trimmed.is_empty() || g.id.trim().is_empty() || !seen_group_ids.insert(g.id.clone()) {
-            continue;
-        }
-        g.name = trimmed;
-        cleaned_groups.push(g);
-    }
-    cfg.project_groups = cleaned_groups;
-
-    if let Some(density) = sidebar_density {
-        if density == "compact" || density == "comfortable" {
-            cfg.sidebar_density = density;
-        }
-    }
-
-    let mut existing_by_id: HashMap<String, crate::models::Project> =
-        cfg.projects.drain(..).map(|p| (p.id.clone(), p)).collect();
-
-    let mut reordered = Vec::with_capacity(existing_by_id.len());
-    for patch in patches {
-        if let Some(mut proj) = existing_by_id.remove(&patch.id) {
-            proj.collapsed = patch.collapsed;
-            proj.pinned = patch.pinned;
-            proj.group_id = if patch.pinned {
-                None
-            } else {
-                patch
-                    .group_id
-                    .as_ref()
-                    .filter(|gid| seen_group_ids.contains(*gid))
-                    .cloned()
-            };
-            reordered.push(proj);
-        }
-    }
-
-    // Preserve any project added concurrently that wasn't included in the patch
-    let mut remaining: Vec<crate::models::Project> = existing_by_id.into_values().collect();
-    remaining.sort_by_key(|p| p.created_at);
-    for mut proj in remaining {
-        if let Some(gid) = &proj.group_id {
-            if !seen_group_ids.contains(gid) {
-                proj.group_id = None;
-            }
-        }
-        reordered.push(proj);
-    }
-
-    cfg.projects = reordered;
-    ensure_defaults(cfg);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::Project;
-
-    fn sample_project(id: &str, created_at: u64) -> Project {
-        Project {
-            id: id.to_string(),
-            name: format!("proj-{id}"),
-            path: format!("/tmp/{id}"),
-            default_agent_id: None,
-            proxy_override: None,
-            created_at,
-            collapsed: false,
-            pinned: false,
-            group_id: None,
-        }
-    }
+    use crate::models::{AgentPreset, ExternalTerminalKind};
 
     #[test]
-    fn deserializes_legacy_config_without_sidebar_fields() {
+    fn deserializes_legacy_config_and_upgrades_schema_without_clobbering_user_agents() {
         let legacy = r#"{
             "projects": [{
                 "id": "p1",
@@ -221,65 +166,43 @@ mod tests {
                 "default_agent_id": "claude",
                 "proxy_override": null,
                 "created_at": 1700000000
-            }]
+            }],
+            "agents": [{
+                "id": "claude",
+                "name": "My Claude",
+                "command": "claude",
+                "args": ["--model", "opus"],
+                "hidden": true,
+                "popularity_rank": 5,
+                "builtin": true
+            }, {
+                "id": "goose",
+                "name": "Goose CLI",
+                "command": "goose",
+                "badge": "goose",
+                "builtin": false
+            }],
+            "terminal_config": {
+                "default_external": "some_future_terminal"
+            }
         }"#;
         let mut cfg: AppConfig = serde_json::from_str(legacy).expect("legacy json parses");
         ensure_defaults(&mut cfg);
+        assert_eq!(cfg.schema_version, CURRENT_CONFIG_SCHEMA_VERSION);
         assert_eq!(cfg.sidebar_density, "compact");
-        assert!(cfg.project_groups.is_empty());
-        assert!(!cfg.projects[0].collapsed);
-        assert!(cfg.projects[0].group_id.is_none());
-    }
-
-    #[test]
-    fn applies_sidebar_layout_reorders_validates_groups_and_preserves_unknown() {
-        let mut cfg = AppConfig {
-            projects: vec![
-                sample_project("p1", 10),
-                sample_project("p2", 20),
-                sample_project("p3", 30),
-            ],
-            ..Default::default()
-        };
-
-        let groups = vec![ProjectGroup {
-            id: "g-archive".to_string(),
-            name: "  Archived  ".to_string(),
-            collapsed: true,
-        }];
-        let patches = vec![
-            ProjectLayoutPatch {
-                id: "p2".to_string(),
-                collapsed: true,
-                pinned: false,
-                group_id: Some("g-archive".to_string()),
-            },
-            ProjectLayoutPatch {
-                id: "p1".to_string(),
-                collapsed: false,
-                pinned: true,
-                group_id: Some("g-archive".to_string()),
-            },
-        ];
-
-        apply_sidebar_layout(&mut cfg, &patches, groups, Some("comfortable".to_string()));
-
-        assert_eq!(cfg.sidebar_density, "comfortable");
-        assert_eq!(cfg.project_groups.len(), 1);
-        assert_eq!(cfg.project_groups[0].name, "Archived");
         assert_eq!(
-            cfg.projects
-                .iter()
-                .map(|p| p.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["p2", "p1", "p3"]
+            cfg.terminal_config.default_external,
+            ExternalTerminalKind::Custom
         );
-        assert!(cfg.projects[0].collapsed);
-        assert_eq!(cfg.projects[0].group_id.as_deref(), Some("g-archive"));
-        // Pinned project clears group_id and stays at top-level pinned area
-        assert!(cfg.projects[1].pinned);
-        assert!(cfg.projects[1].group_id.is_none());
-        // Unpatched project preserved safely at tail
-        assert_eq!(cfg.projects[2].id, "p3");
+
+        let claude = cfg.agents.iter().find(|a| a.id == "claude").unwrap();
+        assert_eq!(claude.name, "My Claude");
+        assert!(claude.hidden);
+        assert_eq!(claude.args, vec!["--model", "opus"]);
+        assert_eq!(claude.hook_kind, AgentHookKind::ClaudeSettings);
+
+        let goose: &AgentPreset = cfg.agents.iter().find(|a| a.id == "goose").unwrap();
+        assert_eq!(goose.display_badge(), "goose");
+        assert!(!goose.builtin);
     }
 }

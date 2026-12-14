@@ -1,26 +1,30 @@
 use crate::models::{
-    AgentPreset, DetectedAgent, DetectedEnvironment, ExternalTerminalKind, ProxyMode,
-    ShellProxyInfo, SystemProxyInfo,
+    AgentPreset, DetectedAgent, DetectedEnvironment, ProxyMode, ShellProxyInfo, SystemProxyInfo,
 };
+use crate::platform;
 use std::collections::HashMap;
-use std::path::Path;
-use std::process::Command;
 
 const AGENT_PROBE_SENTINEL: &str = "__BRESO_AGENT_PROBE_BEGIN__";
 
-/// Probes the user's real interactive login shell environment, macOS System Proxy,
-/// installed local terminal apps, and available agent binaries in a single login-shell call.
-/// Strict privacy boundary: never reads external CLI auth files (e.g. ~/.claude.json).
+/// Probes the user's shell environment, OS system proxy, installed external terminals,
+/// and available agent binaries.
+/// Strict privacy boundary: NEVER reads external CLI auth files and NEVER pulls
+/// unrelated user secrets (e.g. `ANTHROPIC_API_KEY`, `AWS_SECRET_ACCESS_KEY`) into Breso memory.
 pub fn probe_environment(agents: &[AgentPreset]) -> DetectedEnvironment {
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
-    let (shell_env, shell_resolved) = probe_login_shell_once(&shell, agents);
+    let shell = platform::default_shell();
+    let available_shells = platform::detect_available_shells();
+    let (shell_env, shell_resolved) = probe_shell_env_and_agents(&shell, agents);
 
     let shell_path_env = shell_env
         .get("PATH")
         .cloned()
         .or_else(|| std::env::var("PATH").ok())
         .unwrap_or_else(|| {
-            "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin".to_string()
+            if cfg!(windows) {
+                String::new()
+            } else {
+                "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin".to_string()
+            }
         });
 
     let shell_proxies = ShellProxyInfo {
@@ -30,7 +34,7 @@ pub fn probe_environment(agents: &[AgentPreset]) -> DetectedEnvironment {
         no_proxy: first_non_empty(&shell_env, &["NO_PROXY", "no_proxy"]),
     };
 
-    let system_proxy = probe_macos_system_proxy();
+    let system_proxy = platform::probe_system_proxy();
 
     let recommended_mode = if shell_proxies.has_any() {
         ProxyMode::InheritShell
@@ -40,11 +44,12 @@ pub fn probe_environment(agents: &[AgentPreset]) -> DetectedEnvironment {
         ProxyMode::InheritShell
     };
 
-    let installed_terminals = detect_installed_terminals();
+    let installed_terminals = platform::detect_installed_terminals();
     let detected_agents = resolve_detected_agents(agents, &shell, &shell_path_env, &shell_resolved);
 
     DetectedEnvironment {
         shell,
+        available_shells,
         shell_path_env,
         shell_proxies,
         system_proxy,
@@ -54,13 +59,21 @@ pub fn probe_environment(agents: &[AgentPreset]) -> DetectedEnvironment {
     }
 }
 
-/// Runs ONE interactive login shell invocation to gather both `env -0` and `whence -p`/`type -P`
-/// binary paths, cutting cold-start login-shell overhead in half for heavy `.zshrc` setups.
-fn probe_login_shell_once(
+#[cfg(unix)]
+fn probe_shell_env_and_agents(
     shell: &str,
     agents: &[AgentPreset],
 ) -> (HashMap<String, String>, HashMap<String, String>) {
-    let mut script = format!("env -0; printf '\\0{AGENT_PROBE_SENTINEL}\\n'; ");
+    // Emit ONLY PATH + the 8 proxy vars (never `env -0`) so API keys and secrets
+    // never enter Breso's process memory.
+    let mut script = String::from(
+        "for _k in PATH HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy; do \
+         eval \"_v=\\${$_k:-}\"; [ -n \"$_v\" ] && printf '%s=%s\\0' \"$_k\" \"$_v\"; done; \
+         printf '\\0",
+    );
+    script.push_str(AGENT_PROBE_SENTINEL);
+    script.push_str("\\n'; ");
+
     for agent in agents {
         let cmd = agent.command.trim();
         if cmd.is_empty()
@@ -76,7 +89,10 @@ fn probe_login_shell_once(
         ));
     }
 
-    let Ok(out) = Command::new(shell).args(["-lic", &script]).output() else {
+    let Ok(out) = platform::background_command(shell)
+        .args(["-lic", &script])
+        .output()
+    else {
         return (HashMap::new(), HashMap::new());
     };
     if !out.status.success() && out.stdout.is_empty() {
@@ -119,6 +135,33 @@ fn probe_login_shell_once(
     (env_map, agent_map)
 }
 
+#[cfg(windows)]
+fn probe_shell_env_and_agents(
+    _shell: &str,
+    _agents: &[AgentPreset],
+) -> (HashMap<String, String>, HashMap<String, String>) {
+    // On Windows, GUI apps inherit the user's system/user PATH & proxy env directly without spawning a login shell.
+    let mut env_map = HashMap::new();
+    for key in [
+        "PATH",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            if !val.trim().is_empty() {
+                env_map.insert(key.to_string(), val);
+            }
+        }
+    }
+    (env_map, HashMap::new())
+}
+
 fn first_non_empty(map: &HashMap<String, String>, keys: &[&str]) -> Option<String> {
     for k in keys {
         if let Some(val) = map.get(*k) {
@@ -131,16 +174,8 @@ fn first_non_empty(map: &HashMap<String, String>, keys: &[&str]) -> Option<Strin
     None
 }
 
-pub fn probe_macos_system_proxy() -> SystemProxyInfo {
-    let output = Command::new("/usr/sbin/scutil").arg("--proxy").output();
-    let Ok(out) = output else {
-        return SystemProxyInfo::default();
-    };
-    if !out.status.success() {
-        return SystemProxyInfo::default();
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    parse_scutil_proxy(&text)
+pub fn probe_system_proxy() -> SystemProxyInfo {
+    platform::probe_system_proxy()
 }
 
 pub fn parse_scutil_proxy(text: &str) -> SystemProxyInfo {
@@ -232,31 +267,6 @@ pub fn parse_scutil_proxy(text: &str) -> SystemProxyInfo {
     }
 }
 
-fn detect_installed_terminals() -> Vec<ExternalTerminalKind> {
-    let mut found = Vec::new();
-    let user_apps = dirs::home_dir().map(|h| h.join("Applications"));
-    let has_app = |name: &str| {
-        Path::new("/Applications").join(name).exists()
-            || user_apps
-                .as_ref()
-                .map(|d| d.join(name).exists())
-                .unwrap_or(false)
-    };
-    if has_app("iTerm.app") {
-        found.push(ExternalTerminalKind::Iterm2);
-    }
-    if Path::new("/System/Applications/Utilities/Terminal.app").exists()
-        || Path::new("/Applications/Utilities/Terminal.app").exists()
-    {
-        found.push(ExternalTerminalKind::TerminalApp);
-    }
-    if has_app("Ghostty.app") {
-        found.push(ExternalTerminalKind::Ghostty);
-    }
-    found.push(ExternalTerminalKind::Custom);
-    found
-}
-
 fn resolve_detected_agents(
     agents: &[AgentPreset],
     shell: &str,
@@ -273,7 +283,7 @@ fn resolve_detected_agents(
                     resolved_path: Some(shell.to_string()),
                 };
             }
-            let resolved = resolve_binary(&agent.command, path_env)
+            let resolved = platform::resolve_binary_in_path(&agent.command, path_env)
                 .or_else(|| shell_resolved.get(&agent.id).cloned());
             DetectedAgent {
                 id: agent.id.clone(),
@@ -282,23 +292,6 @@ fn resolve_detected_agents(
             }
         })
         .collect()
-}
-
-fn resolve_binary(bin: &str, path_env: &str) -> Option<String> {
-    let p = Path::new(bin);
-    if p.is_absolute() && p.is_file() {
-        return Some(bin.to_string());
-    }
-    for dir in path_env.split(':') {
-        if dir.is_empty() {
-            continue;
-        }
-        let candidate = Path::new(dir).join(bin);
-        if candidate.is_file() {
-            return Some(candidate.to_string_lossy().to_string());
-        }
-    }
-    None
 }
 
 #[cfg(test)]

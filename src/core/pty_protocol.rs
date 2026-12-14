@@ -501,37 +501,7 @@ pub fn extract_osc7_cwd(carry: &mut Vec<u8>, chunk: &[u8]) -> Option<String> {
 }
 
 fn parse_osc7_uri(uri: &str) -> Option<String> {
-    let trimmed = uri.trim();
-    let rest = trimmed.strip_prefix("file://")?;
-    let slash_idx = rest.find('/')?;
-    let raw_path = &rest[slash_idx..];
-    let decoded = percent_decode_path(raw_path);
-    let clean = decoded.trim_end_matches('/');
-    if clean.is_empty() {
-        Some("/".to_string())
-    } else {
-        Some(clean.to_string())
-    }
-}
-
-fn percent_decode_path(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(val) = u8::from_str_radix(hex, 16) {
-                    out.push(val);
-                    i += 3;
-                    continue;
-                }
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    crate::platform::normalize_file_uri_path(uri, cfg!(windows))
 }
 
 /// Extracts the latest OSC 0 or OSC 2 window title from terminal output bytes.
@@ -597,13 +567,26 @@ pub fn sanitize_auto_title(raw: &str) -> Option<String> {
         return None;
     }
     let lower = cleaned.to_ascii_lowercase();
-    let first_word = lower.split_whitespace().next().unwrap_or("");
+    let first_word = lower
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(".exe");
+    let is_windows_drive_path = cleaned.len() >= 3
+        && cleaned.as_bytes()[0].is_ascii_alphabetic()
+        && cleaned.as_bytes()[1] == b':'
+        && (cleaned.as_bytes()[2] == b'\\' || cleaned.as_bytes()[2] == b'/');
     if matches!(
         first_word,
         "zsh"
             | "bash"
             | "sh"
             | "fish"
+            | "pwsh"
+            | "powershell"
+            | "cmd"
+            | "conhost"
+            | "wsl"
             | "login"
             | "agy"
             | "claude"
@@ -658,6 +641,7 @@ pub fn sanitize_auto_title(raw: &str) -> Option<String> {
     ) || cleaned.starts_with('/')
         || cleaned.starts_with("~/")
         || cleaned.starts_with("..")
+        || is_windows_drive_path
         || cleaned.contains('@')
     {
         return None;

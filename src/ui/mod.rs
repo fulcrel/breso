@@ -8,7 +8,7 @@ pub mod topbar;
 pub mod workspace;
 
 use crate::themes::{self, TerminalTheme};
-use gpui::{rgba, Rgba};
+use gpui::{div, prelude::*, px, rgba, IntoElement, MouseButton, Rgba, WindowControlArea};
 
 /// Theme-aware chrome colors so sidebar/topbar/modals harmonize with any selected iTerm2 theme.
 #[derive(Clone, Copy)]
@@ -139,6 +139,102 @@ pub fn agent_badge_colors(agent_id: &str) -> (Rgba, Rgba) {
         "aider" => (rgba(0xfb7185ff), rgba(0xf43f5e24)),
         _ => (rgba(0x94a3b8ff), rgba(0x64748b26)),
     }
+}
+
+/// Resolve agent badge colors, honoring a declarative `#RRGGBB` accent hex if configured.
+pub fn agent_badge_colors_with_accent(agent_id: &str, accent_hex: Option<&str>) -> (Rgba, Rgba) {
+    if let Some(hex) = accent_hex.and_then(parse_hex_rgb) {
+        let fg = rgba((hex << 8) | 0xff);
+        let bg = rgba((hex << 8) | 0x26);
+        return (fg, bg);
+    }
+    agent_badge_colors(agent_id)
+}
+
+fn parse_hex_rgb(input: &str) -> Option<u32> {
+    let s = input.trim().trim_start_matches('#');
+    if s.len() != 6 {
+        return None;
+    }
+    u32::from_str_radix(s, 16).ok()
+}
+
+/// Native-style Minimize / Maximize / Close caption controls for Windows & Linux CSD titlebars.
+///
+/// Each button registers GPUI's `WindowControlArea` (enabling Windows 11 Snap Layouts on hover
+/// over Maximize) AND invokes the corresponding `Window` method on left-click.
+pub fn render_windows_caption_buttons() -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(2.0))
+        .pl_1p5()
+        .ml_1()
+        .border_l_1()
+        .border_color(palette::border())
+        .child(
+            div()
+                .w(px(28.0))
+                .h(px(24.0))
+                .rounded(px(4.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_size(px(11.0))
+                .text_color(palette::text_secondary())
+                .hover(|s| {
+                    s.bg(palette::surface_hover())
+                        .text_color(palette::text_primary())
+                })
+                .window_control_area(WindowControlArea::Min)
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    window.minimize_window();
+                    cx.stop_propagation();
+                })
+                .child("—"),
+        )
+        .child(
+            div()
+                .w(px(28.0))
+                .h(px(24.0))
+                .rounded(px(4.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_size(px(11.0))
+                .text_color(palette::text_secondary())
+                .hover(|s| {
+                    s.bg(palette::surface_hover())
+                        .text_color(palette::text_primary())
+                })
+                .window_control_area(WindowControlArea::Max)
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    window.zoom_window();
+                    cx.stop_propagation();
+                })
+                .child("□"),
+        )
+        .child(
+            div()
+                .w(px(28.0))
+                .h(px(24.0))
+                .rounded(px(4.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_size(px(11.0))
+                .text_color(palette::text_secondary())
+                .hover(|s| s.bg(palette::status_danger()).text_color(rgba(0xffffffff)))
+                .window_control_area(WindowControlArea::Close)
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    window.remove_window();
+                    cx.stop_propagation();
+                })
+                .child("✕"),
+        )
 }
 
 /// Semantic file-type color for file tree & changed/referenced file indicators.

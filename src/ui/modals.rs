@@ -1,16 +1,19 @@
 use crate::artifacts::{
     open_path_in_system, reveal_in_finder, ChangeKind, DiffLineKind, FileDiffPreview, FilePreview,
 };
-use crate::models::{ExternalTerminalKind, LaunchMode, ProxyMode, SessionStatus};
-use crate::pty_shell::has_agy_cached_conversation;
+use crate::models::{
+    AgentHookKind, ExternalTerminalKind, LaunchMode, ProxyMode, SessionStatus, UiLanguage,
+};
+use crate::platform;
 use crate::themes;
 use crate::ui::workspace::{
-    external_kind_label, ActiveModal, BresoWorkspace, QuickSwitchItem, SettingsTab,
+    external_kind_label, ActiveModal, BresoWorkspace, QuickSwitchItem, RemoteAgentProbeState,
+    SettingsTab,
 };
-use crate::ui::{agent_badge_colors, palette};
+use crate::ui::{agent_badge_colors_with_accent, palette};
 use gpui::{
-    div, prelude::*, px, AnyElement, ClipboardItem, Context, FontWeight, IntoElement, MouseButton,
-    Window,
+    div, prelude::*, px, AnyElement, ClipboardItem, Context, Focusable, FontWeight, IntoElement,
+    MouseButton, Pixels, Window,
 };
 
 impl BresoWorkspace {
@@ -19,35 +22,86 @@ impl BresoWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        let vp = window.viewport_size();
+        let max_w = (vp.width - px(36.0)).max(px(320.0));
+        let max_h = (vp.height - px(36.0)).max(px(260.0));
+
         let card: AnyElement = match self.modal.clone() {
             ActiveModal::None => return None,
             ActiveModal::NewTask {
                 project_id,
                 launch_mode,
+                agy_has_folder_history,
+                is_git_repo,
+                use_worktree,
             } => self
-                .render_new_task_modal(&project_id, launch_mode, window, cx)
+                .render_new_task_modal(
+                    &project_id,
+                    launch_mode,
+                    agy_has_folder_history,
+                    is_git_repo,
+                    use_worktree,
+                    max_w,
+                    max_h,
+                    window,
+                    cx,
+                )
+                .into_any_element(),
+            ActiveModal::AddSshProject {
+                editing_project_id,
+                use_tmux,
+                forward_proxy,
+                has_saved_password,
+            } => self
+                .render_add_ssh_modal(
+                    editing_project_id.as_deref(),
+                    use_tmux,
+                    forward_proxy,
+                    has_saved_password,
+                    max_w,
+                    max_h,
+                    cx,
+                )
                 .into_any_element(),
             ActiveModal::QuickSwitcher { selected_idx } => self
-                .render_quick_switcher_modal(selected_idx, window, cx)
+                .render_quick_switcher_modal(selected_idx, max_w, max_h, window, cx)
                 .into_any_element(),
             ActiveModal::Settings { tab } => self
-                .render_settings_modal(tab, window, cx)
+                .render_settings_modal(tab, max_w, max_h, window, cx)
                 .into_any_element(),
-            ActiveModal::ConfirmClose { session_id, title } => self
-                .render_confirm_close_modal(&session_id, &title, cx)
+            ActiveModal::ConfirmClose {
+                session_id,
+                title,
+                is_running,
+                worktree_path,
+                worktree_branch,
+                worktree_dirty,
+            } => self
+                .render_confirm_close_modal(
+                    &session_id,
+                    &title,
+                    is_running,
+                    worktree_path.as_deref(),
+                    worktree_branch.as_deref(),
+                    worktree_dirty,
+                    max_w,
+                    max_h,
+                    cx,
+                )
                 .into_any_element(),
             ActiveModal::FilePreview(preview) => self
-                .render_file_preview_modal(&preview, cx)
+                .render_file_preview_modal(&preview, max_w, max_h, cx)
                 .into_any_element(),
-            ActiveModal::FileDiff(diff) => {
-                self.render_file_diff_modal(&diff, cx).into_any_element()
-            }
+            ActiveModal::FileDiff(diff) => self
+                .render_file_diff_modal(&diff, max_w, max_h, cx)
+                .into_any_element(),
         };
 
         Some(
             div()
                 .absolute()
                 .inset_0()
+                .occlude()
                 .bg(palette::modal_backdrop())
                 .flex()
                 .items_center()
@@ -64,32 +118,56 @@ impl BresoWorkspace {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_new_task_modal(
         &self,
         project_id: &str,
         launch_mode: LaunchMode,
+        agy_has_folder_history: bool,
+        is_git_repo: bool,
+        use_worktree: bool,
+        max_w: Pixels,
+        max_h: Pixels,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let lang = self.config.language;
         let project_opt = self.config.projects.iter().find(|p| p.id == project_id);
         let project_name = project_opt
             .map(|p| p.name.clone())
-            .unwrap_or_else(|| "Project".to_string());
-        let project_path = project_opt.map(|p| p.path.clone()).unwrap_or_default();
-        let agy_has_folder_history =
-            !project_path.is_empty() && has_agy_cached_conversation(&project_path);
+            .unwrap_or_else(|| lang.t("Project", "项目").to_string());
+        let is_ssh_project = project_opt.is_some_and(|p| p.target.is_ssh());
+        let ssh_location = project_opt
+            .filter(|p| p.target.is_ssh())
+            .map(|p| p.target.display_location(&p.path));
+
+        let remote_probe = if is_ssh_project {
+            self.remote_agent_probes.get(project_id)
+        } else {
+            None
+        };
+        let detected_for_project = if is_ssh_project {
+            match remote_probe {
+                Some(RemoteAgentProbeState::Detected(list)) => Some(list.as_slice()),
+                _ => None,
+            }
+        } else {
+            Some(self.env.detected_agents.as_slice())
+        };
 
         let mut installed = Vec::new();
         let mut missing = Vec::new();
         for agent in &self.config.agents {
+            if agent.hidden {
+                continue;
+            }
             let avail = agent.id == "shell"
-                || self
-                    .env
-                    .detected_agents
-                    .iter()
-                    .find(|d| d.id == agent.id)
-                    .map(|d| d.available)
-                    .unwrap_or(false);
+                || detected_for_project.is_none_or(|list| {
+                    list.iter()
+                        .find(|d| d.id == agent.id)
+                        .map(|d| d.available)
+                        .unwrap_or(false)
+                });
             if avail {
                 installed.push(agent.clone());
             } else {
@@ -100,10 +178,13 @@ impl BresoWorkspace {
         let pid_m1 = project_id.to_string();
         let pid_m2 = project_id.to_string();
         let pid_m3 = project_id.to_string();
+        let pid_wt = project_id.to_string();
+        let mode_wt = launch_mode.clone();
 
         let mut card = div()
             .w(px(460.0))
-            .max_h(px(620.0))
+            .max_w(max_w)
+            .max_h(max_h.min(px(640.0)))
             .p_4()
             .rounded(px(12.0))
             .bg(palette::modal_bg())
@@ -121,10 +202,35 @@ impl BresoWorkspace {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(14.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette::text_primary())
-                            .child(format!("New Task · {project_name}")),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette::text_primary())
+                                    .child(if lang.is_zh() {
+                                        format!("新建任务 · {project_name}")
+                                    } else {
+                                        format!("New Task · {project_name}")
+                                    }),
+                            )
+                            .when_some(ssh_location, |d, loc| {
+                                d.child(
+                                    div()
+                                        .px_1p5()
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(gpui::rgba(0x06b6d422))
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(gpui::rgba(0x22d3eeff))
+                                        .max_w(px(190.0))
+                                        .truncate()
+                                        .child(format!("SSH · {loc}")),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -149,83 +255,194 @@ impl BresoWorkspace {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_1p5()
                     .child(mode_pill(
-                        "Continue or New",
+                        lang.t("Continue or New", "继续或新建"),
                         launch_mode == LaunchMode::ContinueLast,
                         cx.listener(move |this, _, _w, cx| {
                             this.modal = ActiveModal::NewTask {
                                 project_id: pid_m1.clone(),
                                 launch_mode: LaunchMode::ContinueLast,
+                                agy_has_folder_history,
+                                is_git_repo,
+                                use_worktree,
                             };
                             cx.notify();
                             cx.stop_propagation();
                         }),
                     ))
                     .child(mode_pill(
-                        "Pick History",
+                        lang.t("Pick History", "选择历史会话"),
                         launch_mode == LaunchMode::PickHistory,
                         cx.listener(move |this, _, _w, cx| {
                             this.modal = ActiveModal::NewTask {
                                 project_id: pid_m2.clone(),
                                 launch_mode: LaunchMode::PickHistory,
+                                agy_has_folder_history,
+                                is_git_repo,
+                                use_worktree,
                             };
                             cx.notify();
                             cx.stop_propagation();
                         }),
                     ))
                     .child(mode_pill(
-                        "New Session",
+                        lang.t("New Session", "全新会话"),
                         launch_mode == LaunchMode::Fresh,
                         cx.listener(move |this, _, _w, cx| {
                             this.modal = ActiveModal::NewTask {
                                 project_id: pid_m3.clone(),
                                 launch_mode: LaunchMode::Fresh,
+                                agy_has_folder_history,
+                                is_git_repo,
+                                use_worktree,
                             };
                             cx.notify();
                             cx.stop_propagation();
                         }),
-                    )),
-            );
+                    ))
+                    .when(is_git_repo && !is_ssh_project, |d| {
+                        d.child(mode_pill(
+                            if use_worktree {
+                                lang.t("✓ Isolate in Git Worktree", "✓ Git Worktree 隔离")
+                            } else {
+                                lang.t("Git Worktree: off", "Git Worktree：关")
+                            },
+                            use_worktree,
+                            cx.listener(move |this, _, _w, cx| {
+                                this.modal = ActiveModal::NewTask {
+                                    project_id: pid_wt.clone(),
+                                    launch_mode: mode_wt.clone(),
+                                    agy_has_folder_history,
+                                    is_git_repo,
+                                    use_worktree: !use_worktree,
+                                };
+                                cx.notify();
+                                cx.stop_propagation();
+                            }),
+                        ))
+                    }),
+            )
+            .when(is_git_repo && !is_ssh_project && use_worktree, |d| {
+                d.child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(palette::status_running())
+                        .child(lang.t(
+                            "Creates an isolated branch & directory under ~/.config/breso/worktrees/ so parallel agents never overwrite each other.",
+                            "将在 ~/.config/breso/worktrees/ 创建独立分支与目录，多 Agent 并行绝不互相覆盖文件。",
+                        )),
+                )
+            });
 
+        let agents_max_h = (max_h - px(185.0)).clamp(px(140.0), px(360.0));
         let mut agents_list = div()
             .id("new-task-agents-scroll")
-            .max_h(px(360.0))
+            .max_h(agents_max_h)
             .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_1p5();
 
+        let pid_rescan = project_id.to_string();
+        let installed_header_text = if is_ssh_project {
+            match remote_probe {
+                Some(RemoteAgentProbeState::Probing) => lang.t(
+                    "INSTALLED AGENTS (SCANNING REMOTE HOST…)",
+                    "已安装 AGENT（正在扫描远端主机…）",
+                ),
+                Some(RemoteAgentProbeState::Detected(_)) => lang.t(
+                    "INSTALLED AGENTS (DETECTED ON REMOTE)",
+                    "已安装 AGENT（远端主机已检测）",
+                ),
+                _ => lang.t(
+                    "REMOTE CLI AGENTS (CONNECT ONCE TO AUTO-DETECT)",
+                    "远端 CLI AGENT（首次连接后自动探测）",
+                ),
+            }
+        } else {
+            lang.t("INSTALLED AGENTS", "已安装 AGENT")
+        };
         agents_list = agents_list.child(
             div()
-                .text_size(px(10.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(palette::text_muted())
-                .child("INSTALLED AGENTS"),
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::text_muted())
+                        .child(installed_header_text),
+                )
+                .when(is_ssh_project, |d| {
+                    d.child(
+                        div()
+                            .px_1p5()
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .text_size(px(10.0))
+                            .text_color(palette::accent())
+                            .hover(|s| s.bg(palette::surface_hover()))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _w, cx| {
+                                    this.probe_remote_agents_for_project(&pid_rescan, true, cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(lang.t("↻ Re-scan", "↻ 重新扫描")),
+                    )
+                }),
         );
 
         for agent in installed {
             let pid = project_id.to_string();
             let aid = agent.id.clone();
             let mode = launch_mode.clone();
-            let (agent_fg, _) = agent_badge_colors(&agent.id);
+            let (agent_fg, _) =
+                agent_badge_colors_with_accent(&agent.id, agent.accent_color.as_deref());
             let cmd_preview = if agent.command.is_empty() {
-                "Interactive zsh".to_string()
+                if is_ssh_project {
+                    lang.t("Remote login shell", "远端登录 Shell").to_string()
+                } else if lang.is_zh() {
+                    format!("交互式 {}", platform::default_shell_short_label())
+                } else {
+                    format!("Interactive {}", platform::default_shell_short_label())
+                }
             } else if launch_mode == LaunchMode::ContinueLast && !agent.resume_args.is_empty() {
-                if agent.id == "agy" {
+                if agent.id == "agy" && !is_ssh_project {
                     if agy_has_folder_history {
-                        "agy --continue (resume folder)".to_string()
+                        lang.t(
+                            "agy --continue (resume folder)",
+                            "agy --continue（恢复当前目录会话）",
+                        )
+                        .to_string()
                     } else {
-                        "agy (no folder history · new)".to_string()
+                        lang.t(
+                            "agy (no folder history · new)",
+                            "agy（当前目录无历史 · 新建）",
+                        )
+                        .to_string()
                     }
+                } else if lang.is_zh() {
+                    format!("{}（继续或新建）", agent.command)
                 } else {
                     format!("{} (continue or new)", agent.command)
                 }
             } else if launch_mode == LaunchMode::PickHistory && !agent.pick_args.is_empty() {
                 format!("{} {}", agent.command, agent.pick_args.join(" "))
             } else if launch_mode == LaunchMode::PickHistory {
-                format!("{} (fresh · use /resume inside)", agent.command)
+                if lang.is_zh() {
+                    format!("{}（新建 · 进入后可用 /resume）", agent.command)
+                } else {
+                    format!("{} (fresh · use /resume inside)", agent.command)
+                }
+            } else if lang.is_zh() {
+                format!("{}（在当前目录新建）", agent.command)
             } else {
                 format!("{} (new in folder)", agent.command)
             };
@@ -255,6 +472,7 @@ impl BresoWorkspace {
                                 mode.clone(),
                                 Some(title),
                                 None,
+                                use_worktree,
                                 window,
                                 cx,
                             );
@@ -291,7 +509,7 @@ impl BresoWorkspace {
                     .text_size(px(10.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(palette::text_muted())
-                    .child("NOT INSTALLED"),
+                    .child(lang.t("NOT INSTALLED", "未安装")),
             );
             for agent in missing {
                 let pid = project_id.to_string();
@@ -351,13 +569,14 @@ impl BresoWorkspace {
                                                 LaunchMode::Fresh,
                                                 Some(format!("Install {agent_name}")),
                                                 Some(cmd.clone()),
+                                                false,
                                                 window,
                                                 cx,
                                             );
                                             cx.stop_propagation();
                                         }),
                                     )
-                                    .child("Install"),
+                                    .child(lang.t("Install", "安装")),
                             )
                         }),
                 );
@@ -368,16 +587,374 @@ impl BresoWorkspace {
         card
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn render_add_ssh_modal(
+        &self,
+        editing_project_id: Option<&str>,
+        use_tmux: bool,
+        forward_proxy: bool,
+        has_saved_password: bool,
+        max_w: Pixels,
+        max_h: Pixels,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let lang = self.config.language;
+        let is_editing = editing_project_id.is_some();
+        let edit_id_tmux = editing_project_id.map(str::to_string);
+        let edit_id_proxy = editing_project_id.map(str::to_string);
+
+        let mut hosts_section = div().flex().flex_wrap().gap_1p5();
+        for host in self.ssh_config_hosts.iter().take(12).cloned() {
+            let alias = host.alias.clone();
+            let sub = host.subtitle();
+            let label = if sub.is_empty() {
+                alias.clone()
+            } else {
+                format!("{alias} ({sub})")
+            };
+            hosts_section = hosts_section.child(mode_pill_owned(
+                label,
+                false,
+                cx.listener(move |this, _, window, cx| {
+                    this.ssh_host_input
+                        .update(cx, |i, cx| i.set_text(alias.clone(), cx));
+                    let fh = this.ssh_path_input.read(cx).focus_handle(cx);
+                    fh.focus(window, cx);
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            ));
+        }
+
+        let card = div()
+            .w(px(520.0))
+            .max_w(max_w)
+            .max_h(max_h)
+            .p_4()
+            .rounded(px(12.0))
+            .bg(palette::modal_bg())
+            .border_1()
+            .border_color(palette::border_strong())
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .on_mouse_down(MouseButton::Left, |_, _w, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette::text_primary())
+                                    .child(if is_editing {
+                                        lang.t("Edit Remote SSH Connection", "编辑远程 SSH 连接")
+                                    } else {
+                                        lang.t("Connect Remote SSH Project", "连接远程 SSH 项目")
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(palette::text_muted())
+                                    .child(if lang.is_zh() {
+                                        format!(
+                                            "零远端服务 · 密钥走 OpenSSH，可选密码安全存入 {}",
+                                            platform::keychain_display_name()
+                                        )
+                                    } else {
+                                        format!(
+                                            "Zero remote server · Keys via OpenSSH, optional password in {}",
+                                            platform::keychain_display_name()
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .text_size(px(12.0))
+                            .text_color(palette::text_muted())
+                            .hover(|s| s.bg(palette::surface_hover()))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.close_modal(window, cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child("✕"),
+                    ),
+            );
+
+        let body_max_h = (max_h - px(140.0)).max(px(180.0));
+        let mut form_body = div()
+            .id("add-ssh-scroll")
+            .max_h(body_max_h)
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_3();
+
+        if !is_editing && !self.ssh_config_hosts.is_empty() {
+            form_body = form_body
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::text_muted())
+                        .child(lang.t(
+                            "FROM ~/.ssh/config (CLICK TO FILL)",
+                            "来自 ~/.ssh/config（点击自动填入）",
+                        )),
+                )
+                .child(hosts_section);
+        }
+
+        form_body = form_body
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette::text_muted())
+                                    .child(lang.t(
+                                        "NAME (OPTIONAL — DEFAULTS TO FOLDER OR HOST)",
+                                        "名称（可选 — 留空默认使用目录名或主机名）",
+                                    )),
+                            )
+                            .child(self.ssh_name_input.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette::text_muted())
+                                    .child(lang.t("SSH HOST", "SSH 主机")),
+                            )
+                            .child(self.ssh_host_input.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette::text_muted())
+                                    .child(lang.t("REMOTE DIRECTORY", "远端目录")),
+                            )
+                            .child(self.ssh_path_input.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .pt_0p5()
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette::text_muted())
+                            .child(lang.t(
+                                "AUTHENTICATION (OPTIONAL — LEAVE BLANK TO USE ~/.ssh/config OR SSH-AGENT)",
+                                "认证方式（可选 — 留空默认复用 ~/.ssh/config 或 ssh-agent）",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(div().flex_1().min_w_0().child(self.ssh_identity_input.clone()))
+                            .child(mode_pill(
+                                lang.t("Browse…", "选择文件…"),
+                                false,
+                                cx.listener(|this, _, _w, cx| {
+                                    this.pick_ssh_identity_file(cx);
+                                    cx.stop_propagation();
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(div().flex_1().min_w_0().child(self.ssh_password_input.clone()))
+                            .when(has_saved_password, |d| {
+                                d.child(mode_pill(
+                                    lang.t("Clear Saved", "清除已存密码"),
+                                    false,
+                                    cx.listener(|this, _, _w, cx| {
+                                        this.clear_saved_ssh_password(cx);
+                                        cx.stop_propagation();
+                                    }),
+                                ))
+                            }),
+                    )
+                    .when(has_saved_password, |d| {
+                        d.child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(palette::status_running())
+                                .child(if lang.is_zh() {
+                                    format!(
+                                        "✓ 密码已安全保存在 {} 中（留空则保持不变）",
+                                        platform::keychain_display_name()
+                                    )
+                                } else {
+                                    format!(
+                                        "✓ Password saved securely in {} (leave blank to keep unchanged)",
+                                        platform::keychain_display_name()
+                                    )
+                                }),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1p5()
+                    .child(mode_pill(
+                        if use_tmux {
+                            lang.t("✓ tmux keep-alive (auto)", "✓ tmux 断线保活（自动）")
+                        } else {
+                            lang.t("tmux keep-alive: off", "tmux 断线保活：关")
+                        },
+                        use_tmux,
+                        cx.listener(move |this, _, _w, cx| {
+                            this.modal = ActiveModal::AddSshProject {
+                                editing_project_id: edit_id_tmux.clone(),
+                                use_tmux: !use_tmux,
+                                forward_proxy,
+                                has_saved_password,
+                            };
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    ))
+                    .child(mode_pill(
+                        if forward_proxy {
+                            lang.t("✓ Reverse proxy tunnel (-R)", "✓ 反向代理隧道 (-R)")
+                        } else {
+                            lang.t("Reverse proxy tunnel: off", "反向代理隧道：关")
+                        },
+                        forward_proxy,
+                        cx.listener(move |this, _, _w, cx| {
+                            this.modal = ActiveModal::AddSshProject {
+                                editing_project_id: edit_id_proxy.clone(),
+                                use_tmux,
+                                forward_proxy: !forward_proxy,
+                                has_saved_password,
+                            };
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    )),
+            );
+
+        card.child(form_body).child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap_2()
+                .pt_1()
+                .child(
+                    div()
+                        .px_3()
+                        .py_1p5()
+                        .rounded(px(6.0))
+                        .bg(palette::surface())
+                        .border_1()
+                        .border_color(palette::border())
+                        .cursor_pointer()
+                        .text_size(px(12.0))
+                        .text_color(palette::text_primary())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                this.close_modal(window, cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(lang.t("Cancel", "取消")),
+                )
+                .child(
+                    div()
+                        .px_3()
+                        .py_1p5()
+                        .rounded(px(6.0))
+                        .bg(palette::accent())
+                        .cursor_pointer()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::app_bg())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                this.submit_add_ssh_project(window, cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(if is_editing {
+                            lang.t("Save SSH Settings", "保存 SSH 设置")
+                        } else {
+                            lang.t("Next: Choose Agent →", "下一步：选择 Agent →")
+                        }),
+                ),
+        )
+    }
+
     fn render_quick_switcher_modal(
         &self,
         selected_idx: usize,
+        max_w: Pixels,
+        max_h: Pixels,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let lang = self.config.language;
         let items = self.quick_switcher_items();
+        let qs_max_h = (max_h - px(90.0)).clamp(px(140.0), px(360.0));
         let mut list = div()
             .id("qs-scroll")
-            .max_h(px(360.0))
+            .max_h(qs_max_h)
             .overflow_y_scroll()
             .flex()
             .flex_col()
@@ -391,7 +968,7 @@ impl BresoWorkspace {
                     .justify_center()
                     .text_size(px(12.0))
                     .text_color(palette::text_muted())
-                    .child("No matching tasks or projects"),
+                    .child(lang.t("No matching tasks or projects", "未找到匹配的任务或项目")),
             );
         } else {
             for (idx, item) in items.into_iter().enumerate() {
@@ -436,25 +1013,34 @@ impl BresoWorkspace {
                                         .items_center()
                                         .gap_2()
                                         .min_w_0()
+                                        .flex_1()
                                         .child(
-                                            div().w(px(7.0)).h(px(7.0)).rounded(px(99.0)).bg(dot),
+                                            div()
+                                                .flex_shrink_0()
+                                                .w(px(7.0))
+                                                .h(px(7.0))
+                                                .rounded(px(99.0))
+                                                .bg(dot),
                                         )
                                         .child(
                                             div()
                                                 .text_size(px(12.5))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(palette::text_primary())
+                                                .truncate()
                                                 .child(session.title.clone()),
                                         )
                                         .child(
                                             div()
                                                 .text_size(px(11.0))
                                                 .text_color(palette::text_muted())
+                                                .truncate()
                                                 .child(project_name),
                                         ),
                                 )
                                 .child(
                                     div()
+                                        .flex_shrink_0()
                                         .text_size(px(10.5))
                                         .text_color(palette::accent())
                                         .child(session.agent_name.clone()),
@@ -504,7 +1090,11 @@ impl BresoWorkspace {
                                             div()
                                                 .text_size(px(12.0))
                                                 .text_color(palette::text_primary())
-                                                .child(format!("New task in {project_name}")),
+                                                .child(if lang.is_zh() {
+                                                    format!("在 {project_name} 中新建任务")
+                                                } else {
+                                                    format!("New task in {project_name}")
+                                                }),
                                         ),
                                 )
                                 .child(
@@ -523,6 +1113,8 @@ impl BresoWorkspace {
 
         div()
             .w(px(540.0))
+            .max_w(max_w)
+            .max_h(max_h)
             .p_3()
             .rounded(px(12.0))
             .bg(palette::modal_bg())
@@ -540,10 +1132,14 @@ impl BresoWorkspace {
     fn render_settings_modal(
         &self,
         tab: SettingsTab,
+        max_w: Pixels,
+        max_h: Pixels,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let lang = self.config.language;
         let nav_rail = div()
+            .flex_shrink_0()
             .w(px(164.0))
             .h_full()
             .pr_3()
@@ -553,7 +1149,7 @@ impl BresoWorkspace {
             .flex_col()
             .gap_1()
             .child(settings_nav_item(
-                "Appearance",
+                lang.t("Appearance", "外观与语言"),
                 tab == SettingsTab::Appearance,
                 cx.listener(|this, _, _w, cx| {
                     this.modal = ActiveModal::Settings {
@@ -564,7 +1160,18 @@ impl BresoWorkspace {
                 }),
             ))
             .child(settings_nav_item(
-                "Proxy & Network",
+                lang.t("Agents", "Agent 配置"),
+                tab == SettingsTab::Agents,
+                cx.listener(|this, _, _w, cx| {
+                    this.modal = ActiveModal::Settings {
+                        tab: SettingsTab::Agents,
+                    };
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            ))
+            .child(settings_nav_item(
+                lang.t("Proxy & Network", "代理与网络"),
                 tab == SettingsTab::Proxy,
                 cx.listener(|this, _, _w, cx| {
                     this.modal = ActiveModal::Settings {
@@ -575,7 +1182,7 @@ impl BresoWorkspace {
                 }),
             ))
             .child(settings_nav_item(
-                "External Terminal",
+                lang.t("Terminal & Shell", "终端与 Shell"),
                 tab == SettingsTab::ExternalTerminal,
                 cx.listener(|this, _, _w, cx| {
                     this.modal = ActiveModal::Settings {
@@ -586,7 +1193,7 @@ impl BresoWorkspace {
                 }),
             ))
             .child(settings_nav_item(
-                "Shortcuts & About",
+                lang.t("Shortcuts & About", "快捷键与关于"),
                 tab == SettingsTab::Shortcuts,
                 cx.listener(|this, _, _w, cx| {
                     this.modal = ActiveModal::Settings {
@@ -599,6 +1206,7 @@ impl BresoWorkspace {
 
         let body: AnyElement = match tab {
             SettingsTab::Appearance => self.render_settings_appearance(cx).into_any_element(),
+            SettingsTab::Agents => self.render_settings_agents(cx).into_any_element(),
             SettingsTab::Proxy => self.render_settings_proxy(cx).into_any_element(),
             SettingsTab::ExternalTerminal => self.render_settings_external(cx).into_any_element(),
             SettingsTab::Shortcuts => self.render_settings_shortcuts().into_any_element(),
@@ -606,7 +1214,9 @@ impl BresoWorkspace {
 
         div()
             .w(px(740.0))
+            .max_w(max_w)
             .h(px(580.0))
+            .max_h(max_h)
             .p_4()
             .rounded(px(12.0))
             .bg(palette::modal_bg())
@@ -630,7 +1240,7 @@ impl BresoWorkspace {
                             .text_size(px(14.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(palette::text_primary())
-                            .child("Breso Settings"),
+                            .child(lang.t("Breso Settings", "Breso 设置")),
                     )
                     .child(
                         div()
@@ -673,21 +1283,55 @@ impl BresoWorkspace {
     }
 
     fn render_settings_appearance(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.config.language;
         let iterm_banner_text = if let Some(ref p) = self.iterm_profile {
-            format!(
-                "iTerm2 profile detected: “{}” ({} {:.0}px)",
-                p.profile_name, p.font_family, p.font_size
-            )
+            if lang.is_zh() {
+                format!(
+                    "已检测到 iTerm2 配置：“{}” ({} {:.0}px)",
+                    p.profile_name, p.font_family, p.font_size
+                )
+            } else {
+                format!(
+                    "iTerm2 profile detected: “{}” ({} {:.0}px)",
+                    p.profile_name, p.font_family, p.font_size
+                )
+            }
         } else {
-            "No local iTerm2 profile detected (using classic iTerm2 Default Dark fallback)."
-                .to_string()
+            lang.t(
+                "No local iTerm2 profile detected (using classic iTerm2 Default Dark fallback).",
+                "未检测到本机 iTerm2 配置（当前使用经典 iTerm2 默认暗色方案）。",
+            )
+            .to_string()
         };
 
+        let language_row = div()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .child(mode_pill(
+                "English (Default)",
+                lang == UiLanguage::En,
+                cx.listener(|this, _, _w, cx| {
+                    this.set_language(UiLanguage::En, cx);
+                    cx.stop_propagation();
+                }),
+            ))
+            .child(mode_pill(
+                "简体中文",
+                lang == UiLanguage::ZhCn,
+                cx.listener(|this, _, _w, cx| {
+                    this.set_language(UiLanguage::ZhCn, cx);
+                    cx.stop_propagation();
+                }),
+            ));
+
         let mut all_themes = Vec::with_capacity(themes::THEMES.len() + 1);
-        all_themes.push(themes::resolve_theme(
-            themes::MATCH_ITERM2_ID,
-            self.iterm_profile.as_ref(),
-        ));
+        if platform::IS_MACOS {
+            all_themes.push(themes::resolve_theme(
+                themes::MATCH_ITERM2_ID,
+                self.iterm_profile.as_ref(),
+            ));
+        }
         all_themes.extend_from_slice(themes::THEMES);
 
         let mut themes_grid = div().flex().flex_wrap().gap_2();
@@ -801,7 +1445,11 @@ impl BresoWorkspace {
                 }),
             ))
             .child(mode_pill_owned(
-                format!("Default ({default_sz:.0})"),
+                if lang.is_zh() {
+                    format!("默认 ({default_sz:.0})")
+                } else {
+                    format!("Default ({default_sz:.0})")
+                },
                 false,
                 cx.listener(move |this, _, _w, cx| {
                     this.set_font_size(default_sz, cx);
@@ -823,7 +1471,7 @@ impl BresoWorkspace {
                 }),
             ))
             .child(mode_pill(
-                "1.15 Balanced",
+                lang.t("1.15 Balanced", "1.15 均衡"),
                 (cur_ls - 1.15).abs() < 0.05,
                 cx.listener(|this, _, _w, cx| {
                     this.set_line_spacing(1.15, cx);
@@ -831,7 +1479,7 @@ impl BresoWorkspace {
                 }),
             ))
             .child(mode_pill(
-                "1.3 Relaxed",
+                lang.t("1.3 Relaxed", "1.3 宽松"),
                 (cur_ls - 1.3).abs() < 0.05,
                 cx.listener(|this, _, _w, cx| {
                     this.set_line_spacing(1.3, cx);
@@ -839,11 +1487,57 @@ impl BresoWorkspace {
                 }),
             ));
 
-        div()
+        let density_row = div()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .child(mode_pill(
+                lang.t("Compact", "紧凑"),
+                self.config.sidebar_density == "compact",
+                cx.listener(|this, _, _w, cx| {
+                    this.set_sidebar_density("compact", cx);
+                    cx.stop_propagation();
+                }),
+            ))
+            .child(mode_pill(
+                lang.t("Comfortable", "舒展"),
+                self.config.sidebar_density != "compact",
+                cx.listener(|this, _, _w, cx| {
+                    this.set_sidebar_density("comfortable", cx);
+                    cx.stop_propagation();
+                }),
+            ));
+
+        let zoom_hint = if lang.is_zh() {
+            format!(
+                "字号 ({}+ / {}- / {}0)",
+                platform::secondary_shortcut_prefix(),
+                platform::secondary_shortcut_prefix(),
+                platform::secondary_shortcut_prefix()
+            )
+        } else {
+            format!(
+                "FONT SIZE ({}+ / {}- / {}0)",
+                platform::secondary_shortcut_prefix(),
+                platform::secondary_shortcut_prefix(),
+                platform::secondary_shortcut_prefix()
+            )
+        };
+
+        let mut col = div()
             .flex()
             .flex_col()
             .gap_3()
             .child(
+                div()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette::text_muted())
+                    .child("LANGUAGE / 界面语言"),
+            )
+            .child(language_row);
+        if platform::IS_MACOS {
+            col = col.child(
                 div()
                     .flex()
                     .items_center()
@@ -861,7 +1555,7 @@ impl BresoWorkspace {
                             .child(iterm_banner_text),
                     )
                     .child(mode_pill(
-                        "Match iTerm2",
+                        lang.t("Match iTerm2", "跟随 iTerm2"),
                         self.config.terminal_theme == themes::MATCH_ITERM2_ID
                             && self.config.terminal_font_family.is_none()
                             && self.config.terminal_font_size.is_none(),
@@ -870,60 +1564,407 @@ impl BresoWorkspace {
                             cx.stop_propagation();
                         }),
                     )),
+            );
+        }
+
+        col.child(
+            div()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette::text_muted())
+                .child(lang.t("TERMINAL THEME", "终端主题")),
+        )
+        .child(themes_grid)
+        .child(
+            div()
+                .mt_1()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette::text_muted())
+                .child(lang.t("FONT FAMILY", "字体")),
+        )
+        .child(fonts_row)
+        .child(
+            div()
+                .mt_1()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette::text_muted())
+                .child(zoom_hint),
+        )
+        .child(size_row)
+        .child(
+            div()
+                .mt_1()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette::text_muted())
+                .child(lang.t("LINE SPACING", "行距")),
+        )
+        .child(spacing_row)
+        .child(
+            div()
+                .mt_1()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette::text_muted())
+                .child(lang.t("SIDEBAR DENSITY", "侧边栏密度")),
+        )
+        .child(density_row)
+    }
+
+    fn render_settings_agents(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.config.language;
+        let mut list = div().flex().flex_col().gap_1p5();
+        for agent in &self.config.agents {
+            let avail = agent.id == "shell"
+                || self
+                    .env
+                    .detected_agents
+                    .iter()
+                    .find(|d| d.id == agent.id)
+                    .map(|d| d.available)
+                    .unwrap_or(false);
+            let (fg, bg) = agent_badge_colors_with_accent(&agent.id, agent.accent_color.as_deref());
+            let hook_label = match agent.hook_kind {
+                AgentHookKind::ClaudeSettings => "Claude Hooks",
+                AgentHookKind::CodexNotify => "Codex Notify",
+                AgentHookKind::OscOnly => "OSC Only",
+                AgentHookKind::None | AgentHookKind::Unknown => "Process/OSC",
+            };
+            let cmd_desc = if agent.command.is_empty() {
+                format!("Interactive {}", platform::default_shell_short_label())
+            } else if agent.args.is_empty() {
+                agent.command.clone()
+            } else {
+                format!("{} {}", agent.command, agent.args.join(" "))
+            };
+            let aid_toggle = agent.id.clone();
+            let aid_delete = agent.id.clone();
+
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded(px(6.0))
+                    .bg(palette::surface())
+                    .border_1()
+                    .border_color(palette::border())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .flex_1()
+                            .child(div().w(px(7.0)).h(px(7.0)).rounded(px(99.0)).bg(if avail {
+                                palette::status_running()
+                            } else {
+                                palette::status_idle()
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(if agent.hidden {
+                                                        palette::text_muted()
+                                                    } else {
+                                                        palette::text_primary()
+                                                    })
+                                                    .child(agent.name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py(px(0.5))
+                                                    .rounded(px(4.0))
+                                                    .bg(bg)
+                                                    .text_size(px(9.5))
+                                                    .text_color(fg)
+                                                    .child(hook_label),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(palette::text_muted())
+                                            .truncate()
+                                            .child(cmd_desc),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .when(agent.id != "shell", |d| {
+                                d.child(
+                                    div()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(px(5.0))
+                                        .cursor_pointer()
+                                        .text_size(px(10.5))
+                                        .text_color(palette::text_secondary())
+                                        .hover(|s| s.bg(palette::surface_hover()))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _w, cx| {
+                                                this.toggle_agent_hidden(&aid_toggle, cx);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child(if agent.hidden {
+                                            lang.t("Show", "显示")
+                                        } else {
+                                            lang.t("Hide", "隐藏")
+                                        }),
+                                )
+                            })
+                            .when(!agent.builtin, |d| {
+                                d.child(
+                                    div()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(px(5.0))
+                                        .cursor_pointer()
+                                        .text_size(px(10.5))
+                                        .text_color(palette::status_danger())
+                                        .hover(|s| s.bg(palette::surface_hover()))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _w, cx| {
+                                                this.delete_custom_agent(&aid_delete, cx);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child(lang.t("Delete", "删除")),
+                                )
+                            }),
+                    ),
+            );
+        }
+
+        let hook_choice_label = match self.agent_hook_kind {
+            AgentHookKind::None | AgentHookKind::Unknown => lang.t(
+                "Hook Mode: None (Process/OSC)",
+                "Hook 模式：无（进程/OSC 感知）",
+            ),
+            AgentHookKind::ClaudeSettings => {
+                lang.t("Hook Mode: Claude Settings", "Hook 模式：Claude Settings")
+            }
+            AgentHookKind::CodexNotify => {
+                lang.t("Hook Mode: Codex Notify", "Hook 模式：Codex Notify")
+            }
+            AgentHookKind::OscOnly => lang.t("Hook Mode: OSC Only", "Hook 模式：仅 OSC"),
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette::text_muted())
+                            .child(lang.t(
+                                "CONFIGURED CLI AGENTS (EDITABLE IN CONFIG.JSON)",
+                                "已配置的 CLI AGENT（可在 config.json 中编辑）",
+                            )),
+                    )
+                    .child(mode_pill(
+                        lang.t("Re-scan PATH", "重新扫描 PATH"),
+                        false,
+                        cx.listener(|this, _, _w, cx| {
+                            this.reprobe_environment(cx);
+                            let msg = this.t(
+                                "Re-scanning installed CLI agents…",
+                                "正在重新扫描本机 CLI Agent…",
+                            );
+                            this.set_toast(msg, false, cx);
+                            cx.stop_propagation();
+                        }),
+                    )),
             )
+            .child(list)
             .child(
                 div()
                     .text_size(px(10.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(palette::text_muted())
-                    .child("TERMINAL THEME"),
+                    .child(lang.t(
+                        "ADD CUSTOM CLI AGENT (NO RECOMPILE NEEDED)",
+                        "添加自定义 CLI AGENT（无需重新编译）",
+                    )),
             )
-            .child(themes_grid)
             .child(
                 div()
-                    .mt_1()
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(palette::text_muted())
-                    .child("FONT FAMILY"),
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .p_2p5()
+                    .rounded(px(8.0))
+                    .bg(palette::surface())
+                    .border_1()
+                    .border_color(palette::border())
+                    .child(self.agent_name_input.clone())
+                    .child(self.agent_cmd_input.clone())
+                    .child(self.agent_args_input.clone())
+                    .child(self.agent_resume_input.clone())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .pt_1()
+                            .child(mode_pill(
+                                hook_choice_label,
+                                false,
+                                cx.listener(|this, _, _w, cx| {
+                                    this.cycle_agent_hook_kind(cx);
+                                    cx.stop_propagation();
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .px_3()
+                                    .py_1()
+                                    .rounded(px(6.0))
+                                    .bg(palette::accent())
+                                    .cursor_pointer()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette::app_bg())
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _w, cx| {
+                                            this.add_custom_agent(cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(lang.t("+ Add Agent", "+ 添加 Agent")),
+                            ),
+                    ),
             )
-            .child(fonts_row)
-            .child(
-                div()
-                    .mt_1()
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(palette::text_muted())
-                    .child("FONT SIZE (⌘+ / ⌘- / ⌘0)"),
-            )
-            .child(size_row)
-            .child(
-                div()
-                    .mt_1()
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(palette::text_muted())
-                    .child("LINE SPACING"),
-            )
-            .child(spacing_row)
     }
 
     fn render_settings_shortcuts(&self) -> impl IntoElement {
-        let rows = [
-            ("⌘P", "Quick Switcher across tasks & projects"),
-            ("⌘T", "New task in active project"),
-            ("⌘F", "Find in active terminal scrollback"),
-            ("⌘B", "Toggle left project sidebar"),
-            ("⌘\\", "Toggle right Artifacts & Files panel"),
-            ("⌘,", "Open Breso Settings"),
-            ("⌘1 – ⌘9", "Jump directly to task 1–9"),
-            ("⌘[ / ⌘]", "Previous / Next task"),
-            ("⌘+ / ⌘- / ⌘0", "Zoom / reset terminal font size"),
-            ("⌘K", "Clear terminal screen & scrollback"),
-            ("⌘W", "Close active task"),
-            ("Shift+Enter", "Soft newline inside coding agents"),
-            ("⌘+Click", "Open HTTP/HTTPS URL in default browser"),
-            ("Double-click titlebar", "Maximize / restore window"),
+        let lang = self.config.language;
+        let p = platform::primary_shortcut_prefix();
+        let s = platform::secondary_shortcut_prefix();
+        let num_shortcut = if platform::IS_MACOS {
+            "⌘1 – ⌘9".to_string()
+        } else {
+            "Alt+1 – Alt+9".to_string()
+        };
+        let attention_shortcut = if platform::IS_MACOS {
+            "⌘⇧A".to_string()
+        } else {
+            "Ctrl+Shift+A".to_string()
+        };
+        let rows: Vec<(String, &'static str)> = vec![
+            (
+                format!("{p}P"),
+                lang.t(
+                    "Quick Switcher across tasks & projects",
+                    "快速切换任意项目与任务",
+                ),
+            ),
+            (
+                attention_shortcut,
+                lang.t(
+                    "Jump to next task waiting for attention",
+                    "跳转到下一个待处理任务",
+                ),
+            ),
+            (
+                format!("{p}T"),
+                lang.t("New task in active project", "在当前项目中新建任务"),
+            ),
+            (
+                format!("{p}F"),
+                lang.t("Find in active terminal scrollback", "在当前终端历史中搜索"),
+            ),
+            (
+                format!("{p}B"),
+                lang.t("Toggle left project sidebar", "显示 / 隐藏左侧项目栏"),
+            ),
+            (
+                format!("{p}\\"),
+                lang.t(
+                    "Toggle right Changes / Links / Files panel",
+                    "显示 / 隐藏右侧变更/链接/文件面板",
+                ),
+            ),
+            (
+                if platform::IS_MACOS {
+                    "⌘⇧\\".to_string()
+                } else {
+                    "Ctrl+Shift+J".to_string()
+                },
+                lang.t(
+                    "Toggle in-task Companion Shell split",
+                    "展开 / 收起当前任务的伴随副终端",
+                ),
+            ),
+            (
+                format!("{s},"),
+                lang.t("Open Breso Settings", "打开 Breso 设置"),
+            ),
+            (
+                num_shortcut,
+                lang.t("Jump directly to visible task 1–9", "直达第 1–9 个可见任务"),
+            ),
+            (
+                format!("{p}[ / {p}]"),
+                lang.t("Previous / Next visible task", "上一个 / 下一个可见任务"),
+            ),
+            (
+                format!("{s}+ / {s}- / {s}0"),
+                lang.t(
+                    "Zoom / reset terminal font size",
+                    "放大 / 缩小 / 重置终端字号",
+                ),
+            ),
+            (
+                format!("{p}C / {p}V"),
+                lang.t("Copy / Paste in terminal", "终端内复制 / 粘贴"),
+            ),
+            (format!("{p}K"), "Clear terminal screen & scrollback"),
+            (format!("{p}W"), "Close active task"),
+            (
+                "Shift+Enter".to_string(),
+                "Soft newline inside coding agents",
+            ),
+            (
+                format!("{s}+Click"),
+                "Open HTTP/HTTPS URL in default browser",
+            ),
+            (
+                "Double-click titlebar".to_string(),
+                "Maximize / restore window",
+            ),
         ];
 
         let mut list = div().flex().flex_col().gap_1();
@@ -959,6 +2000,13 @@ impl BresoWorkspace {
             );
         }
 
+        let about_title = format!(
+            "Breso v{} · Pure Rust + {}",
+            env!("CARGO_PKG_VERSION"),
+            platform::gpu_backend_label()
+        );
+        let config_dir_str = platform::config_root_dir().display().to_string();
+
         div()
             .flex()
             .flex_col()
@@ -978,15 +2026,19 @@ impl BresoWorkspace {
                             .text_size(px(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(palette::text_primary())
-                            .child("Breso v0.1.0 · Pure Rust + GPUI Metal"),
+                            .child(about_title),
                     )
                     .child(
                         div()
                             .text_size(px(11.0))
                             .text_color(palette::text_muted())
-                            .child(
-                            "Strictly zero telemetry · Config stored locally at ~/.config/breso/",
-                        ),
+                            .child(if lang.is_zh() {
+                                format!("严格零遥测 · 配置仅保存在本地 {config_dir_str}")
+                            } else {
+                                format!(
+                                    "Strictly zero telemetry · Config stored locally at {config_dir_str}"
+                                )
+                            }),
                     ),
             )
             .child(
@@ -994,25 +2046,46 @@ impl BresoWorkspace {
                     .text_size(px(10.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(palette::text_muted())
-                    .child("KEYBOARD SHORTCUTS"),
+                    .child(lang.t("KEYBOARD SHORTCUTS", "快捷键")),
             )
             .child(list)
     }
 
     fn render_settings_proxy(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let sys_summary = if let Some(u) = self.env.system_proxy.primary_upstream() {
-            format!("Detected macOS System Proxy: {u}")
-        } else if self.env.system_proxy.pac_enabled {
-            format!(
-                "macOS PAC Auto-Proxy detected ({}). Add an explicit HTTP/SOCKS5 profile below for CLI tools.",
-                self.env
-                    .system_proxy
-                    .pac_url
-                    .as_deref()
-                    .unwrap_or("PAC URL")
-            )
+        let lang = self.config.language;
+        let os_proxy_name = if platform::IS_MACOS {
+            lang.t("macOS System Proxy", "macOS 系统代理")
+        } else if platform::IS_WINDOWS {
+            lang.t("Windows System Proxy", "Windows 系统代理")
         } else {
-            "No macOS System Proxy active (using shell environment / direct)".to_string()
+            lang.t("System Proxy", "系统代理")
+        };
+        let sys_summary = if let Some(u) = self.env.system_proxy.primary_upstream() {
+            if lang.is_zh() {
+                format!("已检测到 {os_proxy_name}：{u}")
+            } else {
+                format!("Detected {os_proxy_name}: {u}")
+            }
+        } else if self.env.system_proxy.pac_enabled {
+            let pac = self
+                .env
+                .system_proxy
+                .pac_url
+                .as_deref()
+                .unwrap_or("PAC URL");
+            if lang.is_zh() {
+                format!(
+                    "检测到 {os_proxy_name} PAC 自动代理（{pac}）。建议在下方添加显式 HTTP/SOCKS5 配置供 CLI 工具使用。"
+                )
+            } else {
+                format!(
+                    "{os_proxy_name} PAC Auto-Proxy detected ({pac}). Add an explicit HTTP/SOCKS5 profile below for CLI tools."
+                )
+            }
+        } else if lang.is_zh() {
+            format!("未检测到活跃的 {os_proxy_name}（默认跟随终端环境或直连）")
+        } else {
+            format!("No {os_proxy_name} active (using shell environment / direct)")
         };
 
         let mut profiles_list = div().flex().flex_col().gap_1p5();
@@ -1063,7 +2136,7 @@ impl BresoWorkspace {
                                     cx.stop_propagation();
                                 }),
                             )
-                            .child("Delete"),
+                            .child(lang.t("Delete", "删除")),
                     ),
             );
         }
@@ -1102,7 +2175,9 @@ impl BresoWorkspace {
                                 .child(if r.reachable {
                                     format!("OK · {} ms", r.latency_ms.unwrap_or(0))
                                 } else {
-                                    r.error.clone().unwrap_or_else(|| "Unreachable".to_string())
+                                    r.error.clone().unwrap_or_else(|| {
+                                        lang.t("Unreachable", "不可达").to_string()
+                                    })
                                 }),
                         ),
                 );
@@ -1130,7 +2205,7 @@ impl BresoWorkspace {
                     .items_center()
                     .gap_1p5()
                     .child(mode_pill(
-                        "Default: Follow Terminal",
+                        lang.t("Default: Follow Terminal", "默认：跟随终端"),
                         self.config.default_proxy_mode == ProxyMode::InheritShell,
                         cx.listener(|this, _, _w, cx| {
                             this.config.default_proxy_mode = ProxyMode::InheritShell;
@@ -1140,7 +2215,7 @@ impl BresoWorkspace {
                         }),
                     ))
                     .child(mode_pill(
-                        "Default: System Proxy",
+                        lang.t("Default: System Proxy", "默认：系统代理"),
                         self.config.default_proxy_mode == ProxyMode::SyncSystem,
                         cx.listener(|this, _, _w, cx| {
                             this.config.default_proxy_mode = ProxyMode::SyncSystem;
@@ -1150,7 +2225,7 @@ impl BresoWorkspace {
                         }),
                     ))
                     .child(mode_pill(
-                        "Default: Direct",
+                        lang.t("Default: Direct", "默认：直连"),
                         self.config.default_proxy_mode == ProxyMode::Direct,
                         cx.listener(|this, _, _w, cx| {
                             this.config.default_proxy_mode = ProxyMode::Direct;
@@ -1165,7 +2240,10 @@ impl BresoWorkspace {
                     .text_size(px(11.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(palette::text_muted())
-                    .child("CUSTOM PROXY PROFILES (HTTP / SOCKS5)"),
+                    .child(lang.t(
+                        "CUSTOM PROXY PROFILES (HTTP / SOCKS5)",
+                        "自定义代理配置（HTTP / SOCKS5）",
+                    )),
             )
             .child(profiles_list)
             .child(
@@ -1199,7 +2277,7 @@ impl BresoWorkspace {
                                         cx.stop_propagation();
                                     }),
                                 )
-                                .child("+ Add Profile"),
+                                .child(lang.t("+ Add Profile", "+ 添加配置")),
                         ),
                     ),
             )
@@ -1213,7 +2291,10 @@ impl BresoWorkspace {
                             .text_size(px(11.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(palette::text_muted())
-                            .child("AI ENDPOINT DIAGNOSTICS (ON-DEMAND)"),
+                            .child(lang.t(
+                                "AI ENDPOINT DIAGNOSTICS (ON-DEMAND)",
+                                "AI 接口连通性检测（按需）",
+                            )),
                     )
                     .child(
                         div()
@@ -1234,9 +2315,9 @@ impl BresoWorkspace {
                                 }),
                             )
                             .child(if self.probing {
-                                "Probing..."
+                                lang.t("Probing...", "检测中…")
                             } else {
-                                "Test AI Endpoints"
+                                lang.t("Test AI Endpoints", "测试 AI 连通性")
                             }),
                     ),
             )
@@ -1244,13 +2325,51 @@ impl BresoWorkspace {
     }
 
     fn render_settings_external(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut kinds_row = div().flex().items_center().gap_1p5();
-        for kind in [
-            ExternalTerminalKind::Iterm2,
-            ExternalTerminalKind::TerminalApp,
-            ExternalTerminalKind::Ghostty,
-            ExternalTerminalKind::Custom,
-        ] {
+        let lang = self.config.language;
+        let mut shells_row = div().flex().flex_wrap().items_center().gap_1p5();
+        let auto_active = self.config.default_shell_override.is_none();
+        shells_row = shells_row.child(mode_pill_owned(
+            format!(
+                "{} ({})",
+                lang.t("Auto", "自动"),
+                platform::default_shell_short_label()
+            ),
+            auto_active,
+            cx.listener(|this, _, _w, cx| {
+                this.set_default_shell_override(None, cx);
+                cx.stop_propagation();
+            }),
+        ));
+        for (label, cmd) in self.env.available_shells.clone() {
+            let active = self.config.default_shell_override.as_deref() == Some(cmd.as_str());
+            shells_row = shells_row.child(mode_pill_owned(
+                label,
+                active,
+                cx.listener(move |this, _, _w, cx| {
+                    this.set_default_shell_override(Some(cmd.clone()), cx);
+                    cx.stop_propagation();
+                }),
+            ));
+        }
+
+        let candidate_terminals: Vec<ExternalTerminalKind> = if platform::IS_WINDOWS {
+            vec![
+                ExternalTerminalKind::WindowsTerminal,
+                ExternalTerminalKind::PowerShell,
+                ExternalTerminalKind::Wsl,
+                ExternalTerminalKind::Custom,
+            ]
+        } else {
+            vec![
+                ExternalTerminalKind::Iterm2,
+                ExternalTerminalKind::TerminalApp,
+                ExternalTerminalKind::Ghostty,
+                ExternalTerminalKind::Custom,
+            ]
+        };
+
+        let mut kinds_row = div().flex().flex_wrap().items_center().gap_1p5();
+        for kind in candidate_terminals {
             let active = self.config.terminal_config.default_external == kind;
             let k = kind.clone();
             kinds_row = kinds_row.child(mode_pill(
@@ -1274,7 +2393,85 @@ impl BresoWorkspace {
                     .text_size(px(11.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(palette::text_muted())
-                    .child("PREFERRED EXTERNAL TERMINAL HANDOFF"),
+                    .child(lang.t(
+                        "DEFAULT SHELL (NEW TASKS · SUPPORTS POWERSHELL / CMD / WSL2 / ZSH)",
+                        "默认 SHELL（新建任务 · 支持 PowerShell / CMD / WSL2 / Zsh）",
+                    )),
+            )
+            .child(shells_row)
+            .child(
+                div()
+                    .mt_1()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette::text_muted())
+                    .child(lang.t(
+                        "GIT WORKTREE ISOLATION (DEFAULT FOR NEW LOCAL GIT TASKS)",
+                        "GIT WORKTREE 任务隔离（本地 Git 仓库新建任务默认状态）",
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(mode_pill(
+                        lang.t("Off (Default)", "关（默认）"),
+                        !self.config.default_git_worktree,
+                        cx.listener(|this, _, _w, cx| {
+                            this.set_default_git_worktree(false, cx);
+                            cx.stop_propagation();
+                        }),
+                    ))
+                    .child(mode_pill(
+                        lang.t("On — Isolate Automatically", "开 — 自动隔离到独立 Worktree"),
+                        self.config.default_git_worktree,
+                        cx.listener(|this, _, _w, cx| {
+                            this.set_default_git_worktree(true, cx);
+                            cx.stop_propagation();
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .mt_1()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette::text_muted())
+                    .child(lang.t(
+                        "DESKTOP NOTIFICATIONS (WHEN BACKGROUND AGENT WAITS FOR INPUT)",
+                        "系统桌面通知（后台 Agent 等待输入或审批时提醒）",
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(mode_pill(
+                        lang.t("On (Default)", "开（默认）"),
+                        self.config.desktop_notifications,
+                        cx.listener(|this, _, _w, cx| {
+                            this.set_desktop_notifications(true, cx);
+                            cx.stop_propagation();
+                        }),
+                    ))
+                    .child(mode_pill(
+                        lang.t("Off", "关"),
+                        !self.config.desktop_notifications,
+                        cx.listener(|this, _, _w, cx| {
+                            this.set_desktop_notifications(false, cx);
+                            cx.stop_propagation();
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .mt_1()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette::text_muted())
+                    .child(lang.t("PREFERRED EXTERNAL TERMINAL HANDOFF", "首选外部终端接管")),
             )
             .child(kinds_row)
             .child(
@@ -1282,7 +2479,10 @@ impl BresoWorkspace {
                     .text_size(px(11.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(palette::text_muted())
-                    .child("CUSTOM COMMAND TEMPLATE (OPTIONAL)"),
+                    .child(lang.t(
+                        "CUSTOM COMMAND TEMPLATE (OPTIONAL)",
+                        "自定义外部终端命令模板（可选）",
+                    )),
             )
             .child(self.custom_term_input.clone())
             .child(
@@ -1303,24 +2503,162 @@ impl BresoWorkspace {
                                 this.config.terminal_config.custom_command_template =
                                     if val.is_empty() { None } else { Some(val) };
                                 this.save_config_now(cx);
-                                this.set_toast("Terminal settings saved", false, cx);
+                                let msg = this.t("Terminal settings saved", "终端设置已保存");
+                                this.set_toast(msg, false, cx);
                                 cx.stop_propagation();
                             }),
                         )
-                        .child("Save Template"),
+                        .child(lang.t("Save Template", "保存模板")),
                 ),
             )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_confirm_close_modal(
         &self,
         session_id: &str,
         title: &str,
+        is_running: bool,
+        worktree_path: Option<&str>,
+        worktree_branch: Option<&str>,
+        worktree_dirty: bool,
+        max_w: Pixels,
+        max_h: Pixels,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let sid = session_id.to_string();
+        let lang = self.config.language;
+        let sid_keep = session_id.to_string();
+        let sid_rm = session_id.to_string();
+        let has_wt = worktree_path.is_some();
+
+        let heading = if is_running && has_wt {
+            lang.t(
+                "Close Running Task & Worktree",
+                "关闭运行中的任务与 Worktree",
+            )
+        } else if has_wt {
+            lang.t("Close Isolated Worktree Task", "关闭 Worktree 隔离任务")
+        } else {
+            lang.t("Agent Still Running", "Agent 仍在运行")
+        };
+
+        let body_msg = if has_wt {
+            let br = worktree_branch.unwrap_or("worktree");
+            if lang.is_zh() {
+                if worktree_dirty {
+                    format!(
+                        "“{title}” 运行在独立分支 {br} 中，且存在未提交的修改。关闭任务时保留还是移除该 Worktree？"
+                    )
+                } else {
+                    format!("“{title}” 运行在独立分支 {br} 中。关闭任务时保留还是移除该 Worktree？")
+                }
+            } else if worktree_dirty {
+                format!(
+                    "“{title}” is isolated on branch {br} with uncommitted changes. Keep or remove its worktree?"
+                )
+            } else {
+                format!("“{title}” is isolated on branch {br}. Keep or remove its worktree?")
+            }
+        } else if lang.is_zh() {
+            format!("“{title}” 正在运行中，确定要停止其进程并关闭此任务吗？")
+        } else {
+            format!("“{title}” is actively running. Stop its process and close this task?")
+        };
+
+        let mut actions = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_end()
+            .gap_2()
+            .child(
+                div()
+                    .px_3()
+                    .py_1p5()
+                    .rounded(px(6.0))
+                    .bg(palette::surface())
+                    .border_1()
+                    .border_color(palette::border())
+                    .cursor_pointer()
+                    .text_size(px(12.0))
+                    .text_color(palette::text_primary())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.close_modal(window, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(lang.t("Cancel", "取消")),
+            );
+
+        if has_wt {
+            actions = actions
+                .child(
+                    div()
+                        .px_3()
+                        .py_1p5()
+                        .rounded(px(6.0))
+                        .bg(palette::surface())
+                        .border_1()
+                        .border_color(palette::accent_border())
+                        .cursor_pointer()
+                        .text_size(px(12.0))
+                        .text_color(palette::accent())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                this.force_close_session(&sid_keep, false, window, cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(lang.t("Close & Keep Worktree", "关闭并保留 Worktree")),
+                )
+                .child(
+                    div()
+                        .px_3()
+                        .py_1p5()
+                        .rounded(px(6.0))
+                        .bg(palette::status_danger())
+                        .cursor_pointer()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::text_primary())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                this.force_close_session(&sid_rm, true, window, cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(lang.t("Close & Remove Worktree", "关闭并删除 Worktree")),
+                );
+        } else {
+            actions = actions.child(
+                div()
+                    .px_3()
+                    .py_1p5()
+                    .rounded(px(6.0))
+                    .bg(palette::status_danger())
+                    .cursor_pointer()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette::text_primary())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            this.force_close_session(&sid_keep, false, window, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(lang.t("Stop & Close", "停止并关闭")),
+            );
+        }
+
         div()
-            .w(px(380.0))
+            .w(px(430.0))
+            .max_w(max_w)
+            .max_h(max_h)
             .p_4()
             .rounded(px(12.0))
             .bg(palette::modal_bg())
@@ -1336,69 +2674,39 @@ impl BresoWorkspace {
                     .text_size(px(14.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(palette::text_primary())
-                    .child("Agent Still Running"),
+                    .child(heading),
             )
             .child(
                 div()
                     .text_size(px(12.0))
                     .text_color(palette::text_secondary())
-                    .child(format!(
-                        "“{title}” is actively running. Stop its process and close this task?"
-                    )),
+                    .child(body_msg),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        div()
-                            .px_3()
-                            .py_1p5()
-                            .rounded(px(6.0))
-                            .bg(palette::surface())
-                            .border_1()
-                            .border_color(palette::border())
-                            .cursor_pointer()
-                            .text_size(px(12.0))
-                            .text_color(palette::text_primary())
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    this.close_modal(window, cx);
-                                    cx.stop_propagation();
-                                }),
-                            )
-                            .child("Cancel"),
-                    )
-                    .child(
-                        div()
-                            .px_3()
-                            .py_1p5()
-                            .rounded(px(6.0))
-                            .bg(palette::status_danger())
-                            .cursor_pointer()
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette::text_primary())
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, window, cx| {
-                                    this.force_close_session(&sid, window, cx);
-                                    cx.stop_propagation();
-                                }),
-                            )
-                            .child("Stop & Close"),
-                    ),
-            )
+            .when(has_wt && worktree_dirty, |d| {
+                d.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(palette::status_warn())
+                        .child(lang.t(
+                            "Warning: removing a dirty worktree permanently discards uncommitted edits in that directory.",
+                            "提示：删除包含未提交改动的 Worktree 会丢弃该目录内尚未提交的修改。",
+                        )),
+                )
+            })
+            .child(actions)
     }
 
     fn render_file_preview_modal(
         &self,
         preview: &FilePreview,
+        max_w: Pixels,
+        max_h: Pixels,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let lang = self.config.language;
+        let is_remote_preview = self
+            .active_session_info()
+            .is_some_and(|s| s.target.is_ssh());
         let path_copy = preview.path.clone();
         let path_open = preview.path.clone();
         let path_finder = preview.path.clone();
@@ -1445,16 +2753,25 @@ impl BresoWorkspace {
                     .pt_2()
                     .text_size(px(11.0))
                     .text_color(palette::status_warn())
-                    .child(format!(
-                        "Showing first 64 KiB of {} bytes — click Open to view full file.",
-                        preview.total_bytes
-                    )),
+                    .child(if lang.is_zh() {
+                        format!(
+                            "仅显示前 64 KiB（共 {} 字节）— 点击「打开 ↗」查看完整文件。",
+                            preview.total_bytes
+                        )
+                    } else {
+                        format!(
+                            "Showing first 64 KiB of {} bytes — click Open to view full file.",
+                            preview.total_bytes
+                        )
+                    }),
             );
         }
 
         div()
             .w(px(760.0))
+            .max_w(max_w)
             .h(px(580.0))
+            .max_h(max_h)
             .p_4()
             .rounded(px(12.0))
             .bg(palette::modal_bg())
@@ -1497,24 +2814,35 @@ impl BresoWorkspace {
                             .items_center()
                             .gap_1p5()
                             .child(mode_pill(
-                                "Copy Path",
+                                lang.t("Copy Path", "复制路径"),
                                 false,
                                 cx.listener(move |this, _, _w, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(
                                         path_copy.clone(),
                                     ));
-                                    this.set_toast("Path copied", false, cx);
+                                    let msg = this.t("Path copied", "已复制路径");
+                                    this.set_toast(msg, false, cx);
                                     cx.stop_propagation();
                                 }),
                             ))
-                            .child(mode_pill("Finder", false, move |_, _w, cx| {
-                                reveal_in_finder(&path_finder);
-                                cx.stop_propagation();
-                            }))
-                            .child(mode_pill("Open ↗", true, move |_, _w, cx| {
-                                open_path_in_system(&path_open);
-                                cx.stop_propagation();
-                            }))
+                            .when(!is_remote_preview, |d| {
+                                d.child(mode_pill(
+                                    platform::file_manager_name(),
+                                    false,
+                                    move |_, _w, cx| {
+                                        reveal_in_finder(&path_finder);
+                                        cx.stop_propagation();
+                                    },
+                                ))
+                                .child(mode_pill(
+                                    lang.t("Open ↗", "打开 ↗"),
+                                    true,
+                                    move |_, _w, cx| {
+                                        open_path_in_system(&path_open);
+                                        cx.stop_propagation();
+                                    },
+                                ))
+                            })
                             .child(
                                 div()
                                     .px_1p5()
@@ -1541,8 +2869,14 @@ impl BresoWorkspace {
     fn render_file_diff_modal(
         &self,
         diff: &FileDiffPreview,
+        max_w: Pixels,
+        max_h: Pixels,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let lang = self.config.language;
+        let is_remote_diff = self
+            .active_session_info()
+            .is_some_and(|s| s.target.is_ssh());
         let path_full = diff.abs_path.clone();
         let path_copy = diff.abs_path.clone();
         let path_open = diff.abs_path.clone();
@@ -1592,13 +2926,18 @@ impl BresoWorkspace {
                     .px_2()
                     .text_size(px(11.0))
                     .text_color(palette::status_warn())
-                    .child("Diff truncated at 1,200 lines — click Open ↗ to inspect full file."),
+                    .child(lang.t(
+                        "Diff truncated at 1,200 lines — click Open ↗ to inspect full file.",
+                        "Diff 仅展示前 1,200 行 — 点击「打开 ↗」查看完整文件。",
+                    )),
             );
         }
 
         div()
             .w(px(800.0))
+            .max_w(max_w)
             .h(px(600.0))
+            .max_h(max_h)
             .p_4()
             .rounded(px(12.0))
             .bg(palette::modal_bg())
@@ -1675,7 +3014,7 @@ impl BresoWorkspace {
                             .gap_1p5()
                             .when(can_view_full, |d| {
                                 d.child(mode_pill(
-                                    "Full File",
+                                    lang.t("Full File", "查看全文"),
                                     false,
                                     cx.listener(move |this, _, _w, cx| {
                                         this.open_file_preview(&path_full, cx);
@@ -1684,23 +3023,28 @@ impl BresoWorkspace {
                                 ))
                             })
                             .child(mode_pill(
-                                "Copy Path",
+                                lang.t("Copy Path", "复制路径"),
                                 false,
                                 cx.listener(move |this, _, _w, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(
                                         path_copy.clone(),
                                     ));
-                                    this.set_toast("Path copied", false, cx);
+                                    let msg = this.t("Path copied", "已复制路径");
+                                    this.set_toast(msg, false, cx);
                                     cx.stop_propagation();
                                 }),
                             ))
-                            .when(can_view_full, |d| {
-                                d.child(mode_pill("Finder", false, move |_, _w, cx| {
-                                    reveal_in_finder(&path_finder);
-                                    cx.stop_propagation();
-                                }))
+                            .when(can_view_full && !is_remote_diff, |d| {
+                                d.child(mode_pill(
+                                    platform::file_manager_name(),
+                                    false,
+                                    move |_, _w, cx| {
+                                        reveal_in_finder(&path_finder);
+                                        cx.stop_propagation();
+                                    },
+                                ))
                                 .child(mode_pill(
-                                    "Open ↗",
+                                    lang.t("Open ↗", "打开 ↗"),
                                     true,
                                     move |_, _w, cx| {
                                         open_path_in_system(&path_open);

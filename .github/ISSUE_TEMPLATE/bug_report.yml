@@ -1,0 +1,54 @@
+name: Bug Report
+description: Report a crash, rendering bug, PTY/shell issue, or proxy problem in Breso
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please **do not** include API keys, auth tokens, or proxy passwords.
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - macOS (Apple Silicon / arm64)
+        - macOS (Intel / x86_64)
+        - Windows 11 (x64)
+        - Windows 10 (x64)
+        - Linux
+    validations:
+      required: true
+  - type: input
+    id: shell
+    attributes:
+      label: Shell & Agent
+      placeholder: "e.g. zsh + claude, pwsh 7 + codex, WSL2 Ubuntu + agy"
+    validations:
+      required: true
+  - type: dropdown
+    id: proxy
+    attributes:
+      label: Proxy Mode
+      options:
+        - Follow Terminal / Shell Env
+        - System Proxy
+        - Direct (No Proxy)
+        - Custom HTTP / SOCKS5 Profile
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the expected behavior and what actually happened.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Open project...
+        2. Start task with...
+        3. Observe...
+    validations:
+      required: true

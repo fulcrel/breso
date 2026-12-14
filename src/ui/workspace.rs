@@ -6,30 +6,40 @@ use crate::config_store;
 use crate::env_probe;
 use crate::external_terminal::{open_in_external_terminal, ExternalLaunchParams};
 use crate::git_info::read_git_branch;
+use crate::git_ops::{self, GitCmdOutput};
+use crate::git_worktree;
 use crate::hook_server::HookServer;
+use crate::ipc_server::{
+    IpcCommand, IpcEnvelope, IpcListResponse, IpcProjectSummary, IpcResponse, IpcSessionSummary,
+};
 use crate::iterm_profile::{load_iterm2_default_visual_profile, ItermVisualProfile};
 use crate::models::{
-    AppConfig, DetectedEnvironment, ExternalTerminalKind, LaunchMode, PersistedTask, Project,
-    ProjectGroup, ProxyMode, ProxyProbeResult, ProxyProfile, SessionInfo, SessionStatus,
+    AgentHookKind, AgentPreset, AppConfig, DetectedAgent, DetectedEnvironment,
+    ExternalTerminalKind, LaunchMode, PersistedTask, Project, ProjectGroup, ProxyMode,
+    ProxyProbeResult, ProxyProfile, SessionInfo, SessionStatus, UiLanguage, WorkspaceTarget,
 };
+use crate::notifications;
+use crate::platform;
 use crate::proxy_router::{resolve_route_policy, ProxyRouterManager, RoutePolicy};
 use crate::pty_shell::has_agy_cached_conversation;
-use crate::session_manager::{SessionManager, SpawnSessionRequest};
+use crate::remote_ssh::{self, SshConfigHost};
+use crate::session_manager::{LiveTerminalSession, SessionManager, SpawnSessionRequest};
 use crate::task_store;
 use crate::themes::{self, TerminalTheme};
 use crate::ui::terminal_view::{TerminalAppearance, TerminalView};
 use crate::ui::text_input::TextInput;
 use crate::ui::{palette, ThemeChrome};
 use gpui::{
-    actions, div, prelude::*, px, App, Context, Entity, FocusHandle, Focusable, IntoElement,
-    KeyDownEvent, MouseButton, PathPromptOptions, Render, Window,
+    actions, deferred, div, prelude::*, px, App, Context, Entity, FocusHandle, Focusable,
+    FontWeight, IntoElement, KeyDownEvent, MouseButton, PathPromptOptions, Pixels, Point, Render,
+    Window,
 };
 
 actions!(breso, [OpenSettings]);
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const IDLE_FOLD_THRESHOLD: usize = 3;
@@ -43,6 +53,7 @@ struct PreparedProxy {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SettingsTab {
     Appearance,
+    Agents,
     Proxy,
     ExternalTerminal,
     Shortcuts,
@@ -67,6 +78,15 @@ pub enum ActiveModal {
     NewTask {
         project_id: String,
         launch_mode: LaunchMode,
+        agy_has_folder_history: bool,
+        is_git_repo: bool,
+        use_worktree: bool,
+    },
+    AddSshProject {
+        editing_project_id: Option<String>,
+        use_tmux: bool,
+        forward_proxy: bool,
+        has_saved_password: bool,
     },
     QuickSwitcher {
         selected_idx: usize,
@@ -77,28 +97,53 @@ pub enum ActiveModal {
     ConfirmClose {
         session_id: String,
         title: String,
+        is_running: bool,
+        worktree_path: Option<String>,
+        worktree_branch: Option<String>,
+        worktree_dirty: bool,
     },
     FilePreview(FilePreview),
     FileDiff(FileDiffPreview),
 }
 
 #[derive(Clone, Debug)]
+pub enum RemoteAgentProbeState {
+    Probing,
+    Detected(Vec<DetectedAgent>),
+    Unavailable,
+}
+
+#[derive(Clone, Debug)]
 pub enum ContextMenuKind {
-    Project { project_id: String },
-    Session { session_id: String },
-    Group { group_id: String },
+    Project {
+        project_id: String,
+        pos: Point<Pixels>,
+    },
+    Session {
+        session_id: String,
+        pos: Point<Pixels>,
+    },
+    Group {
+        group_id: String,
+        pos: Point<Pixels>,
+    },
 }
 
 #[derive(Clone, Debug)]
 pub struct DraggedProject {
     pub project_id: String,
     pub label: String,
+    pub source_index: usize,
+    pub source_pinned: bool,
+    pub source_group_id: Option<String>,
 }
 
 #[derive(Clone, Debug)]
 pub struct DraggedSession {
     pub session_id: String,
+    pub project_id: String,
     pub label: String,
+    pub source_index: usize,
 }
 
 pub struct BresoWorkspace {
@@ -113,7 +158,13 @@ pub struct BresoWorkspace {
 
     pub active_session_id: Option<String>,
     pub terminal_view: Entity<TerminalView>,
+    pub companion_terminal_view: Entity<TerminalView>,
+    pub companion_sessions: HashMap<String, Arc<LiveTerminalSession>>,
+    pub companion_open: bool,
+    pub companion_height: f32,
     pub root_focus: FocusHandle,
+    pub window_is_active: bool,
+    pub notified_attention_sessions: HashSet<String>,
 
     // Sidebar state
     pub sidebar_open: bool,
@@ -142,12 +193,29 @@ pub struct BresoWorkspace {
     pub dir_cache: HashMap<String, Vec<DirEntryInfo>>,
     pub workspace_activity: WorkspaceFileActivity,
     pub workspace_activity_cwd: String,
+    pub activity_in_flight: bool,
+    pub remote_activity_notice: Option<String>,
+    pub commit_msg_input: Entity<TextInput>,
+    pub selected_commit_paths: HashSet<String>,
+    pub commit_selection_cwd: String,
+    pub git_op_running: bool,
+    pub last_git_op: Option<GitCmdOutput>,
+    pub git_log_expanded: bool,
 
     // Modals & form inputs
     pub modal: ActiveModal,
     pub new_task_title_input: Entity<TextInput>,
     pub quick_switcher_input: Entity<TextInput>,
     pub quick_switcher_query: String,
+
+    // Add/Edit Remote SSH Project modal state & per-SSH-project remote CLI probe cache
+    pub ssh_config_hosts: Vec<SshConfigHost>,
+    pub ssh_host_input: Entity<TextInput>,
+    pub ssh_path_input: Entity<TextInput>,
+    pub ssh_name_input: Entity<TextInput>,
+    pub ssh_identity_input: Entity<TextInput>,
+    pub ssh_password_input: Entity<TextInput>,
+    pub remote_agent_probes: HashMap<String, RemoteAgentProbeState>,
 
     // Settings proxy profile draft & diagnostics
     pub proxy_name_input: Entity<TextInput>,
@@ -156,6 +224,13 @@ pub struct BresoWorkspace {
     pub custom_term_input: Entity<TextInput>,
     pub probe_results: Vec<ProxyProbeResult>,
     pub probing: bool,
+
+    // Settings custom agent draft
+    pub agent_name_input: Entity<TextInput>,
+    pub agent_cmd_input: Entity<TextInput>,
+    pub agent_args_input: Entity<TextInput>,
+    pub agent_resume_input: Entity<TextInput>,
+    pub agent_hook_kind: AgentHookKind,
 
     // Font family, local iTerm2 visual profile & discovered system monospace/Nerd fonts
     pub iterm_profile: Option<ItermVisualProfile>,
@@ -171,9 +246,12 @@ impl BresoWorkspace {
         sessions: Arc<SessionManager>,
         proxy_manager: Arc<ProxyRouterManager>,
         installed_fonts: Vec<String>,
+        ipc_rx: Option<mpsc::Receiver<IpcEnvelope>>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let config = config_store::load_config();
+        let recovery_notice = config_store::take_last_recovery_notice();
         let tasks = task_store::load_tasks();
 
         // Start loopback HookServer for Claude Code & Codex deterministic status hooks
@@ -192,19 +270,22 @@ impl BresoWorkspace {
 
         let mut project_branches = HashMap::new();
         for proj in &config.projects {
-            project_branches.insert(proj.id.clone(), read_git_branch(&proj.path));
+            let branch = if proj.target.is_ssh() {
+                None
+            } else {
+                read_git_branch(&proj.path)
+            };
+            project_branches.insert(proj.id.clone(), branch);
         }
 
         let initial_env = DetectedEnvironment {
-            shell: std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string()),
+            shell: platform::default_shell(),
             shell_path_env: std::env::var("PATH").unwrap_or_default(),
             shell_proxies: Default::default(),
-            system_proxy: env_probe::probe_macos_system_proxy(),
+            system_proxy: env_probe::probe_system_proxy(),
             recommended_mode: ProxyMode::InheritShell,
-            installed_terminals: vec![
-                ExternalTerminalKind::Iterm2,
-                ExternalTerminalKind::TerminalApp,
-            ],
+            installed_terminals: platform::detect_installed_terminals(),
+            available_shells: platform::detect_available_shells(),
             detected_agents: config
                 .agents
                 .iter()
@@ -241,6 +322,7 @@ impl BresoWorkspace {
         let terminal_view = cx.new(|cx| {
             TerminalView::new(
                 TerminalAppearance {
+                    language: config.language,
                     theme: resolved_theme,
                     font_family: font_family.clone(),
                     font_size,
@@ -258,6 +340,22 @@ impl BresoWorkspace {
                         this.save_config_now(cx);
                     });
                 },
+                cx,
+            )
+        });
+
+        let companion_terminal_view = cx.new(|cx| {
+            TerminalView::new(
+                TerminalAppearance {
+                    language: config.language,
+                    theme: resolved_theme,
+                    font_family: font_family.clone(),
+                    font_size,
+                    default_font_size,
+                    line_spacing,
+                },
+                |_sid, _window, _cx| {},
+                |_new_sz, _cx| {},
                 cx,
             )
         });
@@ -393,6 +491,109 @@ impl BresoWorkspace {
             input
         });
 
+        let agent_name_input =
+            cx.new(|cx| TextInput::new("Display name (e.g. Goose, Amp)", cx).with_font_size(12.0));
+        let agent_cmd_input =
+            cx.new(|cx| TextInput::new("Command binary (e.g. goose)", cx).with_font_size(12.0));
+        let agent_args_input = cx.new(|cx| {
+            TextInput::new("Default args (space-separated, optional)", cx).with_font_size(12.0)
+        });
+        let agent_resume_input = cx.new(|cx| {
+            TextInput::new("Resume args (e.g. session -r, optional)", cx).with_font_size(12.0)
+        });
+
+        let weak_ssh_sub = cx.weak_entity();
+        let weak_ssh_esc = cx.weak_entity();
+        let ssh_host_input = cx.new(|cx| {
+            TextInput::new(
+                "SSH host (e.g. gpu-box, user@10.0.1.5, or ssh://host/path)",
+                cx,
+            )
+            .with_font_size(12.5)
+            .on_submit(move |_, window, cx| {
+                let _ = weak_ssh_sub.update(cx, |this, cx| {
+                    this.submit_add_ssh_project(window, cx);
+                });
+            })
+            .on_escape(move |window, cx| {
+                let _ = weak_ssh_esc.update(cx, |this, cx| {
+                    this.close_modal(window, cx);
+                });
+            })
+        });
+        let weak_ssh_path_sub = cx.weak_entity();
+        let weak_ssh_path_esc = cx.weak_entity();
+        let ssh_path_input = cx.new(|cx| {
+            TextInput::new("Remote path (e.g. ~/code/api or /srv/app, default ~)", cx)
+                .with_font_size(12.0)
+                .on_submit(move |_, window, cx| {
+                    let _ = weak_ssh_path_sub.update(cx, |this, cx| {
+                        this.submit_add_ssh_project(window, cx);
+                    });
+                })
+                .on_escape(move |window, cx| {
+                    let _ = weak_ssh_path_esc.update(cx, |this, cx| {
+                        this.close_modal(window, cx);
+                    });
+                })
+        });
+        let weak_ssh_name_sub = cx.weak_entity();
+        let weak_ssh_name_esc = cx.weak_entity();
+        let ssh_name_input = cx.new(|cx| {
+            TextInput::new("Display name (optional, e.g. GPU Box, Prod API)", cx)
+                .with_font_size(12.0)
+                .on_submit(move |_, window, cx| {
+                    let _ = weak_ssh_name_sub.update(cx, |this, cx| {
+                        this.submit_add_ssh_project(window, cx);
+                    });
+                })
+                .on_escape(move |window, cx| {
+                    let _ = weak_ssh_name_esc.update(cx, |this, cx| {
+                        this.close_modal(window, cx);
+                    });
+                })
+        });
+        let weak_ssh_id_sub = cx.weak_entity();
+        let weak_ssh_id_esc = cx.weak_entity();
+        let ssh_identity_input = cx.new(|cx| {
+            TextInput::new(
+                "Identity file / .pem key (optional, e.g. ~/.ssh/ecs.pem)",
+                cx,
+            )
+            .with_font_size(12.0)
+            .on_submit(move |_, window, cx| {
+                let _ = weak_ssh_id_sub.update(cx, |this, cx| {
+                    this.submit_add_ssh_project(window, cx);
+                });
+            })
+            .on_escape(move |window, cx| {
+                let _ = weak_ssh_id_esc.update(cx, |this, cx| {
+                    this.close_modal(window, cx);
+                });
+            })
+        });
+        let weak_ssh_pw_sub = cx.weak_entity();
+        let weak_ssh_pw_esc = cx.weak_entity();
+        let pw_placeholder = format!(
+            "Password (optional · stored in {}, never in config.json)",
+            platform::keychain_display_name()
+        );
+        let ssh_password_input = cx.new(|cx| {
+            TextInput::new(pw_placeholder, cx)
+                .with_font_size(12.0)
+                .with_masked(true)
+                .on_submit(move |_, window, cx| {
+                    let _ = weak_ssh_pw_sub.update(cx, |this, cx| {
+                        this.submit_add_ssh_project(window, cx);
+                    });
+                })
+                .on_escape(move |window, cx| {
+                    let _ = weak_ssh_pw_esc.update(cx, |this, cx| {
+                        this.close_modal(window, cx);
+                    });
+                })
+        });
+
         // Probe real login shell + installed agents asynchronously so window opens instantaneously
         let agents_for_probe = config.agents.clone();
         cx.spawn(async move |weak, cx| {
@@ -407,102 +608,170 @@ impl BresoWorkspace {
         })
         .detach();
 
-        // Background UI state & toast sync (200ms) + macOS System Proxy watcher (every 8s)
+        // Loop 1: Lightweight UI-version sync, exited-session proxy cleanup, and toast expiry (200ms)
         let sessions_for_poll = Arc::clone(&sessions);
-        cx.spawn(async move |weak, cx| {
-            let mut ticks: u64 = 0;
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(200))
-                    .await;
-                ticks = ticks.wrapping_add(1);
-                let current_ver = sessions_for_poll.ui_version.load(Ordering::Acquire);
-                let ok = weak.update(cx, |this, cx| {
-                    let mut dirty = false;
-                    if current_ver != this.last_ui_version {
-                        this.last_ui_version = current_ver;
-                        dirty = true;
-                    }
-                    if let Some((_, _, at)) = this.toast {
-                        if at.elapsed() > Duration::from_secs(4) {
-                            this.toast = None;
-                            dirty = true;
-                        }
-                    }
-                    if dirty {
-                        cx.notify();
-                    }
-                });
-                if ok.is_err() {
-                    break;
+        cx.spawn(async move |weak, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(200))
+                .await;
+            let current_ver = sessions_for_poll.ui_version.load(Ordering::Acquire);
+            let exited_ids = sessions_for_poll.drain_exited_session_ids();
+            let ok = weak.update(cx, |this, cx| {
+                let mut dirty = false;
+                if current_ver != this.last_ui_version {
+                    this.last_ui_version = current_ver;
+                    this.check_and_send_attention_notifications();
+                    dirty = true;
                 }
-
-                // Every ~2.6s, refresh clean Git/workspace activity when right-hand panel is open
-                if ticks.is_multiple_of(13) {
-                    let maybe_target = weak
-                        .update(cx, |this, _cx| {
-                            if this.right_panel_open {
-                                let cwd = this.active_session_info().map(|s| s.cwd)?;
-                                let since = this.active_session_started_at();
-                                Some((cwd, since))
-                            } else {
-                                None
-                            }
-                        })
-                        .ok()
-                        .flatten();
-                    if let Some((cwd, since)) = maybe_target {
-                        let cwd_bg = cwd.clone();
-                        let fresh = cx
-                            .background_executor()
-                            .spawn(async move { read_workspace_file_activity(&cwd_bg, since) })
-                            .await;
-                        let _ = weak.update(cx, |this, cx| {
-                            if this.active_session_info().map(|s| s.cwd).as_deref()
-                                == Some(cwd.as_str())
-                                && (this.workspace_activity != fresh
-                                    || this.workspace_activity_cwd != cwd)
-                            {
-                                this.workspace_activity = fresh;
-                                this.workspace_activity_cwd = cwd;
-                                cx.notify();
-                            }
-                        });
-                    }
-                }
-
-                // Every ~60s, persist clean ANSI snapshots for live sessions in the background
-                if ticks.is_multiple_of(300) {
-                    let sess_snap = Arc::clone(&sessions_for_poll);
-                    cx.background_executor()
-                        .spawn(async move {
-                            sess_snap.snapshot_live_sessions();
-                        })
-                        .await;
-                }
-
-                // Every ~8s, refresh macOS system proxy and hot-push updates to live SyncSystem routers
-                if ticks.is_multiple_of(40) {
-                    let fresh_sys = cx
-                        .background_executor()
-                        .spawn(async move { env_probe::probe_macos_system_proxy() })
-                        .await;
-                    let _ = weak.update(cx, |this, cx| {
-                        let old_up = this.env.system_proxy.primary_upstream();
-                        let new_up = fresh_sys.primary_upstream();
-                        let changed = old_up != new_up
-                            || this.env.system_proxy.exceptions != fresh_sys.exceptions
-                            || this.env.system_proxy.pac_enabled != fresh_sys.pac_enabled;
-                        this.env.system_proxy = fresh_sys;
-                        if changed {
-                            this.sync_system_proxy_routers();
-                            cx.notify();
+                if !exited_ids.is_empty() {
+                    let pm = Arc::clone(&this.proxy_manager);
+                    this.runtime.spawn(async move {
+                        for sid in exited_ids {
+                            pm.remove_session(&sid).await;
                         }
                     });
+                    dirty = true;
                 }
+                if let Some((_, _, at)) = this.toast {
+                    if at.elapsed() > Duration::from_secs(5) {
+                        this.toast = None;
+                        dirty = true;
+                    }
+                }
+                if dirty {
+                    cx.notify();
+                }
+            });
+            if ok.is_err() {
+                break;
             }
         })
         .detach();
+
+        // Loop 2: Independent right-panel git/filesystem activity refresh (3s, local projects only;
+        // SSH projects refresh on-demand on select / Refresh to avoid spamming remote hosts)
+        cx.spawn(async move |weak, cx| loop {
+            cx.background_executor().timer(Duration::from_secs(3)).await;
+            let maybe_target = weak.update(cx, |this, _cx| {
+                if !this.right_panel_open || this.activity_in_flight {
+                    return None;
+                }
+                let info = this.active_session_info()?;
+                if info.target.is_ssh() {
+                    return None;
+                }
+                let since = this.active_session_started_at();
+                this.activity_in_flight = true;
+                Some((info.cwd, since))
+            });
+            let Ok(maybe_target) = maybe_target else {
+                break;
+            };
+            if let Some((cwd, since)) = maybe_target {
+                let cwd_bg = cwd.clone();
+                let fresh = cx
+                    .background_executor()
+                    .spawn(async move { read_workspace_file_activity(&cwd_bg, since) })
+                    .await;
+                let _ = weak.update(cx, |this, cx| {
+                    this.activity_in_flight = false;
+                    if this.active_session_info().map(|s| s.cwd).as_deref() == Some(cwd.as_str())
+                        && (this.workspace_activity != fresh || this.workspace_activity_cwd != cwd)
+                    {
+                        this.workspace_activity = fresh;
+                        this.workspace_activity_cwd = cwd.clone();
+                        this.sync_commit_selection_for_cwd(&cwd);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+
+        // Loop 3: Independent dirty-only ANSI snapshot saver (60s)
+        let sessions_for_snap = Arc::clone(&sessions);
+        cx.spawn(async move |weak, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_secs(60))
+                .await;
+            if weak.upgrade().is_none() {
+                break;
+            }
+            let sess_snap = Arc::clone(&sessions_for_snap);
+            cx.background_executor()
+                .spawn(async move {
+                    sess_snap.snapshot_live_sessions();
+                })
+                .await;
+        })
+        .detach();
+
+        // Loop 4: Independent OS System Proxy watcher (10s)
+        cx.spawn(async move |weak, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_secs(10))
+                .await;
+            if weak.upgrade().is_none() {
+                break;
+            }
+            let fresh_sys = cx
+                .background_executor()
+                .spawn(async move { env_probe::probe_system_proxy() })
+                .await;
+            let ok = weak.update(cx, |this, cx| {
+                let old_up = this.env.system_proxy.primary_upstream();
+                let new_up = fresh_sys.primary_upstream();
+                let changed = old_up != new_up
+                    || this.env.system_proxy.exceptions != fresh_sys.exceptions
+                    || this.env.system_proxy.pac_enabled != fresh_sys.pac_enabled;
+                this.env.system_proxy = fresh_sys;
+                if changed {
+                    this.sync_system_proxy_routers();
+                    cx.notify();
+                }
+            });
+            if ok.is_err() {
+                break;
+            }
+        })
+        .detach();
+
+        // Loop 5: Local CLI control plane IPC dispatcher (`Breso list|new|send|tail|focus`)
+        if let Some(rx) = ipc_rx {
+            let weak_ipc = cx.weak_entity();
+            window
+                .spawn(cx, async move |cx| loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(45))
+                        .await;
+                    let mut batch = Vec::new();
+                    let mut disconnected = false;
+                    loop {
+                        match rx.try_recv() {
+                            Ok(env) => batch.push(env),
+                            Err(mpsc::TryRecvError::Empty) => break,
+                            Err(mpsc::TryRecvError::Disconnected) => {
+                                disconnected = true;
+                                break;
+                            }
+                        }
+                    }
+                    for env in batch {
+                        let _ = cx.update(|window, app| {
+                            let resp = weak_ipc
+                                .update(app, |this, cx| {
+                                    this.handle_ipc_command(env.command, window, cx)
+                                })
+                                .unwrap_or_else(|_| IpcResponse::err("Workspace closed"));
+                            let _ = env.reply.send(resp);
+                        });
+                    }
+                    if disconnected {
+                        break;
+                    }
+                })
+                .detach();
+        }
 
         let weak_rfilter = cx.weak_entity();
         let weak_rfilter_esc = cx.weak_entity();
@@ -527,6 +796,17 @@ impl BresoWorkspace {
                 })
         });
 
+        let weak_commit_sub = cx.weak_entity();
+        let commit_msg_input = cx.new(|cx| {
+            TextInput::new("Commit message...", cx)
+                .with_font_size(11.0)
+                .on_submit(move |_, _w, cx| {
+                    let _ = weak_commit_sub.update(cx, |this, cx| {
+                        this.run_git_commit(cx);
+                    });
+                })
+        });
+
         let first_session_id = tasks.first().map(|t| t.id.clone());
         let mut ws = Self {
             runtime,
@@ -539,7 +819,13 @@ impl BresoWorkspace {
             project_branches,
             active_session_id: first_session_id.clone(),
             terminal_view,
+            companion_terminal_view,
+            companion_sessions: HashMap::new(),
+            companion_open: false,
+            companion_height: 220.0,
             root_focus: cx.focus_handle(),
+            window_is_active: true,
+            notified_attention_sessions: HashSet::new(),
             sidebar_open: true,
             sidebar_filter_input,
             sidebar_filter: String::new(),
@@ -563,20 +849,40 @@ impl BresoWorkspace {
             dir_cache: HashMap::new(),
             workspace_activity: WorkspaceFileActivity::default(),
             workspace_activity_cwd: String::new(),
+            activity_in_flight: false,
+            remote_activity_notice: None,
+            commit_msg_input,
+            selected_commit_paths: HashSet::new(),
+            commit_selection_cwd: String::new(),
+            git_op_running: false,
+            last_git_op: None,
+            git_log_expanded: false,
             modal: ActiveModal::None,
             new_task_title_input,
             quick_switcher_input,
             quick_switcher_query: String::new(),
+            ssh_config_hosts: Vec::new(),
+            ssh_host_input,
+            ssh_path_input,
+            ssh_name_input,
+            ssh_identity_input,
+            ssh_password_input,
+            remote_agent_probes: HashMap::new(),
             proxy_name_input,
             proxy_url_input,
             proxy_ca_input,
             custom_term_input,
             probe_results: Vec::new(),
             probing: false,
+            agent_name_input,
+            agent_cmd_input,
+            agent_args_input,
+            agent_resume_input,
+            agent_hook_kind: AgentHookKind::None,
             iterm_profile,
             font_family,
             available_mono_fonts,
-            toast: None,
+            toast: recovery_notice.map(|msg| (msg, true, Instant::now())),
             last_ui_version: 0,
         };
 
@@ -585,11 +891,138 @@ impl BresoWorkspace {
             ws.terminal_view
                 .update(cx, |tv, cx| tv.set_session(sess, cx));
         }
+        ws.sync_input_placeholders(cx);
         // Populate initial right-hand Artifacts (git changes) & Files tree since panel opens by default
         ws.refresh_git_changes_now(cx);
         ws.refresh_active_files_root(cx);
 
         ws
+    }
+
+    pub(crate) fn t<'a>(&self, en: &'a str, zh: &'a str) -> &'a str {
+        self.config.language.t(en, zh)
+    }
+
+    pub fn set_language(&mut self, language: UiLanguage, cx: &mut Context<Self>) {
+        if self.config.language == language {
+            return;
+        }
+        self.config.language = language;
+        self.save_config_now(cx);
+        crate::apply_app_menus(language, cx);
+        self.terminal_view
+            .update(cx, |tv, cx| tv.set_language(language, cx));
+        self.companion_terminal_view
+            .update(cx, |tv, cx| tv.set_language(language, cx));
+        self.sync_input_placeholders(cx);
+        let msg = language.t("Switched language to English", "界面语言已切换为简体中文");
+        self.set_toast(msg, false, cx);
+        cx.notify();
+    }
+
+    pub fn sync_input_placeholders(&mut self, cx: &mut Context<Self>) {
+        let lang = self.config.language;
+        let p_filter = lang.t("Filter projects & tasks...", "筛选项目或任务…");
+        let p_rename = lang.t("Task title...", "任务标题…");
+        let p_group = lang.t("New group name...", "新建分组名称…");
+        let p_new_task = lang.t(
+            "Optional task title (press Enter to launch)...",
+            "可选任务标题（回车直接启动）…",
+        );
+        let p_qs = lang.t("Jump to task or project...", "跳转到任务或项目…");
+        let p_proxy_name = lang.t("Profile name (e.g. Clash)", "配置名称（如 Clash）");
+        let p_proxy_url = lang.t(
+            "http://127.0.0.1:7897 or socks5://127.0.0.1:1080",
+            "http://127.0.0.1:7897 或 socks5://127.0.0.1:1080",
+        );
+        let p_proxy_ca = lang.t("Optional CA cert path (.pem)", "可选 CA 证书路径 (.pem)");
+        let p_custom_term = lang.t(
+            "Custom terminal template ({cwd}, {command})",
+            "自定义外部终端命令模板（支持 {cwd}、{command}）",
+        );
+        let p_agent_name = lang.t(
+            "Display name (e.g. Goose, Amp)",
+            "显示名称（如 Goose、Amp）",
+        );
+        let p_agent_cmd = lang.t("Command binary (e.g. goose)", "命令二进制名（如 goose）");
+        let p_agent_args = lang.t(
+            "Default args (space-separated, optional)",
+            "默认参数（空格分隔，可选）",
+        );
+        let p_agent_resume = lang.t(
+            "Resume args (e.g. session -r, optional)",
+            "续聊参数（如 session -r，可选）",
+        );
+        let p_ssh_host = lang.t(
+            "SSH host (e.g. gpu-box, user@10.0.1.5, or ssh://host/path)",
+            "SSH 主机（如 gpu-box、user@10.0.1.5 或 ssh://host/path）",
+        );
+        let p_ssh_path = lang.t(
+            "Remote path (e.g. ~/code/api or /srv/app, default ~)",
+            "远端目录（如 ~/code/api 或 /srv/app，默认 ~）",
+        );
+        let p_ssh_name = lang.t(
+            "Display name (optional, e.g. GPU Box, Prod API)",
+            "显示名称（可选，如 GPU 训练机、Prod API）",
+        );
+        let p_ssh_id = lang.t(
+            "Identity file / .pem key (optional, e.g. ~/.ssh/ecs.pem)",
+            "私钥 / 证书路径（可选，如 ~/.ssh/ecs.pem）",
+        );
+        let p_ssh_pw = if lang.is_zh() {
+            format!(
+                "密码（可选 · 安全存入 {}，绝不写入 config.json）",
+                platform::keychain_display_name()
+            )
+        } else {
+            format!(
+                "Password (optional · stored in {}, never in config.json)",
+                platform::keychain_display_name()
+            )
+        };
+        let p_right_filter = lang.t("Filter changes, links, files...", "筛选变更、链接或文件…");
+        let p_commit_msg = lang.t("Commit message...", "输入提交信息…");
+
+        self.sidebar_filter_input
+            .update(cx, |i, cx| i.set_placeholder(p_filter, cx));
+        self.rename_input
+            .update(cx, |i, cx| i.set_placeholder(p_rename, cx));
+        self.group_name_input
+            .update(cx, |i, cx| i.set_placeholder(p_group, cx));
+        self.new_task_title_input
+            .update(cx, |i, cx| i.set_placeholder(p_new_task, cx));
+        self.quick_switcher_input
+            .update(cx, |i, cx| i.set_placeholder(p_qs, cx));
+        self.proxy_name_input
+            .update(cx, |i, cx| i.set_placeholder(p_proxy_name, cx));
+        self.proxy_url_input
+            .update(cx, |i, cx| i.set_placeholder(p_proxy_url, cx));
+        self.proxy_ca_input
+            .update(cx, |i, cx| i.set_placeholder(p_proxy_ca, cx));
+        self.custom_term_input
+            .update(cx, |i, cx| i.set_placeholder(p_custom_term, cx));
+        self.agent_name_input
+            .update(cx, |i, cx| i.set_placeholder(p_agent_name, cx));
+        self.agent_cmd_input
+            .update(cx, |i, cx| i.set_placeholder(p_agent_cmd, cx));
+        self.agent_args_input
+            .update(cx, |i, cx| i.set_placeholder(p_agent_args, cx));
+        self.agent_resume_input
+            .update(cx, |i, cx| i.set_placeholder(p_agent_resume, cx));
+        self.ssh_host_input
+            .update(cx, |i, cx| i.set_placeholder(p_ssh_host, cx));
+        self.ssh_path_input
+            .update(cx, |i, cx| i.set_placeholder(p_ssh_path, cx));
+        self.ssh_name_input
+            .update(cx, |i, cx| i.set_placeholder(p_ssh_name, cx));
+        self.ssh_identity_input
+            .update(cx, |i, cx| i.set_placeholder(p_ssh_id, cx));
+        self.ssh_password_input
+            .update(cx, |i, cx| i.set_placeholder(p_ssh_pw, cx));
+        self.right_filter_input
+            .update(cx, |i, cx| i.set_placeholder(p_right_filter, cx));
+        self.commit_msg_input
+            .update(cx, |i, cx| i.set_placeholder(p_commit_msg, cx));
     }
 
     pub fn set_toast(&mut self, msg: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
@@ -599,7 +1032,12 @@ impl BresoWorkspace {
 
     pub fn save_config_now(&mut self, cx: &mut Context<Self>) {
         if let Err(e) = config_store::save_config(&self.config) {
-            self.set_toast(format!("Failed saving config: {e}"), true, cx);
+            let msg = if self.config.language.is_zh() {
+                format!("保存配置失败：{e}")
+            } else {
+                format!("Failed saving config: {e}")
+            };
+            self.set_toast(msg, true, cx);
         }
     }
 
@@ -636,9 +1074,44 @@ impl BresoWorkspace {
             })
     }
 
+    pub fn effective_shell(&self) -> String {
+        self.config
+            .default_shell_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.env.shell.clone())
+    }
+
+    /// Explicit session selection (Sidebar click, Quick Switcher, `⌘1..9`, Attention Queue):
+    /// shows the saved ANSI snapshot immediately (no black screen) AND auto-resumes if dormant,
+    /// matching VS Code / Claude Desktop ergonomics without requiring an extra Resume click.
     pub fn select_session(
         &mut self,
         session_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_session_inner(session_id, true, window, cx);
+    }
+
+    /// Lightweight session preview for rapid keyboard cycling (`⌘[` / `⌘]`):
+    /// renders the saved ANSI snapshot immediately without mass-spawning background PTYs or SSH
+    /// connections; clicking inside the terminal canvas or typing resumes immediately.
+    pub fn preview_session(
+        &mut self,
+        session_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_session_inner(session_id, false, window, cx);
+    }
+
+    fn select_session_inner(
+        &mut self,
+        session_id: &str,
+        auto_resume: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -647,6 +1120,7 @@ impl BresoWorkspace {
         self.external_menu_open = false;
         self.active_session_id = Some(session_id.to_string());
         self.sessions.clear_attention(session_id);
+        self.notified_attention_sessions.remove(session_id);
 
         let sess = self.sessions.get(session_id).or_else(|| {
             self.tasks
@@ -655,13 +1129,14 @@ impl BresoWorkspace {
                 .map(|t| self.sessions.ensure_stopped_session(t))
         });
 
-        let should_auto_resume = sess.as_ref().map(|s| !s.is_live()).unwrap_or(false);
+        let should_resume = auto_resume && sess.as_ref().is_some_and(|s| !s.is_live());
         self.terminal_view
             .update(cx, |tv, cx| tv.set_session(sess, cx));
+        self.sync_companion_to_active(cx);
         let fh = self.terminal_view.read(cx).focus_handle(cx);
         fh.focus(window, cx);
 
-        if should_auto_resume {
+        if should_resume {
             self.resume_session(session_id, false, window, cx);
         }
         if self.right_panel_open {
@@ -669,6 +1144,325 @@ impl BresoWorkspace {
             self.refresh_active_files_root(cx);
         }
         cx.notify();
+    }
+
+    pub fn open_add_ssh_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_context_menu = None;
+        self.proxy_menu_open = false;
+        self.external_menu_open = false;
+        self.ssh_host_input.update(cx, |i, cx| i.clear(cx));
+        self.ssh_path_input.update(cx, |i, cx| i.clear(cx));
+        self.ssh_name_input.update(cx, |i, cx| i.clear(cx));
+        self.ssh_identity_input.update(cx, |i, cx| i.clear(cx));
+        self.ssh_password_input.update(cx, |i, cx| i.clear(cx));
+        self.modal = ActiveModal::AddSshProject {
+            editing_project_id: None,
+            use_tmux: true,
+            forward_proxy: true,
+            has_saved_password: false,
+        };
+        let fh = self.ssh_host_input.read(cx).focus_handle(cx);
+        fh.focus(window, cx);
+        cx.notify();
+
+        // Discover `~/.ssh/config` host aliases asynchronously (read-only, zero key/credential reads)
+        cx.spawn(async move |weak, cx| {
+            let hosts = cx
+                .background_executor()
+                .spawn(async move { remote_ssh::parse_ssh_config_hosts() })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.ssh_config_hosts = hosts;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_edit_ssh_modal(
+        &mut self,
+        project_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_context_menu = None;
+        self.proxy_menu_open = false;
+        self.external_menu_open = false;
+        let Some(proj) = self
+            .config
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .cloned()
+        else {
+            return;
+        };
+        let WorkspaceTarget::Ssh {
+            host,
+            port,
+            remote_path,
+            identity_file,
+            use_keychain_password,
+            use_tmux,
+            forward_proxy,
+        } = proj.target
+        else {
+            return;
+        };
+
+        let host_display = if let Some(p) = port {
+            format!("{host}:{p}")
+        } else {
+            host
+        };
+        self.ssh_host_input
+            .update(cx, |i, cx| i.set_text(host_display, cx));
+        self.ssh_path_input
+            .update(cx, |i, cx| i.set_text(remote_path, cx));
+        self.ssh_name_input
+            .update(cx, |i, cx| i.set_text(proj.name, cx));
+        self.ssh_identity_input.update(cx, |i, cx| {
+            i.set_text(identity_file.unwrap_or_default(), cx)
+        });
+        self.ssh_password_input.update(cx, |i, cx| i.clear(cx));
+
+        self.modal = ActiveModal::AddSshProject {
+            editing_project_id: Some(proj.id),
+            use_tmux,
+            forward_proxy,
+            has_saved_password: use_keychain_password,
+        };
+        // Focus the top NAME input with text selected so renaming a RemoteHost works on the very first keystroke.
+        self.ssh_name_input.update(cx, |i, cx| i.select_all(cx));
+        let fh = self.ssh_name_input.read(cx).focus_handle(cx);
+        fh.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn pick_ssh_identity_file(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select SSH Private Key / Certificate (.pem, id_ed25519)".into()),
+        });
+        cx.spawn(async move |weak, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(path) = paths.into_iter().next() {
+                    let path_str = path.to_string_lossy().to_string();
+                    let _ = weak.update(cx, |this, cx| {
+                        this.ssh_identity_input
+                            .update(cx, |i, cx| i.set_text(path_str, cx));
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn clear_saved_ssh_password(&mut self, cx: &mut Context<Self>) {
+        let (editing_id, use_tmux, forward_proxy) = match self.modal.clone() {
+            ActiveModal::AddSshProject {
+                editing_project_id,
+                use_tmux,
+                forward_proxy,
+                ..
+            } => (editing_project_id, use_tmux, forward_proxy),
+            _ => return,
+        };
+        if let Some(ref pid) = editing_id {
+            if let Some(proj) = self.config.projects.iter_mut().find(|p| &p.id == pid) {
+                if let Some(account) = proj.target.keychain_account() {
+                    let _ = platform::delete_secret(&account);
+                }
+                if let WorkspaceTarget::Ssh {
+                    ref mut use_keychain_password,
+                    ..
+                } = proj.target
+                {
+                    *use_keychain_password = false;
+                }
+            }
+            for t in &mut self.tasks {
+                if t.project_id == *pid {
+                    if let WorkspaceTarget::Ssh {
+                        ref mut use_keychain_password,
+                        ..
+                    } = t.target
+                    {
+                        *use_keychain_password = false;
+                    }
+                    let _ = task_store::upsert_task(t.clone());
+                }
+            }
+            self.save_config_now(cx);
+        }
+        self.ssh_password_input.update(cx, |i, cx| i.clear(cx));
+        self.modal = ActiveModal::AddSshProject {
+            editing_project_id: editing_id,
+            use_tmux,
+            forward_proxy,
+            has_saved_password: false,
+        };
+        let msg = if self.config.language.is_zh() {
+            format!("已从 {} 中移除密码", platform::keychain_display_name())
+        } else {
+            format!(
+                "Removed password from {}",
+                platform::keychain_display_name()
+            )
+        };
+        self.set_toast(msg, false, cx);
+        cx.notify();
+    }
+
+    pub fn submit_add_ssh_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (editing_project_id, use_tmux, forward_proxy, had_saved_pw) = match self.modal.clone() {
+            ActiveModal::AddSshProject {
+                editing_project_id,
+                use_tmux,
+                forward_proxy,
+                has_saved_password,
+            } => (
+                editing_project_id,
+                use_tmux,
+                forward_proxy,
+                has_saved_password,
+            ),
+            _ => (None, true, true, false),
+        };
+        let raw_host = self.ssh_host_input.read(cx).text().to_string();
+        let raw_path = self.ssh_path_input.read(cx).text().to_string();
+        let raw_name = self.ssh_name_input.read(cx).text().trim().to_string();
+        let raw_identity = self.ssh_identity_input.read(cx).text().trim().to_string();
+        let raw_password = self.ssh_password_input.read(cx).text().to_string();
+
+        let parsed = match remote_ssh::parse_ssh_target_input(&raw_host, &raw_path) {
+            Ok(p) => p,
+            Err(e) => {
+                self.set_toast(e, true, cx);
+                return;
+            }
+        };
+
+        let identity_file = if raw_identity.is_empty() {
+            None
+        } else {
+            Some(raw_identity)
+        };
+
+        let mut use_keychain_password = had_saved_pw;
+        let provisional_target = WorkspaceTarget::Ssh {
+            host: parsed.host.clone(),
+            port: parsed.port,
+            remote_path: parsed.remote_path.clone(),
+            identity_file: identity_file.clone(),
+            use_keychain_password: true,
+            use_tmux,
+            forward_proxy,
+        };
+
+        if !raw_password.is_empty() {
+            if let Some(account) = provisional_target.keychain_account() {
+                if let Err(e) = platform::store_secret(&account, &raw_password) {
+                    self.set_toast(e, true, cx);
+                    return;
+                }
+                use_keychain_password = true;
+            }
+            // Immediately scrub password from UI input state once persisted to OS Keychain
+            self.ssh_password_input.update(cx, |i, cx| i.clear(cx));
+        }
+
+        let target = WorkspaceTarget::Ssh {
+            host: parsed.host.clone(),
+            port: parsed.port,
+            remote_path: parsed.remote_path.clone(),
+            identity_file,
+            use_keychain_password,
+            use_tmux,
+            forward_proxy,
+        };
+
+        let default_name = {
+            let leaf = parsed
+                .remote_path
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if leaf.is_empty() || leaf == "~" {
+                parsed.host.clone()
+            } else {
+                leaf.to_string()
+            }
+        };
+        let name = if raw_name.is_empty() {
+            default_name
+        } else {
+            raw_name.clone()
+        };
+
+        if let Some(edit_id) = editing_project_id {
+            if let Some(proj) = self.config.projects.iter_mut().find(|p| p.id == edit_id) {
+                proj.name = name;
+                proj.path = parsed.remote_path.clone();
+                proj.target = target.clone();
+            }
+            for t in &mut self.tasks {
+                if t.project_id == edit_id {
+                    t.target = target.clone();
+                    t.cwd = parsed.remote_path.clone();
+                    let _ = task_store::upsert_task(t.clone());
+                }
+            }
+            self.remote_agent_probes.remove(&edit_id);
+            self.save_config_now(cx);
+            self.close_modal(window, cx);
+            let msg = self
+                .t("SSH connection updated", "SSH 连接已更新")
+                .to_string();
+            self.set_toast(msg, false, cx);
+            return;
+        }
+
+        if let Some(existing) = self
+            .config
+            .projects
+            .iter_mut()
+            .find(|p| p.target.same_endpoint(&target))
+        {
+            if !raw_name.is_empty() {
+                existing.name = raw_name;
+            }
+            existing.target = target;
+            let pid = existing.id.clone();
+            self.remote_agent_probes.remove(&pid);
+            self.save_config_now(cx);
+            self.open_new_task_modal(&pid, cx);
+            return;
+        }
+
+        let id = uuid::Uuid::new_v4().to_string();
+        let now = now_secs();
+        let project = Project {
+            id: id.clone(),
+            name,
+            path: parsed.remote_path.clone(),
+            target,
+            default_agent_id: None,
+            proxy_override: None,
+            created_at: now,
+            collapsed: false,
+            pinned: false,
+            group_id: None,
+        };
+        self.project_branches.insert(id.clone(), None);
+        self.config.projects.push(project);
+        self.save_config_now(cx);
+        self.open_new_task_modal(&id, cx);
     }
 
     pub fn add_project_via_picker(&mut self, cx: &mut Context<Self>) {
@@ -707,6 +1501,7 @@ impl BresoWorkspace {
             id: id.clone(),
             name,
             path: path_str.clone(),
+            target: WorkspaceTarget::Local,
             default_agent_id: None,
             proxy_override: None,
             created_at: now,
@@ -736,10 +1531,33 @@ impl BresoWorkspace {
             self.runtime
                 .spawn(async move { pm.remove_session(&sid_owned).await });
         }
+        let removed_keychain_account = self
+            .config
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .and_then(|p| match &p.target {
+                WorkspaceTarget::Ssh {
+                    use_keychain_password: true,
+                    ..
+                } => p.target.keychain_account(),
+                _ => None,
+            });
         let _ = task_store::remove_tasks_for_project(project_id);
         self.tasks.retain(|t| t.project_id != project_id);
         self.config.projects.retain(|p| p.id != project_id);
+        if let Some(account) = removed_keychain_account {
+            let still_used = self
+                .config
+                .projects
+                .iter()
+                .any(|p| p.target.keychain_account().as_deref() == Some(account.as_str()));
+            if !still_used {
+                let _ = platform::delete_secret(&account);
+            }
+        }
         self.project_branches.remove(project_id);
+        self.remote_agent_probes.remove(project_id);
         self.save_config_now(cx);
 
         if self
@@ -767,13 +1585,85 @@ impl BresoWorkspace {
         self.proxy_menu_open = false;
         self.external_menu_open = false;
         self.new_task_title_input.update(cx, |i, cx| i.clear(cx));
+        let proj_opt = self
+            .config
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .cloned();
+        let agy_has_folder_history = proj_opt
+            .as_ref()
+            .is_some_and(|p| !p.target.is_ssh() && has_agy_cached_conversation(&p.path));
+        let is_git_repo = proj_opt.as_ref().is_some_and(|p| {
+            !p.target.is_ssh() && git_worktree::is_git_repo(std::path::Path::new(&p.path))
+        });
+        let use_worktree = is_git_repo && self.config.default_git_worktree;
         // Unified rule for ALL directories (new or existing):
         // if this directory has a prior session for the chosen agent, continue it; otherwise start fresh.
         self.modal = ActiveModal::NewTask {
             project_id: project_id.to_string(),
             launch_mode: LaunchMode::ContinueLast,
+            agy_has_folder_history,
+            is_git_repo,
+            use_worktree,
         };
+        if let Some(proj) = proj_opt {
+            if proj.target.is_ssh() {
+                self.probe_remote_agents_for_project(&proj.id, false, cx);
+            }
+        }
         cx.notify();
+    }
+
+    pub fn probe_remote_agents_for_project(
+        &mut self,
+        project_id: &str,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !force
+            && matches!(
+                self.remote_agent_probes.get(project_id),
+                Some(RemoteAgentProbeState::Probing | RemoteAgentProbeState::Detected(_))
+            )
+        {
+            return;
+        }
+        let Some(target) = self
+            .config
+            .projects
+            .iter()
+            .find(|p| p.id == project_id && p.target.is_ssh())
+            .map(|p| p.target.clone())
+        else {
+            return;
+        };
+        let pid = project_id.to_string();
+        let agents = self.config.agents.clone();
+        self.remote_agent_probes
+            .insert(pid.clone(), RemoteAgentProbeState::Probing);
+        cx.notify();
+
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { remote_ssh::probe_remote_agents(&target, &agents) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                match res {
+                    Ok(detected) => {
+                        this.remote_agent_probes
+                            .insert(pid, RemoteAgentProbeState::Detected(detected));
+                    }
+                    Err(_) => {
+                        this.remote_agent_probes
+                            .insert(pid, RemoteAgentProbeState::Unavailable);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn submit_new_task_default_agent(
@@ -782,24 +1672,38 @@ impl BresoWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (project_id, launch_mode) = match self.modal.clone() {
+        let (project_id, launch_mode, use_worktree) = match self.modal.clone() {
             ActiveModal::NewTask {
                 project_id,
                 launch_mode,
-            } => (project_id, launch_mode),
+                use_worktree,
+                ..
+            } => (project_id, launch_mode, use_worktree),
             _ => return,
+        };
+        let is_ssh = self
+            .config
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .is_some_and(|p| p.target.is_ssh());
+        let detected_list: Option<&[DetectedAgent]> = if is_ssh {
+            match self.remote_agent_probes.get(&project_id) {
+                Some(RemoteAgentProbeState::Detected(list)) => Some(list.as_slice()),
+                _ => None,
+            }
+        } else {
+            Some(self.env.detected_agents.as_slice())
         };
         let default_agent_id = self
             .config
             .agents
             .iter()
             .find(|a| {
-                a.id != "shell"
-                    && self
-                        .env
-                        .detected_agents
-                        .iter()
-                        .any(|d| d.id == a.id && d.available)
+                !a.hidden
+                    && a.id != "shell"
+                    && detected_list
+                        .is_none_or(|list| list.iter().any(|d| d.id == a.id && d.available))
             })
             .map(|a| a.id.clone())
             .unwrap_or_else(|| "shell".to_string());
@@ -809,6 +1713,7 @@ impl BresoWorkspace {
             launch_mode,
             Some(title),
             None,
+            use_worktree,
             window,
             cx,
         );
@@ -822,27 +1727,49 @@ impl BresoWorkspace {
         launch_mode: LaunchMode,
         custom_title_raw: Option<String>,
         initial_command: Option<String>,
+        use_worktree: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        let Some(project) = self
+    ) -> Option<String> {
+        let project = self
             .config
             .projects
             .iter()
             .find(|p| p.id == project_id)
-            .cloned()
-        else {
-            return;
-        };
-        let Some(agent) = self
+            .cloned()?;
+        let agent = self
             .config
             .agents
             .iter()
             .find(|a| a.id == agent_id)
-            .cloned()
-        else {
-            return;
+            .cloned()?;
+
+        let trimmed_title = custom_title_raw
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let (title, custom_title) = match trimmed_title {
+            Some(t) => (t, true),
+            None => (agent.name.clone(), false),
         };
+
+        let (effective_cwd, worktree_path, worktree_branch) =
+            if use_worktree && !project.target.is_ssh() {
+                match git_worktree::create_task_worktree(&project.path, &title) {
+                    Ok(wt) => (
+                        wt.worktree_path.clone(),
+                        Some(wt.worktree_path),
+                        Some(wt.branch),
+                    ),
+                    Err(e) => {
+                        self.set_toast(e, true, cx);
+                        return None;
+                    }
+                }
+            } else {
+                (project.path.clone(), None, None)
+            };
 
         let proxy_mode = project
             .proxy_override
@@ -855,25 +1782,30 @@ impl BresoWorkspace {
             Ok(v) => v,
             Err(e) => {
                 self.set_toast(e, true, cx);
-                return;
+                return None;
             }
         };
 
         let has_sibling_live_agy = agent.id == "agy"
             && self.sessions.list_infos().values().any(|other| {
-                other.project_id == project.id && other.agent_id == "agy" && other.is_live
+                other.project_id == project.id
+                    && other.cwd == effective_cwd
+                    && other.agent_id == "agy"
+                    && other.is_live
             });
 
         let override_args = match launch_mode {
             LaunchMode::Fresh => None,
             LaunchMode::ContinueLast => {
-                if agent.resume_args.is_empty() {
+                if agent.resume_args.is_empty() || worktree_path.is_some() {
                     None
                 } else if agent.id == "agy" {
-                    // Unified folder-scoped rule: only pass `agy --continue` when THIS exact folder
-                    // has a cached conversation (and no sibling tab already holds it); otherwise start fresh
-                    // so `agy --continue` never falls back to another folder's idle conversation.
-                    if !has_sibling_live_agy && has_agy_cached_conversation(&project.path) {
+                    // Unified folder-scoped rule: for local projects, only pass `agy --continue` when
+                    // THIS exact folder has a cached conversation (and no sibling tab already holds it).
+                    // For SSH projects, let the remote host's `agy` handle `--continue`.
+                    if !has_sibling_live_agy
+                        && (project.target.is_ssh() || has_agy_cached_conversation(&effective_cwd))
+                    {
                         Some(agent.resume_args.clone())
                     } else {
                         None
@@ -891,24 +1823,17 @@ impl BresoWorkspace {
             }
         };
 
-        let trimmed_title = custom_title_raw
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let (title, custom_title) = match trimmed_title {
-            Some(t) => (t, true),
-            None => (agent.name.clone(), false),
-        };
-
         let (cols, rows) = self.terminal_view.read(cx).grid_dims();
         let hook_endpoint = self.hook_server.as_ref().map(|h| (h.port, h.token.clone()));
 
         let req = SpawnSessionRequest {
             session_id: session_id.clone(),
             project_id: project.id.clone(),
-            cwd: project.path.clone(),
-            shell: self.env.shell.clone(),
+            cwd: effective_cwd,
+            target: project.target.clone(),
+            worktree_path: worktree_path.clone(),
+            worktree_branch: worktree_branch.clone(),
+            shell: self.effective_shell(),
             agent: agent.clone(),
             override_args,
             title: title.clone(),
@@ -924,6 +1849,7 @@ impl BresoWorkspace {
             hook_endpoint,
         };
 
+        let proxy_allocated = prepared_proxy.local_port.is_some();
         match self.sessions.spawn_or_restart(req, false) {
             Ok(sess) => {
                 let info = sess.info_snapshot();
@@ -939,20 +1865,37 @@ impl BresoWorkspace {
                     }
                 }
 
-                self.active_session_id = Some(session_id);
+                self.active_session_id = Some(session_id.clone());
                 self.modal = ActiveModal::None;
                 self.terminal_view
                     .update(cx, |tv, cx| tv.set_session(Some(sess), cx));
+                self.sync_companion_to_active(cx);
                 let fh = self.terminal_view.read(cx).focus_handle(cx);
                 fh.focus(window, cx);
+                if let Some(ref br) = worktree_branch {
+                    let msg = if self.config.language.is_zh() {
+                        format!("已创建隔离 Worktree：{br}")
+                    } else {
+                        format!("Isolated worktree created: {br}")
+                    };
+                    self.set_toast(msg, false, cx);
+                }
                 if self.right_panel_open {
                     self.refresh_git_changes_now(cx);
                     self.refresh_active_files_root(cx);
                 }
                 cx.notify();
+                Some(session_id)
             }
             Err(e) => {
+                if proxy_allocated {
+                    let pm = Arc::clone(&self.proxy_manager);
+                    let sid_drop = session_id;
+                    self.runtime
+                        .spawn(async move { pm.remove_session(&sid_drop).await });
+                }
                 self.set_toast(format!("Failed starting session: {e}"), true, cx);
+                None
             }
         }
     }
@@ -965,6 +1908,9 @@ impl BresoWorkspace {
         cx: &mut Context<Self>,
     ) {
         self.open_context_menu = None;
+        if !fresh_restart && self.sessions.get(session_id).is_some_and(|s| s.is_live()) {
+            return;
+        }
         let info = if let Some(s) = self.sessions.get(session_id) {
             s.info_snapshot()
         } else if let Some(t) = self.tasks.iter().find(|t| t.id == session_id) {
@@ -996,7 +1942,18 @@ impl BresoWorkspace {
             }
         };
 
-        let target_cwd = if std::path::Path::new(&info.cwd).is_dir() {
+        let target = if info.target.is_ssh() {
+            info.target.clone()
+        } else {
+            self.config
+                .projects
+                .iter()
+                .find(|p| p.id == info.project_id)
+                .map(|p| p.target.clone())
+                .unwrap_or(WorkspaceTarget::Local)
+        };
+
+        let target_cwd = if target.is_ssh() || std::path::Path::new(&info.cwd).is_dir() {
             info.cwd.clone()
         } else {
             self.config
@@ -1009,7 +1966,9 @@ impl BresoWorkspace {
 
         // Unified folder-scoped rule for `agy`: only pass `--continue` when THIS exact folder has a
         // cached conversation and no other live `agy` tab in this project already holds it.
+        // For remote SSH projects, let the remote host's own `agy` handle `--continue`.
         let agy_can_continue = agent.id != "agy"
+            || target.is_ssh()
             || (has_agy_cached_conversation(&target_cwd)
                 && !self.sessions.list_infos().values().any(|other| {
                     other.id != session_id
@@ -1034,7 +1993,10 @@ impl BresoWorkspace {
             session_id: session_id.to_string(),
             project_id: info.project_id.clone(),
             cwd: target_cwd,
-            shell: self.env.shell.clone(),
+            target,
+            worktree_path: info.worktree_path.clone(),
+            worktree_branch: info.worktree_branch.clone(),
+            shell: self.effective_shell(),
             agent,
             override_args,
             title: info.title.clone(),
@@ -1050,6 +2012,7 @@ impl BresoWorkspace {
             hook_endpoint,
         };
 
+        let proxy_allocated = prepared_proxy.local_port.is_some();
         match self.sessions.spawn_or_restart(req, !fresh_restart) {
             Ok(sess) => {
                 if self.active_session_id.as_deref() == Some(session_id) {
@@ -1061,6 +2024,12 @@ impl BresoWorkspace {
                 cx.notify();
             }
             Err(e) => {
+                if proxy_allocated {
+                    let pm = Arc::clone(&self.proxy_manager);
+                    let sid_drop = session_id.to_string();
+                    self.runtime
+                        .spawn(async move { pm.remove_session(&sid_drop).await });
+                }
                 self.set_toast(format!("Failed resuming session: {e}"), true, cx);
             }
         }
@@ -1073,26 +2042,77 @@ impl BresoWorkspace {
         cx: &mut Context<Self>,
     ) {
         self.open_context_menu = None;
-        if let Some(sess) = self.sessions.get(session_id) {
-            let info = sess.info_snapshot();
-            if info.status == SessionStatus::Running {
+        let info_opt = self
+            .sessions
+            .get(session_id)
+            .map(|s| s.info_snapshot())
+            .or_else(|| {
+                self.tasks
+                    .iter()
+                    .find(|t| t.id == session_id)
+                    .map(|t| t.to_stopped_session_info())
+            });
+        if let Some(info) = info_opt {
+            let is_running = info.status == SessionStatus::Running;
+            let has_worktree = info
+                .worktree_path
+                .as_deref()
+                .is_some_and(|p| std::path::Path::new(p).exists());
+            if is_running || has_worktree {
+                let worktree_dirty = info
+                    .worktree_path
+                    .as_deref()
+                    .is_some_and(git_worktree::worktree_is_dirty);
                 self.modal = ActiveModal::ConfirmClose {
                     session_id: session_id.to_string(),
                     title: info.title,
+                    is_running,
+                    worktree_path: if has_worktree {
+                        info.worktree_path
+                    } else {
+                        None
+                    },
+                    worktree_branch: info.worktree_branch,
+                    worktree_dirty,
                 };
                 cx.notify();
                 return;
             }
         }
-        self.force_close_session(session_id, window, cx);
+        self.force_close_session(session_id, false, window, cx);
     }
 
     pub fn force_close_session(
         &mut self,
         session_id: &str,
+        remove_worktree: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let wt_cleanup = if remove_worktree {
+            self.tasks
+                .iter()
+                .find(|t| t.id == session_id)
+                .and_then(|t| {
+                    let wt = t.worktree_path.clone()?;
+                    let repo = self
+                        .config
+                        .projects
+                        .iter()
+                        .find(|p| p.id == t.project_id)
+                        .map(|p| p.path.clone())?;
+                    Some((repo, wt))
+                })
+        } else {
+            None
+        };
+
+        // Always terminate any companion split shell bound to this task
+        if let Some(comp) = self.companion_sessions.remove(session_id) {
+            comp.terminate_process_async();
+        }
+        self.notified_attention_sessions.remove(session_id);
+
         self.sessions.close_session(session_id);
         let pm = Arc::clone(&self.proxy_manager);
         let sid_owned = session_id.to_string();
@@ -1100,6 +2120,29 @@ impl BresoWorkspace {
             .spawn(async move { pm.remove_session(&sid_owned).await });
         let _ = task_store::remove_task(session_id);
         self.tasks.retain(|t| t.id != session_id);
+
+        if let Some((repo_root, wt_path)) = wt_cleanup {
+            cx.spawn(async move |weak, cx| {
+                let res =
+                    cx.background_executor()
+                        .spawn(async move {
+                            git_worktree::remove_task_worktree(&repo_root, &wt_path, true)
+                        })
+                        .await;
+                let _ = weak.update(cx, |this, cx| match res {
+                    Ok(()) => {
+                        let msg = this
+                            .t("Worktree removed cleanly", "已清理任务隔离 Worktree")
+                            .to_string();
+                        this.set_toast(msg, false, cx);
+                    }
+                    Err(e) => {
+                        this.set_toast(e, true, cx);
+                    }
+                });
+            })
+            .detach();
+        }
 
         if self.active_session_id.as_deref() == Some(session_id) {
             self.active_session_id = self.tasks.first().map(|t| t.id.clone());
@@ -1109,6 +2152,7 @@ impl BresoWorkspace {
                 .and_then(|id| self.sessions.get(id));
             self.terminal_view
                 .update(cx, |tv, cx| tv.set_session(next, cx));
+            self.sync_companion_to_active(cx);
             if self.right_panel_open {
                 self.refresh_git_changes_now(cx);
                 self.refresh_active_files_root(cx);
@@ -1150,7 +2194,13 @@ impl BresoWorkspace {
                 t.proxy_mode = new_mode;
                 let _ = task_store::upsert_task(t.clone());
             }
-            self.set_toast("Proxy hot-switched for running session", false, cx);
+            let msg = self
+                .t(
+                    "Proxy hot-switched for running session",
+                    "已为当前运行会话热切换代理",
+                )
+                .to_string();
+            self.set_toast(msg, false, cx);
         } else {
             self.sessions
                 .update_proxy_mode(&sid, new_mode.clone(), None);
@@ -1158,11 +2208,13 @@ impl BresoWorkspace {
                 t.proxy_mode = new_mode;
                 let _ = task_store::upsert_task(t.clone());
             }
-            self.set_toast(
-                "Proxy updated — restart session to re-wire Follow Terminal env",
-                false,
-                cx,
-            );
+            let msg = self
+                .t(
+                    "Proxy updated — restart session to re-wire Follow Terminal env",
+                    "代理已更新 — 请重启会话以重新生效",
+                )
+                .to_string();
+            self.set_toast(msg, false, cx);
         }
         cx.notify();
     }
@@ -1207,6 +2259,7 @@ impl BresoWorkspace {
                 .custom_command_template
                 .as_deref(),
             cwd: &info.cwd,
+            target: &info.target,
             agent: &agent,
             proxy_mode: &info.proxy_mode,
             upstream_proxy_url: upstream_url.as_deref(),
@@ -1215,11 +2268,15 @@ impl BresoWorkspace {
         };
 
         match open_in_external_terminal(&params) {
-            Ok(()) => self.set_toast(
-                format!("Opened in {}", external_kind_label(&kind)),
-                false,
-                cx,
-            ),
+            Ok(()) => {
+                let lbl = external_kind_label(&kind);
+                let msg = if self.config.language.is_zh() {
+                    format!("已在 {lbl} 中打开")
+                } else {
+                    format!("Opened in {lbl}")
+                };
+                self.set_toast(msg, false, cx);
+            }
             Err(e) => self.set_toast(e, true, cx),
         }
     }
@@ -1354,6 +2411,11 @@ impl BresoWorkspace {
         cx: &mut Context<Self>,
     ) {
         self.open_context_menu = None;
+        if let Some(ref gid) = group_id {
+            if let Some(g) = self.config.project_groups.iter_mut().find(|g| g.id == *gid) {
+                g.collapsed = false;
+            }
+        }
         if let Some(p) = self.config.projects.iter_mut().find(|p| p.id == project_id) {
             p.group_id = group_id;
             if p.group_id.is_some() {
@@ -1364,26 +2426,38 @@ impl BresoWorkspace {
         cx.notify();
     }
 
-    pub fn reorder_project(&mut self, source_id: &str, target_id: &str, cx: &mut Context<Self>) {
-        if source_id == target_id {
-            return;
+    pub fn drop_project_to_bucket(
+        &mut self,
+        project_id: &str,
+        pinned: bool,
+        group_id: Option<String>,
+        at_end: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_context_menu = None;
+        if let Some(ref gid) = group_id {
+            if let Some(g) = self.config.project_groups.iter_mut().find(|g| g.id == *gid) {
+                g.collapsed = false;
+            }
         }
-        let Some(src_idx) = self.config.projects.iter().position(|p| p.id == source_id) else {
-            return;
-        };
-        let mut item = self.config.projects.remove(src_idx);
-        let Some(dst_idx) = self.config.projects.iter().position(|p| p.id == target_id) else {
-            self.config.projects.push(item);
-            return;
-        };
-        // Adopt target's group/pinned bucket so drop feels intuitive
-        let target_pinned = self.config.projects[dst_idx].pinned;
-        let target_group = self.config.projects[dst_idx].group_id.clone();
-        item.pinned = target_pinned;
-        item.group_id = if target_pinned { None } else { target_group };
-        self.config.projects.insert(dst_idx, item);
-        self.save_config_now(cx);
-        cx.notify();
+        if move_project_to_bucket_edge_in_vec(
+            &mut self.config.projects,
+            project_id,
+            pinned,
+            group_id,
+            at_end,
+        ) {
+            self.save_config_now(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn reorder_project(&mut self, source_id: &str, target_id: &str, cx: &mut Context<Self>) {
+        self.open_context_menu = None;
+        if reorder_project_in_vec(&mut self.config.projects, source_id, target_id) {
+            self.save_config_now(cx);
+            cx.notify();
+        }
     }
 
     pub fn move_project_relative(
@@ -1393,17 +2467,7 @@ impl BresoWorkspace {
         cx: &mut Context<Self>,
     ) {
         self.open_context_menu = None;
-        let Some(idx) = self.config.projects.iter().position(|p| p.id == project_id) else {
-            return;
-        };
-        let target = if delta < 0 {
-            idx.saturating_sub(delta.unsigned_abs())
-        } else {
-            (idx + delta as usize).min(self.config.projects.len().saturating_sub(1))
-        };
-        if target != idx {
-            let item = self.config.projects.remove(idx);
-            self.config.projects.insert(target, item);
+        if move_project_relative_in_vec(&mut self.config.projects, project_id, delta) {
             self.save_config_now(cx);
             cx.notify();
         }
@@ -1413,24 +2477,29 @@ impl BresoWorkspace {
         &mut self,
         source_session_id: &str,
         target_project_id: &str,
-        before_session_id: Option<&str>,
+        target_session_id: Option<&str>,
         cx: &mut Context<Self>,
     ) {
-        let Some(src_idx) = self.tasks.iter().position(|t| t.id == source_session_id) else {
+        self.open_context_menu = None;
+        let Some(changed_project) = reorder_tasks_in_vec(
+            &mut self.tasks,
+            source_session_id,
+            target_project_id,
+            target_session_id,
+        ) else {
             return;
         };
-        let mut task = self.tasks.remove(src_idx);
-        let changed_project = task.project_id != target_project_id;
-        task.project_id = target_project_id.to_string();
 
-        if let Some(before_id) = before_session_id {
-            if let Some(dst_idx) = self.tasks.iter().position(|t| t.id == before_id) {
-                self.tasks.insert(dst_idx, task);
-            } else {
-                self.tasks.insert(0, task);
+        if let Some(p) = self
+            .config
+            .projects
+            .iter_mut()
+            .find(|p| p.id == target_project_id)
+        {
+            if p.collapsed {
+                p.collapsed = false;
+                self.save_config_now(cx);
             }
-        } else {
-            self.tasks.insert(0, task);
         }
 
         let ordered_ids: Vec<String> = self.tasks.iter().map(|t| t.id.clone()).collect();
@@ -1504,6 +2573,8 @@ impl BresoWorkspace {
         let resolved = self.resolved_theme();
         self.terminal_view
             .update(cx, |tv, cx| tv.set_theme(resolved, cx));
+        self.companion_terminal_view
+            .update(cx, |tv, cx| tv.set_theme(resolved, cx));
         self.save_config_now(cx);
         cx.notify();
     }
@@ -1512,6 +2583,8 @@ impl BresoWorkspace {
         self.font_family = family.to_string();
         self.config.terminal_font_family = Some(family.to_string());
         self.terminal_view
+            .update(cx, |tv, cx| tv.set_font_family(family.to_string(), cx));
+        self.companion_terminal_view
             .update(cx, |tv, cx| tv.set_font_family(family.to_string(), cx));
         self.save_config_now(cx);
         cx.notify();
@@ -1522,6 +2595,8 @@ impl BresoWorkspace {
         self.config.terminal_font_size = Some(clamped);
         self.terminal_view
             .update(cx, |tv, cx| tv.set_font_size_silent(clamped, cx));
+        self.companion_terminal_view
+            .update(cx, |tv, cx| tv.set_font_size_silent(clamped, cx));
         self.save_config_now(cx);
         cx.notify();
     }
@@ -1531,7 +2606,710 @@ impl BresoWorkspace {
         self.config.terminal_line_spacing = Some(clamped);
         self.terminal_view
             .update(cx, |tv, cx| tv.set_line_spacing(clamped, cx));
+        self.companion_terminal_view
+            .update(cx, |tv, cx| tv.set_line_spacing(clamped, cx));
         self.save_config_now(cx);
+        cx.notify();
+    }
+
+    pub fn set_default_git_worktree(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.config.default_git_worktree = enabled;
+        self.save_config_now(cx);
+        cx.notify();
+    }
+
+    pub fn set_desktop_notifications(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.config.desktop_notifications = enabled;
+        self.save_config_now(cx);
+        cx.notify();
+    }
+
+    fn check_and_send_attention_notifications(&mut self) {
+        let infos = self.sessions.list_infos();
+        // Prune sessions that are no longer Attention so future turns trigger a fresh notification
+        self.notified_attention_sessions.retain(|sid| {
+            infos
+                .get(sid)
+                .is_some_and(|i| i.status == SessionStatus::Attention)
+        });
+        if !self.config.desktop_notifications {
+            return;
+        }
+        let lang = self.config.language;
+        for (sid, info) in infos {
+            if info.status != SessionStatus::Attention {
+                continue;
+            }
+            let is_currently_viewed =
+                self.window_is_active && self.active_session_id.as_deref() == Some(sid.as_str());
+            if is_currently_viewed {
+                continue;
+            }
+            if !self.notified_attention_sessions.insert(sid.clone()) {
+                continue;
+            }
+            let proj_name = self
+                .config
+                .projects
+                .iter()
+                .find(|p| p.id == info.project_id)
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| "Breso".to_string());
+            let body = if lang.is_zh() {
+                format!("{} · {} 等待你的输入或审批", info.agent_name, info.title)
+            } else {
+                format!(
+                    "{} · {} is waiting for your input",
+                    info.agent_name, info.title
+                )
+            };
+            notifications::send_desktop_notification("Breso", &proj_name, &body, Some(&sid));
+        }
+    }
+
+    // ─── Feature 4: In-Task Collapsible Companion Shell ─────────────────────────────────
+
+    pub fn toggle_companion_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.companion_open {
+            self.companion_open = false;
+            let fh = self.terminal_view.read(cx).focus_handle(cx);
+            fh.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        let Some(info) = self.active_session_info() else {
+            return;
+        };
+        self.companion_open = true;
+        if !self.companion_sessions.contains_key(&info.id) {
+            self.spawn_companion_for_session(&info, cx);
+        }
+        self.sync_companion_to_active(cx);
+        let fh = self.companion_terminal_view.read(cx).focus_handle(cx);
+        fh.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn close_companion_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(sid) = self.active_session_id.clone() {
+            if let Some(comp) = self.companion_sessions.remove(&sid) {
+                comp.terminate_process_async();
+            }
+        }
+        self.companion_open = false;
+        self.companion_terminal_view
+            .update(cx, |tv, cx| tv.set_session(None, cx));
+        let fh = self.terminal_view.read(cx).focus_handle(cx);
+        fh.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn adjust_companion_height(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.companion_height = (self.companion_height + delta).clamp(130.0, 480.0);
+        cx.notify();
+    }
+
+    fn spawn_companion_for_session(&mut self, parent: &SessionInfo, cx: &mut Context<Self>) {
+        let shell_agent = self
+            .config
+            .agents
+            .iter()
+            .find(|a| a.id == "shell")
+            .cloned()
+            .unwrap_or_else(|| {
+                crate::models::default_agent_presets()
+                    .into_iter()
+                    .find(|a| a.id == "shell")
+                    .expect("shell preset exists")
+            });
+        let comp_id = format!("companion-{}", parent.id);
+        let prepared_proxy = self
+            .prepare_proxy_for_session(&comp_id, &parent.proxy_mode)
+            .unwrap_or(PreparedProxy {
+                local_port: None,
+                ca_cert_path: None,
+                no_proxy_rules: self.config.no_proxy_rules.clone(),
+            });
+        let (cols, rows) = self.companion_terminal_view.read(cx).grid_dims();
+        let req = SpawnSessionRequest {
+            session_id: comp_id,
+            project_id: parent.project_id.clone(),
+            cwd: parent.cwd.clone(),
+            target: parent.target.clone(),
+            worktree_path: parent.worktree_path.clone(),
+            worktree_branch: parent.worktree_branch.clone(),
+            shell: self.effective_shell(),
+            agent: shell_agent,
+            override_args: None,
+            title: "Shell".to_string(),
+            custom_title: true,
+            initial_command: None,
+            proxy_mode: parent.proxy_mode.clone(),
+            local_proxy_port: prepared_proxy.local_port,
+            no_proxy_rules: prepared_proxy.no_proxy_rules,
+            ca_cert_path: prepared_proxy.ca_cert_path,
+            cols: cols.max(60),
+            rows: rows.max(8),
+            all_agents: self.config.agents.clone(),
+            hook_endpoint: None,
+        };
+        match self.sessions.spawn_ephemeral(req) {
+            Ok(sess) => {
+                self.companion_sessions.insert(parent.id.clone(), sess);
+            }
+            Err(e) => {
+                self.set_toast(e, true, cx);
+            }
+        }
+    }
+
+    fn sync_companion_to_active(&mut self, cx: &mut Context<Self>) {
+        if !self.companion_open {
+            return;
+        }
+        let Some(info) = self.active_session_info() else {
+            self.companion_terminal_view
+                .update(cx, |tv, cx| tv.set_session(None, cx));
+            return;
+        };
+        if !self.companion_sessions.contains_key(&info.id) {
+            self.spawn_companion_for_session(&info, cx);
+        }
+        let sess = self.companion_sessions.get(&info.id).cloned();
+        self.companion_terminal_view
+            .update(cx, |tv, cx| tv.set_session(sess, cx));
+    }
+
+    // ─── Feature 3: Right Panel Git Commit / Push / PR ──────────────────────────────────
+
+    pub fn sync_commit_selection_for_cwd(&mut self, cwd: &str) {
+        if self.commit_selection_cwd != cwd {
+            self.commit_selection_cwd = cwd.to_string();
+            self.selected_commit_paths.clear();
+            self.last_git_op = None;
+            self.git_log_expanded = false;
+            // Default-select files modified in THIS session (never blind `git add -A`)
+            for f in &self.workspace_activity.session_fs_files {
+                self.selected_commit_paths.insert(f.rel_path.clone());
+            }
+            if self.selected_commit_paths.is_empty() {
+                for f in &self.workspace_activity.git_changes {
+                    self.selected_commit_paths.insert(f.rel_path.clone());
+                }
+            }
+        } else {
+            // Keep selection aligned with currently existing git changes
+            let live_rels: HashSet<&str> = self
+                .workspace_activity
+                .git_changes
+                .iter()
+                .map(|c| c.rel_path.as_str())
+                .collect();
+            self.selected_commit_paths
+                .retain(|p| live_rels.contains(p.as_str()));
+            if self.selected_commit_paths.is_empty()
+                && !self.workspace_activity.session_fs_files.is_empty()
+            {
+                for f in &self.workspace_activity.session_fs_files {
+                    if live_rels.contains(f.rel_path.as_str()) {
+                        self.selected_commit_paths.insert(f.rel_path.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn toggle_commit_file_path(&mut self, rel_path: &str, cx: &mut Context<Self>) {
+        if self.selected_commit_paths.contains(rel_path) {
+            self.selected_commit_paths.remove(rel_path);
+        } else {
+            self.selected_commit_paths.insert(rel_path.to_string());
+        }
+        cx.notify();
+    }
+
+    pub fn run_git_commit(&mut self, cx: &mut Context<Self>) {
+        if self.git_op_running {
+            return;
+        }
+        let Some(info) = self.active_session_info() else {
+            return;
+        };
+        if info.target.is_ssh() || !self.workspace_activity.is_git_repo {
+            return;
+        }
+        let message = self.commit_msg_input.read(cx).text().trim().to_string();
+        let mut paths: Vec<String> = self.selected_commit_paths.iter().cloned().collect();
+        paths.sort();
+        if paths.is_empty() {
+            let msg = self
+                .t(
+                    "Select at least one file to commit",
+                    "请至少勾选一个要提交的文件",
+                )
+                .to_string();
+            self.set_toast(msg, true, cx);
+            return;
+        }
+        if message.is_empty() {
+            let msg = self
+                .t("Enter a commit message first", "请先填写提交信息")
+                .to_string();
+            self.set_toast(msg, true, cx);
+            return;
+        }
+
+        let cwd = info.cwd.clone();
+        self.git_op_running = true;
+        cx.notify();
+
+        cx.spawn(async move |weak, cx| {
+            let out = cx
+                .background_executor()
+                .spawn(async move { git_ops::git_commit_selected(&cwd, &paths, &message) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.git_op_running = false;
+                let ok = out.success;
+                this.git_log_expanded = !ok;
+                this.last_git_op = Some(out);
+                if ok {
+                    this.commit_msg_input.update(cx, |i, cx| i.clear(cx));
+                    this.selected_commit_paths.clear();
+                    this.refresh_git_changes_now(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn run_git_push(&mut self, cx: &mut Context<Self>) {
+        if self.git_op_running {
+            return;
+        }
+        let Some(info) = self.active_session_info() else {
+            return;
+        };
+        if info.target.is_ssh() || !self.workspace_activity.is_git_repo {
+            return;
+        }
+        let cwd = info.cwd.clone();
+        self.git_op_running = true;
+        cx.notify();
+
+        cx.spawn(async move |weak, cx| {
+            let out = cx
+                .background_executor()
+                .spawn(async move { git_ops::git_push_current(&cwd) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.git_op_running = false;
+                this.git_log_expanded = !out.success;
+                this.last_git_op = Some(out);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn run_gh_pr(&mut self, cx: &mut Context<Self>) {
+        if self.git_op_running {
+            return;
+        }
+        let Some(info) = self.active_session_info() else {
+            return;
+        };
+        if info.target.is_ssh() || !self.workspace_activity.is_git_repo {
+            return;
+        }
+        let cwd = info.cwd.clone();
+        let title_hint = self.commit_msg_input.read(cx).text().trim().to_string();
+        let title_opt = if title_hint.is_empty() {
+            None
+        } else {
+            Some(title_hint)
+        };
+        self.git_op_running = true;
+        cx.notify();
+
+        cx.spawn(async move |weak, cx| {
+            let out = cx
+                .background_executor()
+                .spawn(async move { git_ops::gh_create_pr(&cwd, title_opt.as_deref()) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.git_op_running = false;
+                this.git_log_expanded = !out.success;
+                this.last_git_op = Some(out);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn send_git_error_to_active_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ref op) = self.last_git_op else {
+            return;
+        };
+        let log = op.combined_log();
+        let prompt = if self.config.language.is_zh() {
+            format!(
+                "执行 `{}` 失败，请帮我排查并修复以下报错：\n{}\r",
+                op.command_display, log
+            )
+        } else {
+            format!(
+                "Running `{}` failed. Please fix this error:\n{}\r",
+                op.command_display, log
+            )
+        };
+        if let Some(sid) = self.active_session_id.clone() {
+            if let Some(sess) = self.sessions.get(&sid) {
+                if sess.is_live() {
+                    sess.write_bytes(prompt.as_bytes());
+                    let fh = self.terminal_view.read(cx).focus_handle(cx);
+                    fh.focus(window, cx);
+                    let msg = self
+                        .t(
+                            "Sent error to active agent",
+                            "已将报错发送给当前 Agent 修复",
+                        )
+                        .to_string();
+                    self.set_toast(msg, false, cx);
+                }
+            }
+        }
+    }
+
+    // ─── Feature 5: Local CLI Control Plane (`Breso list|new|send|tail|focus`) ──────────
+
+    fn resolve_ipc_session_id(&self, target: &str) -> Option<String> {
+        let q = target.trim();
+        if q.is_empty() {
+            return self.active_session_id.clone();
+        }
+        let all = self.all_session_infos();
+        all.iter()
+            .find(|s| s.id == q)
+            .or_else(|| all.iter().find(|s| s.id.starts_with(q)))
+            .or_else(|| all.iter().find(|s| s.title.eq_ignore_ascii_case(q)))
+            .or_else(|| {
+                let ql = q.to_lowercase();
+                all.iter().find(|s| s.title.to_lowercase().contains(&ql))
+            })
+            .map(|s| s.id.clone())
+    }
+
+    fn handle_ipc_command(
+        &mut self,
+        cmd: IpcCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> IpcResponse {
+        match cmd {
+            IpcCommand::List => {
+                let projects: Vec<IpcProjectSummary> = self
+                    .config
+                    .projects
+                    .iter()
+                    .map(|p| IpcProjectSummary {
+                        id: p.id.clone(),
+                        name: p.name.clone(),
+                        path: p.path.clone(),
+                        is_ssh: p.target.is_ssh(),
+                    })
+                    .collect();
+                let proj_names: HashMap<&str, &str> = self
+                    .config
+                    .projects
+                    .iter()
+                    .map(|p| (p.id.as_str(), p.name.as_str()))
+                    .collect();
+                let sessions: Vec<IpcSessionSummary> = self
+                    .all_session_infos()
+                    .into_iter()
+                    .map(|s| {
+                        let status_str = match s.status {
+                            SessionStatus::Starting => "starting",
+                            SessionStatus::Running => "running",
+                            SessionStatus::Idle => "idle",
+                            SessionStatus::Attention => "attention",
+                            SessionStatus::Stopped => "stopped",
+                            SessionStatus::Exited => "exited",
+                        };
+                        IpcSessionSummary {
+                            is_active: self.active_session_id.as_deref() == Some(s.id.as_str()),
+                            project_name: proj_names
+                                .get(s.project_id.as_str())
+                                .copied()
+                                .unwrap_or("Workspace")
+                                .to_string(),
+                            id: s.id,
+                            project_id: s.project_id,
+                            title: s.title,
+                            agent_id: s.agent_id,
+                            status: status_str.to_string(),
+                            cwd: s.cwd,
+                            is_live: s.is_live,
+                            is_ssh: s.target.is_ssh(),
+                            worktree_branch: s.worktree_branch,
+                        }
+                    })
+                    .collect();
+                IpcResponse::ok(IpcListResponse { projects, sessions })
+            }
+            IpcCommand::New(req) => {
+                let q = req.project.trim();
+                let proj = self
+                    .config
+                    .projects
+                    .iter()
+                    .find(|p| p.id == q || p.name.eq_ignore_ascii_case(q) || p.path == q)
+                    .or_else(|| {
+                        let ql = q.to_lowercase();
+                        self.config
+                            .projects
+                            .iter()
+                            .find(|p| p.name.to_lowercase().contains(&ql))
+                    })
+                    .cloned();
+                let Some(proj) = proj else {
+                    return IpcResponse::err(format!("Project not found: {q}"));
+                };
+                let agent_id = req.agent.unwrap_or_else(|| {
+                    proj.default_agent_id
+                        .clone()
+                        .unwrap_or_else(|| "shell".to_string())
+                });
+                let use_wt = req.worktree || self.config.default_git_worktree;
+                match self.create_task_session(
+                    &proj.id,
+                    &agent_id,
+                    LaunchMode::Fresh,
+                    req.title,
+                    req.prompt,
+                    use_wt
+                        && !proj.target.is_ssh()
+                        && git_worktree::is_git_repo(std::path::Path::new(&proj.path)),
+                    window,
+                    cx,
+                ) {
+                    Some(sid) => {
+                        let info = self.sessions.get(&sid).map(|s| s.info_snapshot());
+                        IpcResponse::ok(serde_json::json!({
+                            "session_id": sid,
+                            "cwd": info.as_ref().map(|i| i.cwd.clone()),
+                            "worktree_branch": info.and_then(|i| i.worktree_branch),
+                        }))
+                    }
+                    None => IpcResponse::err("Failed creating session"),
+                }
+            }
+            IpcCommand::Send(req) => {
+                let Some(sid) = self.resolve_ipc_session_id(&req.target) else {
+                    return IpcResponse::err(format!("Session not found: {}", req.target));
+                };
+                let Some(sess) = self.sessions.get(&sid) else {
+                    return IpcResponse::err("Session is not loaded");
+                };
+                if !sess.is_live() {
+                    return IpcResponse::err(
+                        "Session is dormant/stopped — focus or resume it first",
+                    );
+                }
+                let mut payload = req.text;
+                if !req.no_enter {
+                    payload.push('\r');
+                }
+                sess.write_bytes(payload.as_bytes());
+                IpcResponse::ok(serde_json::json!({ "session_id": sid }))
+            }
+            IpcCommand::Tail(req) => {
+                let Some(sid) = self.resolve_ipc_session_id(&req.target) else {
+                    return IpcResponse::err(format!("Session not found: {}", req.target));
+                };
+                let sess = self.sessions.get(&sid).or_else(|| {
+                    self.tasks
+                        .iter()
+                        .find(|t| t.id == sid)
+                        .map(|t| self.sessions.ensure_stopped_session(t))
+                });
+                let Some(sess) = sess else {
+                    return IpcResponse::err("Session not found");
+                };
+                let output = sess.tail_plain_text(req.lines);
+                IpcResponse::ok(serde_json::json!({
+                    "session_id": sid,
+                    "output": output,
+                }))
+            }
+            IpcCommand::Focus(req) => {
+                let Some(sid) = self.resolve_ipc_session_id(&req.target) else {
+                    return IpcResponse::err(format!("Session not found: {}", req.target));
+                };
+                cx.activate(true);
+                window.activate_window();
+                self.select_session(&sid, window, cx);
+                IpcResponse::ok(serde_json::json!({ "session_id": sid }))
+            }
+        }
+    }
+
+    pub fn set_sidebar_density(&mut self, density: &str, cx: &mut Context<Self>) {
+        self.config.sidebar_density = density.to_string();
+        self.save_config_now(cx);
+        cx.notify();
+    }
+
+    pub fn set_default_shell_override(&mut self, shell: Option<String>, cx: &mut Context<Self>) {
+        self.config.default_shell_override = shell
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self.save_config_now(cx);
+        let msg = self
+            .t(
+                "Default shell updated for new tasks",
+                "新任务默认 Shell 已更新",
+            )
+            .to_string();
+        self.set_toast(msg, false, cx);
+        cx.notify();
+    }
+
+    pub fn reprobe_environment(&mut self, cx: &mut Context<Self>) {
+        let agents_for_probe = self.config.agents.clone();
+        cx.spawn(async move |weak, cx| {
+            let detected = cx
+                .background_executor()
+                .spawn(async move { env_probe::probe_environment(&agents_for_probe) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.env = detected;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn add_custom_agent(&mut self, cx: &mut Context<Self>) {
+        let name = self.agent_name_input.read(cx).text().trim().to_string();
+        let command = self.agent_cmd_input.read(cx).text().trim().to_string();
+        let args_raw = self.agent_args_input.read(cx).text().trim().to_string();
+        let resume_raw = self.agent_resume_input.read(cx).text().trim().to_string();
+
+        if name.is_empty() || command.is_empty() {
+            let msg = self
+                .t(
+                    "Custom agent requires both a display name and command binary",
+                    "自定义 Agent 需要填写名称与命令名",
+                )
+                .to_string();
+            self.set_toast(msg, true, cx);
+            return;
+        }
+
+        let base_slug: String = name
+            .to_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect::<String>()
+            .trim_matches('-')
+            .to_string();
+        let base_slug = if base_slug.is_empty() {
+            "custom-agent".to_string()
+        } else {
+            base_slug
+        };
+        let mut id = base_slug.clone();
+        let mut suffix = 2usize;
+        while self.config.agents.iter().any(|a| a.id == id) {
+            id = format!("{base_slug}-{suffix}");
+            suffix += 1;
+        }
+
+        let args: Vec<String> = args_raw.split_whitespace().map(str::to_string).collect();
+        let resume_args: Vec<String> = resume_raw.split_whitespace().map(str::to_string).collect();
+
+        let badge = Some(
+            command
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(&command)
+                .trim_end_matches(".exe")
+                .to_string(),
+        );
+
+        let preset = AgentPreset {
+            id,
+            name: name.clone(),
+            command,
+            args,
+            resume_args,
+            pick_args: Vec::new(),
+            popularity_rank: 50,
+            default_proxy_mode: None,
+            install_command: None,
+            docs_url: None,
+            custom_env: HashMap::new(),
+            badge,
+            accent_color: Some("#38bdf8".to_string()),
+            hook_kind: self.agent_hook_kind.clone(),
+            hidden: false,
+            builtin: false,
+        };
+
+        // Insert before "shell" so interactive shell stays last
+        if let Some(pos) = self.config.agents.iter().position(|a| a.id == "shell") {
+            self.config.agents.insert(pos, preset);
+        } else {
+            self.config.agents.push(preset);
+        }
+
+        self.agent_name_input.update(cx, |i, cx| i.clear(cx));
+        self.agent_cmd_input.update(cx, |i, cx| i.clear(cx));
+        self.agent_args_input.update(cx, |i, cx| i.clear(cx));
+        self.agent_resume_input.update(cx, |i, cx| i.clear(cx));
+        self.agent_hook_kind = AgentHookKind::None;
+        self.save_config_now(cx);
+        self.reprobe_environment(cx);
+        let msg = if self.config.language.is_zh() {
+            format!("已添加自定义 Agent “{name}”")
+        } else {
+            format!("Added custom agent “{name}”")
+        };
+        self.set_toast(msg, false, cx);
+        cx.notify();
+    }
+
+    pub fn toggle_agent_hidden(&mut self, agent_id: &str, cx: &mut Context<Self>) {
+        if agent_id == "shell" {
+            return;
+        }
+        if let Some(a) = self.config.agents.iter_mut().find(|a| a.id == agent_id) {
+            a.hidden = !a.hidden;
+        }
+        self.save_config_now(cx);
+        cx.notify();
+    }
+
+    pub fn delete_custom_agent(&mut self, agent_id: &str, cx: &mut Context<Self>) {
+        let before = self.config.agents.len();
+        self.config.agents.retain(|a| a.builtin || a.id != agent_id);
+        if self.config.agents.len() != before {
+            self.save_config_now(cx);
+            self.reprobe_environment(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn cycle_agent_hook_kind(&mut self, cx: &mut Context<Self>) {
+        self.agent_hook_kind = match self.agent_hook_kind {
+            AgentHookKind::None => AgentHookKind::ClaudeSettings,
+            AgentHookKind::ClaudeSettings => AgentHookKind::CodexNotify,
+            AgentHookKind::CodexNotify => AgentHookKind::OscOnly,
+            AgentHookKind::OscOnly | AgentHookKind::Unknown => AgentHookKind::None,
+        };
         cx.notify();
     }
 
@@ -1554,16 +3332,24 @@ impl BresoWorkspace {
 
         self.terminal_view.update(cx, |tv, cx| {
             tv.set_theme(resolved, cx);
+            tv.set_font_family(fam.clone(), cx);
+            tv.set_font_size_silent(sz, cx);
+            tv.set_line_spacing(ls, cx);
+        });
+        self.companion_terminal_view.update(cx, |tv, cx| {
+            tv.set_theme(resolved, cx);
             tv.set_font_family(fam, cx);
             tv.set_font_size_silent(sz, cx);
             tv.set_line_spacing(ls, cx);
         });
         self.save_config_now(cx);
-        self.set_toast(
-            "Synced appearance with local iTerm2 default profile",
-            false,
-            cx,
-        );
+        let msg = self
+            .t(
+                "Synced appearance with local iTerm2 default profile",
+                "已同步本机 iTerm2 默认外观配置",
+            )
+            .to_string();
+        self.set_toast(msg, false, cx);
         cx.notify();
     }
 
@@ -1585,17 +3371,64 @@ impl BresoWorkspace {
     }
 
     pub fn refresh_git_changes_now(&mut self, cx: &mut Context<Self>) {
-        let Some(cwd) = self.active_session_info().map(|s| s.cwd) else {
+        let Some(info) = self.active_session_info() else {
             self.workspace_activity = WorkspaceFileActivity::default();
             self.workspace_activity_cwd.clear();
+            self.remote_activity_notice = None;
             return;
         };
-        let since = self.active_session_started_at();
+        let cwd = info.cwd.clone();
+        let target = info.target.clone();
+        let sid = info.id.clone();
+        let pid = info.project_id.clone();
+        let activity_key = target.display_location(&cwd);
+
         // Immediately clear stale activity from any previous project before async scan runs
-        if self.workspace_activity_cwd != cwd {
+        if self.workspace_activity_cwd != activity_key {
             self.workspace_activity = WorkspaceFileActivity::default();
-            self.workspace_activity_cwd = cwd.clone();
+            self.workspace_activity_cwd = activity_key.clone();
+            self.remote_activity_notice = None;
         }
+
+        if target.is_ssh() {
+            let target_bg = target.clone();
+            cx.spawn(async move |weak, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { remote_ssh::read_remote_workspace_activity(&target_bg) })
+                    .await;
+                let _ = weak.update(cx, |this, cx| {
+                    if this.active_session_id.as_deref() != Some(sid.as_str()) {
+                        return;
+                    }
+                    match res {
+                        Ok((branch, fresh)) => {
+                            this.remote_activity_notice = None;
+                            this.workspace_activity = fresh;
+                            this.workspace_activity_cwd = activity_key;
+                            if branch.is_some() {
+                                this.project_branches.insert(pid.clone(), branch.clone());
+                                this.sessions.update_git_branch(&sid, branch);
+                            }
+                        }
+                        Err(_) => {
+                            this.remote_activity_notice = Some(
+                                this.t(
+                                    "Remote SSH · Connect terminal first (or enable SSH key auth), then click ↻.",
+                                    "远程 SSH · 请先连接终端（或配置 SSH 免密），再点击 ↻ 刷新。",
+                                )
+                                .to_string(),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
+        let since = self.active_session_started_at();
         let cwd_bg = cwd.clone();
         cx.spawn(async move |weak, cx| {
             let fresh = cx
@@ -1604,8 +3437,10 @@ impl BresoWorkspace {
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 if this.active_session_info().map(|s| s.cwd).as_deref() == Some(cwd.as_str()) {
+                    this.remote_activity_notice = None;
                     this.workspace_activity = fresh;
-                    this.workspace_activity_cwd = cwd;
+                    this.workspace_activity_cwd = activity_key;
+                    this.sync_commit_selection_for_cwd(&cwd);
                     cx.notify();
                 }
             });
@@ -1614,10 +3449,35 @@ impl BresoWorkspace {
     }
 
     pub fn refresh_active_files_root(&mut self, cx: &mut Context<Self>) {
-        let root = self
-            .active_session_info()
-            .map(|s| s.cwd)
-            .or_else(|| self.config.projects.first().map(|p| p.path.clone()));
+        if let Some(info) = self.active_session_info() {
+            if info.target.is_ssh() {
+                let target = info.target.clone();
+                let root = info.cwd.clone();
+                let root_bg = root.clone();
+                cx.spawn(async move |weak, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move { remote_ssh::list_remote_directory(&target, &root_bg) })
+                        .await;
+                    if let Ok(entries) = res {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.dir_cache.insert(root, entries);
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+                return;
+            }
+        }
+
+        let root = self.active_session_info().map(|s| s.cwd).or_else(|| {
+            self.config
+                .projects
+                .iter()
+                .find(|p| !p.target.is_ssh())
+                .map(|p| p.path.clone())
+        });
         if let Some(r) = root {
             let entries = list_directory(std::path::Path::new(&r));
             self.dir_cache.insert(r, entries);
@@ -1628,9 +3488,32 @@ impl BresoWorkspace {
     pub fn toggle_dir_expanded(&mut self, path: &str, cx: &mut Context<Self>) {
         if self.expanded_dirs.contains(path) {
             self.expanded_dirs.remove(path);
-        } else {
-            self.expanded_dirs.insert(path.to_string());
-            if !self.dir_cache.contains_key(path) {
+            cx.notify();
+            return;
+        }
+        self.expanded_dirs.insert(path.to_string());
+        if !self.dir_cache.contains_key(path) {
+            if let Some(target) = self
+                .active_session_info()
+                .map(|s| s.target)
+                .filter(|t| t.is_ssh())
+            {
+                let path_owned = path.to_string();
+                let path_bg = path_owned.clone();
+                cx.spawn(async move |weak, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move { remote_ssh::list_remote_directory(&target, &path_bg) })
+                        .await;
+                    if let Ok(entries) = res {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.dir_cache.insert(path_owned, entries);
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+            } else {
                 let entries = list_directory(std::path::Path::new(path));
                 self.dir_cache.insert(path.to_string(), entries);
             }
@@ -1639,6 +3522,31 @@ impl BresoWorkspace {
     }
 
     pub fn open_file_preview(&mut self, path: &str, cx: &mut Context<Self>) {
+        if let Some(target) = self
+            .active_session_info()
+            .map(|s| s.target)
+            .filter(|t| t.is_ssh())
+        {
+            let path_bg = path.to_string();
+            cx.spawn(async move |weak, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { remote_ssh::read_remote_file_preview(&target, &path_bg) })
+                    .await;
+                let _ = weak.update(cx, |this, cx| match res {
+                    Ok(preview) => {
+                        this.modal = ActiveModal::FilePreview(preview);
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        this.set_toast(format!("Remote preview unavailable: {e}"), true, cx);
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+
         match read_file_preview(std::path::Path::new(path)) {
             Ok(preview) => {
                 self.modal = ActiveModal::FilePreview(preview);
@@ -1657,10 +3565,35 @@ impl BresoWorkspace {
         kind: ChangeKind,
         cx: &mut Context<Self>,
     ) {
-        let Some(cwd) = self.active_session_info().map(|s| s.cwd) else {
+        let Some(info) = self.active_session_info() else {
             return;
         };
-        match read_git_file_diff(&cwd, rel_path, abs_path, kind) {
+        if info.target.is_ssh() {
+            let target = info.target.clone();
+            let rel = rel_path.to_string();
+            let abs = abs_path.to_string();
+            cx.spawn(async move |weak, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        remote_ssh::read_remote_git_file_diff(&target, &rel, &abs, kind)
+                    })
+                    .await;
+                let _ = weak.update(cx, |this, cx| match res {
+                    Ok(diff) => {
+                        this.modal = ActiveModal::FileDiff(diff);
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        this.set_toast(format!("Remote diff unavailable: {e}"), true, cx);
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+
+        match read_git_file_diff(&info.cwd, rel_path, abs_path, kind) {
             Ok(diff) => {
                 self.modal = ActiveModal::FileDiff(diff);
                 cx.notify();
@@ -1676,11 +3609,13 @@ impl BresoWorkspace {
         let url = self.proxy_url_input.read(cx).text().trim().to_string();
         let ca = self.proxy_ca_input.read(cx).text().trim().to_string();
         if name.is_empty() || url.is_empty() {
-            self.set_toast(
-                "Proxy profile requires both a name and upstream URL",
-                true,
-                cx,
-            );
+            let msg = self
+                .t(
+                    "Proxy profile requires both a name and upstream URL",
+                    "代理配置需要填写名称与上游地址",
+                )
+                .to_string();
+            self.set_toast(msg, true, cx);
             return;
         }
         if let Err(e) = crate::proxy_router::parse_upstream_url(&url) {
@@ -1698,7 +3633,8 @@ impl BresoWorkspace {
         self.proxy_url_input.update(cx, |i, cx| i.clear(cx));
         self.proxy_ca_input.update(cx, |i, cx| i.clear(cx));
         self.save_config_now(cx);
-        self.set_toast("Proxy profile saved", false, cx);
+        let msg = self.t("Proxy profile saved", "代理配置已保存").to_string();
+        self.set_toast(msg, false, cx);
         cx.notify();
     }
 
@@ -1728,7 +3664,13 @@ impl BresoWorkspace {
     pub fn run_ai_endpoint_probes(&mut self, mode: ProxyMode, cx: &mut Context<Self>) {
         let Ok((policy, _)) = resolve_route_policy(&mode, &self.config, &self.env.system_proxy)
         else {
-            self.set_toast("Could not resolve proxy policy for probe", true, cx);
+            let msg = self
+                .t(
+                    "Could not resolve proxy policy for probe",
+                    "无法解析用于连通性测试的代理策略",
+                )
+                .to_string();
+            self.set_toast(msg, true, cx);
             return;
         };
         self.probing = true;
@@ -1821,7 +3763,7 @@ impl BresoWorkspace {
             let hay = format!("{} {} {}", s.title, s.agent_name, pname).to_lowercase();
             if q.is_empty() || hay.contains(&q) {
                 items.push(QuickSwitchItem::Session {
-                    session: s,
+                    session: Box::new(s),
                     project_name: pname,
                 });
             }
@@ -1864,39 +3806,125 @@ impl BresoWorkspace {
     }
 
     pub fn proxy_mode_label(&self, mode: &ProxyMode) -> String {
+        let lang = self.config.language;
         match mode {
-            ProxyMode::InheritShell => "Follow Terminal".to_string(),
+            ProxyMode::InheritShell => lang.t("Follow Terminal", "跟随终端").to_string(),
             ProxyMode::SyncSystem => {
                 if let Some(u) = self.env.system_proxy.primary_upstream() {
-                    format!("System ({})", short_host(&u))
+                    format!("{} ({})", lang.t("System", "系统"), short_host(&u))
                 } else {
-                    "System Proxy".to_string()
+                    lang.t("System Proxy", "系统代理").to_string()
                 }
             }
-            ProxyMode::Direct => "Direct".to_string(),
+            ProxyMode::Direct => lang.t("Direct", "直连").to_string(),
             ProxyMode::Custom { profile_id } => self
                 .config
                 .proxy_profiles
                 .iter()
                 .find(|p| &p.id == profile_id)
                 .map(|p| p.name.clone())
-                .unwrap_or_else(|| "Custom Proxy".to_string()),
+                .unwrap_or_else(|| lang.t("Custom Proxy", "自定义代理").to_string()),
         }
     }
 
+    /// Returns session IDs ordered exactly as rendered top-to-bottom in the Sidebar
+    /// (Pinned projects -> Ungrouped projects -> Grouped projects).
+    pub fn visible_sidebar_session_ids(&self) -> Vec<String> {
+        let mut by_project: HashMap<&str, Vec<&str>> = HashMap::new();
+        for t in &self.tasks {
+            by_project
+                .entry(t.project_id.as_str())
+                .or_default()
+                .push(t.id.as_str());
+        }
+
+        let mut ordered = Vec::with_capacity(self.tasks.len());
+        let mut seen: HashSet<&str> = HashSet::new();
+
+        let mut push_project = |pid: &str| {
+            if let Some(sids) = by_project.get(pid) {
+                for sid in sids {
+                    if seen.insert(*sid) {
+                        ordered.push((*sid).to_string());
+                    }
+                }
+            }
+        };
+
+        for p in self.config.projects.iter().filter(|p| p.pinned) {
+            push_project(&p.id);
+        }
+        for p in self
+            .config
+            .projects
+            .iter()
+            .filter(|p| !p.pinned && p.group_id.is_none())
+        {
+            push_project(&p.id);
+        }
+        for g in &self.config.project_groups {
+            for p in self
+                .config
+                .projects
+                .iter()
+                .filter(|p| !p.pinned && p.group_id.as_deref() == Some(g.id.as_str()))
+            {
+                push_project(&p.id);
+            }
+        }
+        for t in &self.tasks {
+            if seen.insert(t.id.as_str()) {
+                ordered.push(t.id.clone());
+            }
+        }
+        ordered
+    }
+
+    pub fn jump_to_next_attention(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ordered = self.visible_sidebar_session_ids();
+        let waiting: Vec<String> = ordered
+            .into_iter()
+            .filter(|id| {
+                self.sessions
+                    .get(id)
+                    .is_some_and(|s| s.info_snapshot().status == SessionStatus::Attention)
+            })
+            .collect();
+        if waiting.is_empty() {
+            let msg = self
+                .t("No tasks waiting for attention", "当前没有待处理的任务")
+                .to_string();
+            self.set_toast(msg, false, cx);
+            return;
+        }
+        let target = if let Some(active_id) = self.active_session_id.as_deref() {
+            if let Some(pos) = waiting.iter().position(|id| id == active_id) {
+                waiting[(pos + 1) % waiting.len()].clone()
+            } else {
+                waiting[0].clone()
+            }
+        } else {
+            waiting[0].clone()
+        };
+        self.select_session(&target, window, cx);
+    }
+
     fn cycle_session(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tasks.is_empty() {
+        let ordered = self.visible_sidebar_session_ids();
+        if ordered.is_empty() {
             return;
         }
         let cur = self
             .active_session_id
             .as_deref()
-            .and_then(|id| self.tasks.iter().position(|t| t.id == id))
+            .and_then(|id| ordered.iter().position(|t| t == id))
             .unwrap_or(0);
-        let len = self.tasks.len() as isize;
+        let len = ordered.len() as isize;
         let next = ((cur as isize + delta).rem_euclid(len)) as usize;
-        let sid = self.tasks[next].id.clone();
-        self.select_session(&sid, window, cx);
+        let sid = ordered[next].clone();
+        // Rapid keyboard cycling (`⌘[` / `⌘]`) previews dormant snapshots without mass-spawning PTYs;
+        // clicking in the sidebar, clicking the terminal canvas, or typing resumes immediately.
+        self.preview_session(&sid, window, cx);
     }
 
     fn handle_global_key_down(
@@ -1906,7 +3934,6 @@ impl BresoWorkspace {
         cx: &mut Context<Self>,
     ) {
         let ks = &event.keystroke;
-        let cmd = ks.modifiers.platform && !ks.modifiers.control && !ks.modifiers.alt;
         let key = ks.key.as_str();
 
         // Handle Quick Switcher arrow navigation when open
@@ -1945,16 +3972,81 @@ impl BresoWorkspace {
             return;
         }
 
-        if !cmd {
+        // Cross-platform workspace modifier:
+        // - macOS: Cmd (never collides with Ctrl terminal signals)
+        // - Windows/Linux: Ctrl+Shift (plus Ctrl+, for Settings and Alt+1..9 for task jump),
+        //   preserving naked Ctrl+C/W/P/F/B/T for the shell and CLI agents.
+        let mac_cmd = platform::IS_MACOS
+            && ks.modifiers.platform
+            && !ks.modifiers.control
+            && !ks.modifiers.alt;
+        let non_mac_ws = !platform::IS_MACOS
+            && ks.modifiers.control
+            && ks.modifiers.shift
+            && !ks.modifiers.alt
+            && !ks.modifiers.platform;
+        let non_mac_settings = !platform::IS_MACOS
+            && ks.modifiers.control
+            && !ks.modifiers.shift
+            && !ks.modifiers.alt
+            && !ks.modifiers.platform
+            && key == ",";
+        let non_mac_alt_digit = !platform::IS_MACOS
+            && ks.modifiers.alt
+            && !ks.modifiers.control
+            && !ks.modifiers.shift
+            && !ks.modifiers.platform
+            && matches!(key, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9");
+
+        if !mac_cmd && !non_mac_ws && !non_mac_settings && !non_mac_alt_digit {
             return;
         }
 
-        // While a modal is open, only allow ⌘W to dismiss it (avoid mutating background workspace)
+        // While a modal is open, only allow W (Cmd+W / Ctrl+Shift+W) to dismiss it
         if !matches!(self.modal, ActiveModal::None) {
-            if key == "w" {
+            if key == "w" && ((mac_cmd && !ks.modifiers.shift) || non_mac_ws) {
                 self.close_modal(window, cx);
                 cx.stop_propagation();
             }
+            return;
+        }
+
+        if non_mac_settings {
+            self.modal = ActiveModal::Settings {
+                tab: SettingsTab::Appearance,
+            };
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+
+        if non_mac_alt_digit {
+            if let Ok(n) = key.parse::<usize>() {
+                let ordered = self.visible_sidebar_session_ids();
+                if let Some(sid) = ordered.get(n - 1).cloned() {
+                    self.select_session(&sid, window, cx);
+                }
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        // Cmd+Shift+A (macOS) / Ctrl+Shift+A (Windows/Linux): Jump to next waiting task
+        if key == "a" && ks.modifiers.shift {
+            self.jump_to_next_attention(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        // Cmd+Shift+\ (macOS) / Ctrl+Shift+J (Windows/Linux): Toggle in-task companion shell split
+        if (mac_cmd && ks.modifiers.shift && key == "\\") || (non_mac_ws && key == "j") {
+            self.toggle_companion_shell(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        // On macOS, ignore Cmd+Shift+<letter> for single-key Cmd shortcuts unless matched above
+        if mac_cmd && ks.modifiers.shift {
             return;
         }
 
@@ -1981,9 +4073,7 @@ impl BresoWorkspace {
                 cx.stop_propagation();
             }
             "w" => {
-                if !matches!(self.modal, ActiveModal::None) {
-                    self.close_modal(window, cx);
-                } else if let Some(sid) = self.active_session_id.clone() {
+                if let Some(sid) = self.active_session_id.clone() {
                     self.request_close_session(&sid, window, cx);
                 }
                 cx.stop_propagation();
@@ -2012,10 +4102,11 @@ impl BresoWorkspace {
                 self.cycle_session(1, window, cx);
                 cx.stop_propagation();
             }
-            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
+            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" if mac_cmd => {
                 if let Ok(n) = key.parse::<usize>() {
-                    if let Some(task) = self.tasks.get(n - 1).cloned() {
-                        self.select_session(&task.id, window, cx);
+                    let ordered = self.visible_sidebar_session_ids();
+                    if let Some(sid) = ordered.get(n - 1).cloned() {
+                        self.select_session(&sid, window, cx);
                     }
                 }
                 cx.stop_propagation();
@@ -2028,7 +4119,7 @@ impl BresoWorkspace {
 #[derive(Clone)]
 pub enum QuickSwitchItem {
     Session {
-        session: SessionInfo,
+        session: Box<SessionInfo>,
         project_name: String,
     },
     NewTaskInProject {
@@ -2046,6 +4137,8 @@ impl Focusable for BresoWorkspace {
 
 impl Render for BresoWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.window_is_active = window.is_window_active();
+        let lang = self.config.language;
         let theme = self.resolved_theme();
         let chrome = ThemeChrome::from_theme(&theme);
         let mut root = div()
@@ -2079,32 +4172,188 @@ impl Render for BresoWorkspace {
                         cx.notify();
                     }
                 }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _w, cx| {
+                    if this.open_context_menu.is_some()
+                        || this.proxy_menu_open
+                        || this.external_menu_open
+                    {
+                        this.open_context_menu = None;
+                        this.proxy_menu_open = false;
+                        this.external_menu_open = false;
+                        cx.notify();
+                    }
+                }),
             );
 
         if self.sidebar_open {
             root = root.child(self.render_sidebar(window, cx));
         }
 
-        // Main center workspace pane (Topbar + Native Metal TerminalView)
-        root = root.child(
-            div()
-                .flex_1()
+        // Main center workspace pane (Topbar + Native Metal TerminalView + optional Companion Shell split)
+        let mut center_col = div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .child(self.render_topbar(window, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(self.terminal_view.clone()),
+            );
+
+        if self.companion_open && self.active_session_id.is_some() {
+            let active_info = self.active_session_info();
+            let comp_loc = active_info
+                .as_ref()
+                .map(|s| {
+                    if let Some(ref br) = s.worktree_branch {
+                        format!("⑂ {br}")
+                    } else {
+                        s.target.display_location(&s.cwd)
+                    }
+                })
+                .unwrap_or_default();
+            let comp_header = div()
+                .flex_shrink_0()
+                .h(px(26.0))
+                .px_2p5()
+                .bg(chrome.topbar_bg)
+                .border_t_1()
+                .border_b_1()
+                .border_color(chrome.border)
                 .flex()
-                .flex_col()
-                .min_w_0()
-                .min_h_0()
-                .overflow_hidden()
-                .child(self.render_topbar(window, cx))
+                .items_center()
+                .justify_between()
+                .gap_2()
                 .child(
                     div()
-                        .flex_1()
                         .flex()
-                        .flex_col()
-                        .min_h_0()
-                        .overflow_hidden()
-                        .child(self.terminal_view.clone()),
-                ),
-        );
+                        .items_center()
+                        .gap_1p5()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette::accent())
+                                .child(lang.t("Companion Shell", "伴随终端")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(palette::text_muted())
+                                .truncate()
+                                .child(comp_loc),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .px_1p5()
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .text_size(px(11.0))
+                                .text_color(palette::text_muted())
+                                .hover(|s| s.bg(palette::surface_hover()))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _w, cx| {
+                                        this.adjust_companion_height(-50.0, cx);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child("−"),
+                        )
+                        .child(
+                            div()
+                                .px_1p5()
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .text_size(px(11.0))
+                                .text_color(palette::text_muted())
+                                .hover(|s| s.bg(palette::surface_hover()))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _w, cx| {
+                                        this.adjust_companion_height(50.0, cx);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child("+"),
+                        )
+                        .child(
+                            div()
+                                .px_1p5()
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .text_size(px(10.5))
+                                .text_color(palette::text_muted())
+                                .hover(|s| s.bg(palette::surface_hover()))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.toggle_companion_shell(window, cx);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child("▾"),
+                        )
+                        .child(
+                            div()
+                                .px_1p5()
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .text_size(px(10.5))
+                                .text_color(palette::status_danger())
+                                .hover(|s| s.bg(palette::surface_hover()))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.close_companion_shell(window, cx);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child("✕"),
+                        ),
+                );
+            center_col = center_col.child(
+                div()
+                    .flex_shrink_0()
+                    .h(px(self.companion_height))
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(comp_header)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .child(self.companion_terminal_view.clone()),
+                    ),
+            );
+        }
+
+        root = root.child(center_col);
 
         // Optional right-hand structured Artifacts & Files drawer (⌘\)
         if self.right_panel_open {
@@ -2137,6 +4386,11 @@ impl Render for BresoWorkspace {
             );
         }
 
+        // Root-level floating sidebar context menu (outside sidebar scroll & clip masks)
+        if let Some(menu_el) = self.render_floating_context_menu(window, cx) {
+            root = root.child(deferred(menu_el).with_priority(5));
+        }
+
         // Modal overlay
         if let Some(modal_el) = self.render_modal(window, cx) {
             root = root.child(modal_el);
@@ -2151,6 +4405,9 @@ pub fn external_kind_label(kind: &ExternalTerminalKind) -> &'static str {
         ExternalTerminalKind::Iterm2 => "iTerm2",
         ExternalTerminalKind::TerminalApp => "Terminal.app",
         ExternalTerminalKind::Ghostty => "Ghostty",
+        ExternalTerminalKind::WindowsTerminal => "Windows Terminal",
+        ExternalTerminalKind::PowerShell => "PowerShell",
+        ExternalTerminalKind::Wsl => "WSL",
         ExternalTerminalKind::Custom => "Custom Terminal",
     }
 }
@@ -2167,4 +4424,275 @@ fn now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+pub(crate) fn reorder_project_in_vec(
+    projects: &mut Vec<Project>,
+    source_id: &str,
+    target_id: &str,
+) -> bool {
+    if source_id == target_id {
+        return false;
+    }
+    let Some(src_idx) = projects.iter().position(|p| p.id == source_id) else {
+        return false;
+    };
+    let Some(orig_dst_idx) = projects.iter().position(|p| p.id == target_id) else {
+        return false;
+    };
+    let target_pinned = projects[orig_dst_idx].pinned;
+    let target_group = if target_pinned {
+        None
+    } else {
+        projects[orig_dst_idx].group_id.clone()
+    };
+    let same_bucket =
+        projects[src_idx].pinned == target_pinned && projects[src_idx].group_id == target_group;
+
+    let mut item = projects.remove(src_idx);
+    let Some(dst_idx) = projects.iter().position(|p| p.id == target_id) else {
+        projects.push(item);
+        return false;
+    };
+    item.pinned = target_pinned;
+    item.group_id = target_group;
+
+    // Moving downward within the same visual bucket inserts AFTER the target so dragging
+    // item i onto item i+1 actually swaps them and dragging onto the last item moves to end.
+    let insert_idx = if same_bucket && src_idx < orig_dst_idx {
+        dst_idx + 1
+    } else {
+        dst_idx
+    };
+    projects.insert(insert_idx, item);
+    true
+}
+
+pub(crate) fn move_project_to_bucket_edge_in_vec(
+    projects: &mut Vec<Project>,
+    source_id: &str,
+    pinned: bool,
+    group_id: Option<String>,
+    at_end: bool,
+) -> bool {
+    let Some(src_idx) = projects.iter().position(|p| p.id == source_id) else {
+        return false;
+    };
+    let mut item = projects.remove(src_idx);
+    item.pinned = pinned;
+    item.group_id = if pinned { None } else { group_id };
+    if at_end {
+        projects.push(item);
+    } else {
+        projects.insert(0, item);
+    }
+    true
+}
+
+pub(crate) fn move_project_relative_in_vec(
+    projects: &mut Vec<Project>,
+    project_id: &str,
+    delta: isize,
+) -> bool {
+    let Some(idx) = projects.iter().position(|p| p.id == project_id) else {
+        return false;
+    };
+    let pinned = projects[idx].pinned;
+    let group_id = projects[idx].group_id.clone();
+    let bucket_indices: Vec<usize> = projects
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.pinned == pinned && p.group_id == group_id)
+        .map(|(i, _)| i)
+        .collect();
+    let Some(pos) = bucket_indices.iter().position(|&i| i == idx) else {
+        return false;
+    };
+    let next_pos = if delta < 0 {
+        pos.saturating_sub(delta.unsigned_abs())
+    } else {
+        (pos + delta as usize).min(bucket_indices.len().saturating_sub(1))
+    };
+    if next_pos == pos {
+        return false;
+    }
+    let target_id = projects[bucket_indices[next_pos]].id.clone();
+    reorder_project_in_vec(projects, project_id, &target_id)
+}
+
+pub(crate) fn reorder_tasks_in_vec(
+    tasks: &mut Vec<PersistedTask>,
+    source_session_id: &str,
+    target_project_id: &str,
+    target_session_id: Option<&str>,
+) -> Option<bool> {
+    if target_session_id == Some(source_session_id) {
+        return None;
+    }
+    let src_idx = tasks.iter().position(|t| t.id == source_session_id)?;
+    let orig_dst_idx = target_session_id.and_then(|tid| tasks.iter().position(|t| t.id == tid));
+    let changed_project = tasks[src_idx].project_id != target_project_id;
+    let same_project = !changed_project;
+
+    let mut task = tasks.remove(src_idx);
+    task.project_id = target_project_id.to_string();
+
+    if let Some(tid) = target_session_id {
+        if let Some(dst_idx) = tasks.iter().position(|t| t.id == tid) {
+            let insert_idx = if same_project && orig_dst_idx.is_some_and(|orig| src_idx < orig) {
+                dst_idx + 1
+            } else {
+                dst_idx
+            };
+            tasks.insert(insert_idx, task);
+        } else {
+            tasks.insert(0, task);
+        }
+    } else {
+        tasks.insert(0, task);
+    }
+    Some(changed_project)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_proj(id: &str, pinned: bool, group_id: Option<&str>) -> Project {
+        Project {
+            id: id.to_string(),
+            name: id.to_string(),
+            path: format!("/tmp/{id}"),
+            target: WorkspaceTarget::Local,
+            default_agent_id: None,
+            proxy_override: None,
+            created_at: 0,
+            pinned,
+            group_id: group_id.map(str::to_string),
+            collapsed: false,
+        }
+    }
+
+    fn mk_task(id: &str, project_id: &str) -> PersistedTask {
+        PersistedTask {
+            id: id.to_string(),
+            project_id: project_id.to_string(),
+            agent_id: "agy".to_string(),
+            agent_name: "Antigravity".to_string(),
+            title: id.to_string(),
+            custom_title: false,
+            cwd: format!("/tmp/{project_id}"),
+            target: WorkspaceTarget::Local,
+            worktree_path: None,
+            worktree_branch: None,
+            proxy_mode: ProxyMode::default(),
+            created_at: 0,
+            last_active_at: 0,
+        }
+    }
+
+    #[test]
+    fn reorder_project_handles_downward_and_upward_adjacent_swaps() {
+        let mut projects = vec![
+            mk_proj("a", false, None),
+            mk_proj("b", false, None),
+            mk_proj("c", false, None),
+        ];
+
+        assert!(reorder_project_in_vec(&mut projects, "a", "b"));
+        let ids: Vec<&str> = projects.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["b", "a", "c"]);
+
+        assert!(reorder_project_in_vec(&mut projects, "b", "c"));
+        let ids: Vec<&str> = projects.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["a", "c", "b"]);
+
+        assert!(reorder_project_in_vec(&mut projects, "b", "a"));
+        let ids: Vec<&str> = projects.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["b", "a", "c"]);
+    }
+
+    #[test]
+    fn reorder_project_adopts_target_bucket_and_relative_move_stays_in_bucket() {
+        let mut projects = vec![
+            mk_proj("p1", true, None),
+            mk_proj("u1", false, None),
+            mk_proj("g1", false, Some("grp")),
+            mk_proj("u2", false, None),
+        ];
+
+        assert!(move_project_relative_in_vec(&mut projects, "u1", 1));
+        let ungrouped: Vec<&str> = projects
+            .iter()
+            .filter(|p| !p.pinned && p.group_id.is_none())
+            .map(|p| p.id.as_str())
+            .collect();
+        assert_eq!(ungrouped, vec!["u2", "u1"]);
+
+        assert!(reorder_project_in_vec(&mut projects, "u1", "p1"));
+        let u1 = projects.iter().find(|p| p.id == "u1").unwrap();
+        assert!(u1.pinned);
+        assert!(u1.group_id.is_none());
+    }
+
+    #[test]
+    fn reorder_tasks_handles_two_item_swap_downward_and_cross_project_move() {
+        let mut tasks = vec![
+            mk_task("t1", "p1"),
+            mk_task("t2", "p1"),
+            mk_task("t3", "p2"),
+        ];
+
+        // Dragging t1 onto adjacent t2 below it must swap them
+        assert_eq!(
+            reorder_tasks_in_vec(&mut tasks, "t1", "p1", Some("t2")),
+            Some(false)
+        );
+        let p1_ids: Vec<&str> = tasks
+            .iter()
+            .filter(|t| t.project_id == "p1")
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(p1_ids, vec!["t2", "t1"]);
+
+        // Dragging t1 upward onto t2 swaps back
+        assert_eq!(
+            reorder_tasks_in_vec(&mut tasks, "t1", "p1", Some("t2")),
+            Some(false)
+        );
+        let p1_ids: Vec<&str> = tasks
+            .iter()
+            .filter(|t| t.project_id == "p1")
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(p1_ids, vec!["t1", "t2"]);
+
+        // Cross-project drag onto another project's task moves and inserts before it
+        assert_eq!(
+            reorder_tasks_in_vec(&mut tasks, "t1", "p2", Some("t3")),
+            Some(true)
+        );
+        let p2_ids: Vec<&str> = tasks
+            .iter()
+            .filter(|t| t.project_id == "p2")
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(p2_ids, vec!["t1", "t3"]);
+    }
+
+    #[test]
+    fn ui_language_defaults_to_english_and_roundtrips_zh_cn() {
+        let cfg: AppConfig = serde_json::from_str("{}").expect("empty json parses");
+        assert_eq!(cfg.language, UiLanguage::En);
+        assert_eq!(cfg.language.t("Settings", "设置"), "Settings");
+
+        let zh_cfg: AppConfig =
+            serde_json::from_str(r#"{"language":"zh-CN"}"#).expect("zh-CN parses");
+        assert_eq!(zh_cfg.language, UiLanguage::ZhCn);
+        assert_eq!(zh_cfg.language.t("Settings", "设置"), "设置");
+
+        let alias_cfg: AppConfig =
+            serde_json::from_str(r#"{"language":"zh"}"#).expect("zh alias parses");
+        assert_eq!(alias_cfg.language, UiLanguage::ZhCn);
+    }
 }

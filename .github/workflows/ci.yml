@@ -6,7 +6,7 @@ on:
   pull_request:
 
 jobs:
-  verify:
+  verify-macos:
     name: Build, Lint & Test (macOS)
     runs-on: macos-latest
     steps:
@@ -17,6 +17,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+          targets: x86_64-apple-darwin
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
@@ -28,4 +29,57 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
 
       - name: Run Rust tests
+        run: cargo test
+
+      - name: Cross-check macOS x86_64 target
+        run: cargo check --target x86_64-apple-darwin
+
+  verify-windows:
+    name: Build, Lint & Test (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Rust clippy (Windows)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run Rust tests (Windows)
+        run: cargo test
+
+  verify-linux:
+    name: Check & Test (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install GPUI Linux system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
+            libwayland-dev libvulkan-dev libfontconfig1-dev \
+            libfreetype6-dev pkg-config
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Rust clippy (Linux)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run Rust tests (Linux)
         run: cargo test

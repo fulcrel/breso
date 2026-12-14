@@ -2,16 +2,14 @@ use crate::artifacts::{SessionArtifactTracker, SessionArtifactsSnapshot};
 use crate::git_info::read_git_branch;
 use crate::hook_server::DeterministicStatus;
 use crate::models::{
-    AgentPreset, PersistedTask, ProxyMode, RuntimeKind, SessionInfo, SessionStatus,
+    AgentPreset, PersistedTask, ProxyMode, RuntimeKind, SessionInfo, SessionStatus, WorkspaceTarget,
 };
+use crate::platform::{self, ProcessGuard};
 use crate::pty_protocol::{
     extract_osc7_cwd, extract_osc_status, extract_osc_title, sanitize_auto_title,
     summarize_prompt_to_title, BelOscState, OutputActivityTracker, PromptInputCapture,
 };
-use crate::pty_shell::{
-    apply_env_directly, build_non_zsh_launch_snippet, create_zsh_wrapper, inspect_foreground_agent,
-    is_process_alive, ZshWrapperParams,
-};
+use crate::pty_shell::{cleanup_stale_runtime_dirs, prepare_shell_launch, ShellLaunchParams};
 use crate::task_store;
 use alacritty_terminal::event::{Event as TermEvent, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
@@ -21,14 +19,15 @@ use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
 use alacritty_terminal::vte::ansi::{self, Color, Handler, NamedColor};
-use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use portable_pty::{native_pty_system, Child, MasterPty, PtySize};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::Notify;
 
 #[derive(Clone, Copy)]
 pub struct GridSize {
@@ -48,27 +47,73 @@ impl Dimensions for GridSize {
     }
 }
 
+/// Lock-free PTY event listener: pushes `PtyWrite` replies to a bounded channel drained
+/// off-lock by a dedicated writer thread, eliminating bidirectional PTY pipe deadlocks
+/// while holding `session.term.lock()`.
 #[derive(Clone)]
 pub struct TermEventProxy {
-    writer: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
+    pty_tx: Arc<Mutex<Option<mpsc::SyncSender<Vec<u8>>>>>,
     dirty_gen: Arc<AtomicU64>,
+    dirty_notify: Arc<Notify>,
 }
 
 impl EventListener for TermEventProxy {
     fn send_event(&self, event: TermEvent) {
         match event {
             TermEvent::PtyWrite(text) => {
-                // Crucial for Claude Code / Codex / agy / vim TUI queries (DA1, DSR, OSC replies)
-                let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(w) = guard.as_mut() {
-                    let _ = w.write_all(text.as_bytes());
-                    let _ = w.flush();
+                // Crucial for Claude Code / Codex / agy / vim TUI queries (DA1, DSR, OSC replies),
+                // sent asynchronously so we NEVER perform blocking PTY I/O while holding `term.lock()`.
+                let tx = self
+                    .pty_tx
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(tx) = tx {
+                    let _ = tx.try_send(text.into_bytes());
                 }
             }
             TermEvent::Wakeup => {
                 self.dirty_gen.fetch_add(1, Ordering::Release);
+                self.dirty_notify.notify_one();
             }
             _ => {}
+        }
+    }
+}
+
+struct DetachedProcess {
+    pty_tx: Option<mpsc::SyncSender<Vec<u8>>>,
+    guard: Option<ProcessGuard>,
+    child: Option<Box<dyn Child + Send + Sync>>,
+    master: Option<Box<dyn MasterPty + Send>>,
+    runtime_dir: Option<PathBuf>,
+}
+
+impl DetachedProcess {
+    fn terminate_now(mut self) {
+        // Strict ConPTY-safe shutdown order:
+        // 1. Kill entire process tree (Win32 Job Object / Unix -pgid)
+        if let Some(mut g) = self.guard.take() {
+            g.terminate();
+        }
+        // 2. Kill direct child handle and reap briefly
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            for _ in 0..8 {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) => std::thread::sleep(Duration::from_millis(12)),
+                }
+            }
+            let _ = child.try_wait();
+        }
+        // 3. Close PTY writer channel so writer thread exits and drops write handle
+        drop(self.pty_tx.take());
+        // 4. Close master (ConPTY ClosePseudoConsole returns cleanly once child is terminated)
+        drop(self.master.take());
+        // 5. Remove private session bootstrap/hook directory
+        if let Some(dir) = self.runtime_dir.take() {
+            let _ = fs::remove_dir_all(dir);
         }
     }
 }
@@ -77,27 +122,35 @@ pub struct LiveTerminalSession {
     pub info: Mutex<SessionInfo>,
     pub term: Arc<FairMutex<Term<TermEventProxy>>>,
     pub dirty_gen: Arc<AtomicU64>,
-    writer: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
+    pub dirty_notify: Arc<Notify>,
+    pty_tx: Arc<Mutex<Option<mpsc::SyncSender<Vec<u8>>>>>,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     child: Mutex<Option<Box<dyn Child + Send + Sync>>>,
+    process_guard: Mutex<Option<ProcessGuard>>,
     run_id: AtomicU64,
     closed: AtomicBool,
     has_working_hook: AtomicBool,
     has_done_hook: AtomicBool,
     primary_agent_id: Mutex<String>,
     primary_agent_name: Mutex<String>,
+    known_agents: Mutex<Vec<AgentPreset>>,
     input_capture: Mutex<PromptInputCapture>,
     activity: Mutex<OutputActivityTracker>,
     last_cols: Mutex<usize>,
     last_rows: Mutex<usize>,
-    zdotdir: Mutex<Option<PathBuf>>,
+    runtime_dir: Mutex<Option<PathBuf>>,
     pub child_pid: Mutex<Option<u32>>,
-    pub master_raw_fd: Mutex<Option<i32>>,
     pub session_started_at: AtomicU64,
+    last_saved_snapshot_gen: AtomicU64,
     artifacts: Mutex<SessionArtifactTracker>,
 }
 
 impl LiveTerminalSession {
+    pub fn mark_dirty(&self) {
+        self.dirty_gen.fetch_add(1, Ordering::Release);
+        self.dirty_notify.notify_one();
+    }
+
     pub fn started_at_secs(&self) -> u64 {
         self.session_started_at.load(Ordering::Acquire)
     }
@@ -133,10 +186,13 @@ impl LiveTerminalSession {
         if bytes.is_empty() {
             return;
         }
-        let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(writer) = w.as_mut() {
-            let _ = writer.write_all(bytes);
-            let _ = writer.flush();
+        let tx = self
+            .pty_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(tx) = tx {
+            let _ = tx.try_send(bytes.to_vec());
         }
     }
 
@@ -173,19 +229,16 @@ impl LiveTerminalSession {
                             info.title = summary.clone();
                             info.id.clone()
                         };
-                        task_store::update_task_title(&sid, &summary, false);
+                        // Persist auto-title off the UI thread so typing Enter never stalls on disk I/O
+                        std::thread::spawn(move || {
+                            task_store::update_task_title(&sid, &summary, false);
+                        });
                     }
                 }
             }
         }
-        {
-            let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(writer) = w.as_mut() {
-                let _ = writer.write_all(bytes);
-                let _ = writer.flush();
-            }
-        }
-        self.dirty_gen.fetch_add(1, Ordering::Release);
+        self.write_raw_pty(bytes);
+        self.mark_dirty();
     }
 
     pub fn resize(&self, cols: usize, rows: usize) {
@@ -221,20 +274,22 @@ impl LiveTerminalSession {
                 pixel_height: 0,
             });
         }
-        self.dirty_gen.fetch_add(1, Ordering::Release);
+        self.mark_dirty();
     }
 
     pub fn scroll_lines(&self, delta: i32) {
         let mut t = self.term.lock();
         t.scroll_display(Scroll::Delta(delta));
-        self.dirty_gen.fetch_add(1, Ordering::Release);
+        drop(t);
+        self.mark_dirty();
     }
 
     pub fn scroll_to_bottom(&self) {
         let mut t = self.term.lock();
         if t.grid().display_offset() > 0 {
             t.scroll_display(Scroll::Bottom);
-            self.dirty_gen.fetch_add(1, Ordering::Release);
+            drop(t);
+            self.mark_dirty();
         }
     }
 
@@ -247,7 +302,8 @@ impl LiveTerminalSession {
         let display_offset = t.grid().display_offset() as i32;
         let line = Line(row as i32 - display_offset);
         t.selection = Some(Selection::new(ty, TermPoint::new(line, Column(col)), side));
-        self.dirty_gen.fetch_add(1, Ordering::Release);
+        drop(t);
+        self.mark_dirty();
     }
 
     pub fn update_selection(&self, col: usize, row: usize, side: Side) {
@@ -257,13 +313,15 @@ impl LiveTerminalSession {
         if let Some(sel) = t.selection.as_mut() {
             sel.update(TermPoint::new(line, Column(col)), side);
         }
-        self.dirty_gen.fetch_add(1, Ordering::Release);
+        drop(t);
+        self.mark_dirty();
     }
 
     pub fn clear_selection(&self) {
         let mut t = self.term.lock();
         if t.selection.take().is_some() {
-            self.dirty_gen.fetch_add(1, Ordering::Release);
+            drop(t);
+            self.mark_dirty();
         }
     }
 
@@ -282,15 +340,15 @@ impl LiveTerminalSession {
             t.clear_screen(ansi::ClearMode::All);
             t.clear_screen(ansi::ClearMode::Saved);
             drop(t);
-            self.dirty_gen.fetch_add(1, Ordering::Release);
+            self.mark_dirty();
         }
         if self.is_live() {
-            // Request redraw without injecting noise into prompt/activity trackers
             self.write_raw_pty(b"\x0c");
         }
     }
 
-    /// Extract visible + recent scrollback lines as clean ANSI text for cold-restart snapshot.
+    /// Extract visible + recent scrollback lines as clean ANSI text (preserving fg, bg, bold,
+    /// underline, inverse, and combining zerowidth chars) for cold-restart snapshot replay.
     pub fn serialize_ansi_snapshot(&self, max_lines: usize) -> String {
         let term = self.term.lock();
         let grid = term.grid();
@@ -323,17 +381,33 @@ impl LiveTerminalSession {
 
             let mut out = String::new();
             let mut cur_fg = Color::Named(NamedColor::Foreground);
+            let mut cur_bg = Color::Named(NamedColor::Background);
             let mut cur_bold = false;
+            let mut cur_underline = false;
+            let mut cur_inverse = false;
             for col in 0..=end_col {
                 let cell = &row[Column(col)];
                 if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
                     continue;
                 }
                 let bold = cell.flags.contains(Flags::BOLD);
-                if cell.fg != cur_fg || bold != cur_bold {
+                let underline = cell.flags.contains(Flags::UNDERLINE);
+                let inverse = cell.flags.contains(Flags::INVERSE);
+                if cell.fg != cur_fg
+                    || cell.bg != cur_bg
+                    || bold != cur_bold
+                    || underline != cur_underline
+                    || inverse != cur_inverse
+                {
                     out.push_str("\x1b[0");
                     if bold {
                         out.push_str(";1");
+                    }
+                    if underline {
+                        out.push_str(";4");
+                    }
+                    if inverse {
+                        out.push_str(";7");
                     }
                     match cell.fg {
                         Color::Spec(rgb) => {
@@ -348,55 +422,141 @@ impl LiveTerminalSession {
                             }
                         }
                     }
+                    match cell.bg {
+                        Color::Spec(rgb) => {
+                            out.push_str(&format!(";48;2;{};{};{}", rgb.r, rgb.g, rgb.b));
+                        }
+                        Color::Indexed(idx) => {
+                            out.push_str(&format!(";48;5;{idx}"));
+                        }
+                        Color::Named(named) => {
+                            if let Some(code) = named_bg_sgr(named) {
+                                out.push_str(&format!(";{code}"));
+                            }
+                        }
+                    }
                     out.push('m');
                     cur_fg = cell.fg;
+                    cur_bg = cell.bg;
                     cur_bold = bold;
+                    cur_underline = underline;
+                    cur_inverse = inverse;
                 }
                 out.push(cell.c);
+                if let Some(zw) = cell.zerowidth() {
+                    for &ch in zw {
+                        out.push(ch);
+                    }
+                }
             }
-            if cur_fg != Color::Named(NamedColor::Foreground) || cur_bold {
+            if cur_fg != Color::Named(NamedColor::Foreground)
+                || cur_bg != Color::Named(NamedColor::Background)
+                || cur_bold
+                || cur_underline
+                || cur_inverse
+            {
                 out.push_str("\x1b[0m");
             }
             lines_out.push(out);
         }
 
-        // Trim trailing blank rows
         while lines_out.last().is_some_and(|l| l.is_empty()) {
             lines_out.pop();
         }
         lines_out.join("\r\n")
     }
 
-    pub fn terminate_process(&self) {
-        self.closed.store(true, Ordering::Release);
-        self.writer.lock().unwrap_or_else(|e| e.into_inner()).take();
-        self.master.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(mut child) = self.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            #[cfg(unix)]
-            if let Some(pid) = child.process_id() {
-                unsafe {
-                    let _ = libc::kill(-(pid as i32), libc::SIGHUP);
-                    let _ = libc::kill(-(pid as i32), libc::SIGTERM);
+    /// Returns the last `max_lines` clean plain-text lines from the terminal scrollback + screen
+    /// (used by the `Breso tail` CLI control-plane command).
+    pub fn tail_plain_text(&self, max_lines: usize) -> String {
+        let max_lines = max_lines.clamp(1, 500);
+        let t = self.term.lock();
+        let grid = t.grid();
+        let top_line = grid.topmost_line().0;
+        let bottom_line = grid.bottommost_line().0;
+        let cols = grid.columns();
+
+        let mut all_lines = Vec::new();
+        for line_i in top_line..=bottom_line {
+            let row = &grid[Line(line_i)];
+            let mut s = String::with_capacity(cols);
+            for col in 0..cols {
+                let cell = &row[Column(col)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    continue;
                 }
+                s.push(cell.c);
             }
-            let _ = child.kill();
-            for _ in 0..8 {
-                match child.try_wait() {
-                    Ok(Some(_)) | Err(_) => break,
-                    Ok(None) => std::thread::sleep(Duration::from_millis(12)),
-                }
-            }
-            let _ = child.try_wait();
+            all_lines.push(s.trim_end().to_string());
         }
-        if let Some(zdir) = self
-            .zdotdir
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
-            let _ = fs::remove_dir_all(zdir);
+        while all_lines.last().is_some_and(|l| l.is_empty()) {
+            all_lines.pop();
+        }
+        let start = all_lines.len().saturating_sub(max_lines);
+        all_lines[start..].join("\n")
+    }
+
+    fn detach_process(&self) -> DetachedProcess {
+        self.closed.store(true, Ordering::Release);
+        DetachedProcess {
+            pty_tx: self.pty_tx.lock().unwrap_or_else(|e| e.into_inner()).take(),
+            guard: self
+                .process_guard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take(),
+            child: self.child.lock().unwrap_or_else(|e| e.into_inner()).take(),
+            master: self.master.lock().unwrap_or_else(|e| e.into_inner()).take(),
+            runtime_dir: self
+                .runtime_dir
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take(),
         }
     }
+
+    pub fn terminate_process_async(&self) {
+        let detached = self.detach_process();
+        std::thread::spawn(move || detached.terminate_now());
+    }
+
+    pub fn terminate_process(&self) {
+        let detached = self.detach_process();
+        detached.terminate_now();
+    }
+}
+
+/// Estimate initial `(cols, rows)` wide enough to replay a saved ANSI snapshot without
+/// premature hard-wrapping at 100 columns before `TerminalView::paint` resizes it to the viewport.
+fn estimate_snapshot_grid_dims(snapshot: &str) -> (usize, usize) {
+    let mut max_cols = 120usize;
+    let mut line_count = 0usize;
+    for line in snapshot.lines() {
+        line_count += 1;
+        let mut cols = 0usize;
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' {
+                if chars.peek() == Some(&'[') {
+                    chars.next();
+                    for esc in chars.by_ref() {
+                        if ('@'..='~').contains(&esc) {
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+            if c == '\r' {
+                continue;
+            }
+            cols += if c.is_ascii() { 1 } else { 2 };
+        }
+        if cols > max_cols {
+            max_cols = cols;
+        }
+    }
+    (max_cols.clamp(120, 300), line_count.clamp(40, 80))
 }
 
 fn named_fg_sgr(n: NamedColor) -> Option<u8> {
@@ -421,10 +581,35 @@ fn named_fg_sgr(n: NamedColor) -> Option<u8> {
     })
 }
 
+fn named_bg_sgr(n: NamedColor) -> Option<u8> {
+    Some(match n {
+        NamedColor::Black | NamedColor::DimBlack => 40,
+        NamedColor::Red | NamedColor::DimRed => 41,
+        NamedColor::Green | NamedColor::DimGreen => 42,
+        NamedColor::Yellow | NamedColor::DimYellow => 43,
+        NamedColor::Blue | NamedColor::DimBlue => 44,
+        NamedColor::Magenta | NamedColor::DimMagenta => 45,
+        NamedColor::Cyan | NamedColor::DimCyan => 46,
+        NamedColor::White | NamedColor::DimWhite => 47,
+        NamedColor::BrightBlack => 100,
+        NamedColor::BrightRed => 101,
+        NamedColor::BrightGreen => 102,
+        NamedColor::BrightYellow => 103,
+        NamedColor::BrightBlue => 104,
+        NamedColor::BrightMagenta => 105,
+        NamedColor::BrightCyan => 106,
+        NamedColor::BrightWhite | NamedColor::BrightForeground => 107,
+        _ => return None,
+    })
+}
+
 pub struct SpawnSessionRequest {
     pub session_id: String,
     pub project_id: String,
     pub cwd: String,
+    pub target: WorkspaceTarget,
+    pub worktree_path: Option<String>,
+    pub worktree_branch: Option<String>,
     pub shell: String,
     pub agent: AgentPreset,
     pub override_args: Option<Vec<String>>,
@@ -442,23 +627,142 @@ pub struct SpawnSessionRequest {
 }
 
 pub struct SessionManager {
-    sessions: Mutex<HashMap<String, Arc<LiveTerminalSession>>>,
+    sessions: Arc<Mutex<HashMap<String, Arc<LiveTerminalSession>>>>,
+    exited_ids: Arc<Mutex<Vec<String>>>,
     next_run_id: AtomicU64,
+    shutdown_flag: Arc<AtomicBool>,
     pub ui_version: Arc<AtomicU64>,
 }
 
 impl SessionManager {
     pub fn new() -> Self {
-        cleanup_stale_zdotdirs();
+        cleanup_stale_runtime_dirs();
+        let sessions: Arc<Mutex<HashMap<String, Arc<LiveTerminalSession>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let exited_ids = Arc::new(Mutex::new(Vec::new()));
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let ui_version = Arc::new(AtomicU64::new(1));
+
+        // Single shared background watcher thread (replaces N per-session watcher threads):
+        // handles git branch sync, foreground agent detection (true tcgetpgrp / Toolhelp32),
+        // and Layer-3 Running -> Attention/Idle decay.
+        let sessions_w = Arc::clone(&sessions);
+        let shutdown_w = Arc::clone(&shutdown_flag);
+        let ui_ver_w = Arc::clone(&ui_version);
+        let _ = std::thread::Builder::new()
+            .name("breso-watcher".to_string())
+            .spawn(move || loop {
+                std::thread::sleep(Duration::from_millis(900));
+                if shutdown_w.load(Ordering::Acquire) {
+                    break;
+                }
+                let live_list: Vec<Arc<LiveTerminalSession>> = sessions_w
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .values()
+                    .filter(|s| !s.closed.load(Ordering::Acquire) && s.is_live())
+                    .cloned()
+                    .collect();
+
+                for sess in live_list {
+                    let (cur_status, cur_cwd, cur_branch, is_ssh) = {
+                        let info = sess.info.lock().unwrap_or_else(|e| e.into_inner());
+                        (
+                            info.status.clone(),
+                            info.cwd.clone(),
+                            info.git_branch.clone(),
+                            info.target.is_ssh(),
+                        )
+                    };
+
+                    // 1) Pure local .git/HEAD branch refresh (remote SSH branches refresh on-demand)
+                    if !is_ssh {
+                        let fresh_branch = read_git_branch(&cur_cwd);
+                        if fresh_branch != cur_branch {
+                            sess.info
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .git_branch = fresh_branch;
+                            ui_ver_w.fetch_add(1, Ordering::Release);
+                        }
+                    }
+
+                    // 2) Layer 2: OS foreground process check for local bare Shell tabs
+                    let primary_id = sess
+                        .primary_agent_id
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    if !is_ssh && primary_id == "shell" {
+                        let shell_pid = *sess.child_pid.lock().unwrap_or_else(|e| e.into_inner());
+                        let agents = sess
+                            .known_agents
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        let detected = {
+                            let master_guard =
+                                sess.master.lock().unwrap_or_else(|e| e.into_inner());
+                            master_guard.as_deref().and_then(|m| {
+                                platform::detect_foreground_agent(m, shell_pid, &agents)
+                            })
+                        };
+                        if let Some((aid, aname)) = detected {
+                            let mut info = sess.info.lock().unwrap_or_else(|e| e.into_inner());
+                            if info.agent_id != aid {
+                                info.agent_id = aid;
+                                info.agent_name = aname;
+                                ui_ver_w.fetch_add(1, Ordering::Release);
+                            }
+                        } else {
+                            let mut info = sess.info.lock().unwrap_or_else(|e| e.into_inner());
+                            if info.agent_id != "shell" {
+                                info.agent_id = "shell".to_string();
+                                info.agent_name = "Shell".to_string();
+                                ui_ver_w.fetch_add(1, Ordering::Release);
+                            }
+                        }
+                    }
+
+                    // 3) Layer 3: Idle decay from Running -> Attention/Idle when no done hook owns it
+                    let uses_done_hook = sess.has_done_hook.load(Ordering::Acquire);
+                    if !uses_done_hook && cur_status == SessionStatus::Running {
+                        let now = Instant::now();
+                        let mut act = sess.activity.lock().unwrap_or_else(|e| e.into_inner());
+                        let quiet_for = now.saturating_duration_since(act.last_substantive_output);
+                        if quiet_for >= Duration::from_millis(2400) {
+                            let ran_for = act.clear_running().unwrap_or_default();
+                            drop(act);
+                            let next = if ran_for >= Duration::from_secs(4) {
+                                SessionStatus::Attention
+                            } else {
+                                SessionStatus::Idle
+                            };
+                            sess.info.lock().unwrap_or_else(|e| e.into_inner()).status = next;
+                            ui_ver_w.fetch_add(1, Ordering::Release);
+                        }
+                    }
+                }
+            });
+
         Self {
-            sessions: Mutex::new(HashMap::new()),
+            sessions,
+            exited_ids,
             next_run_id: AtomicU64::new(1),
-            ui_version: Arc::new(AtomicU64::new(1)),
+            shutdown_flag,
+            ui_version,
         }
     }
 
     pub fn bump_ui(&self) {
         self.ui_version.fetch_add(1, Ordering::Release);
+    }
+
+    /// Drains session IDs that naturally exited since the last check so callers can release
+    /// associated per-session proxy routers cleanly.
+    pub fn drain_exited_session_ids(&self) -> Vec<String> {
+        let mut guard = self.exited_ids.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *guard)
     }
 
     /// Ensure a stopped/historical persisted task has an `alacritty_terminal` view loaded with its saved ANSI snapshot.
@@ -468,25 +772,32 @@ impl SessionManager {
             return Arc::clone(existing);
         }
         let info = task.to_stopped_session_info();
-        let writer = Arc::new(Mutex::new(None));
+        let pty_tx = Arc::new(Mutex::new(None));
         let dirty_gen = Arc::new(AtomicU64::new(1));
+        let dirty_notify = Arc::new(Notify::new());
         let proxy = TermEventProxy {
-            writer: Arc::clone(&writer),
+            pty_tx: Arc::clone(&pty_tx),
             dirty_gen: Arc::clone(&dirty_gen),
+            dirty_notify: Arc::clone(&dirty_notify),
         };
+        let snapshot_opt = task_store::load_snapshot_text(&task.id);
+        let (init_cols, init_rows) = snapshot_opt
+            .as_deref()
+            .map(estimate_snapshot_grid_dims)
+            .unwrap_or((120, 40));
         let mut term = Term::new(
             TermConfig {
-                scrolling_history: 10_000,
+                scrolling_history: 4_000,
                 ..TermConfig::default()
             },
             &GridSize {
-                cols: 100,
-                rows: 32,
+                cols: init_cols,
+                rows: init_rows,
             },
             proxy,
         );
         let mut artifacts = SessionArtifactTracker::default();
-        if let Some(snapshot) = task_store::load_snapshot_text(&task.id) {
+        if let Some(snapshot) = snapshot_opt {
             let mut proc: ansi::Processor = ansi::Processor::new();
             proc.advance(&mut term, snapshot.as_bytes());
             artifacts.ingest(snapshot.as_bytes(), &task.cwd);
@@ -495,23 +806,26 @@ impl SessionManager {
             info: Mutex::new(info),
             term: Arc::new(FairMutex::new(term)),
             dirty_gen,
-            writer,
+            dirty_notify,
+            pty_tx,
             master: Mutex::new(None),
             child: Mutex::new(None),
+            process_guard: Mutex::new(None),
             run_id: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             has_working_hook: AtomicBool::new(false),
             has_done_hook: AtomicBool::new(false),
             primary_agent_id: Mutex::new(task.agent_id.clone()),
             primary_agent_name: Mutex::new(task.agent_name.clone()),
+            known_agents: Mutex::new(Vec::new()),
             input_capture: Mutex::new(PromptInputCapture::default()),
             activity: Mutex::new(OutputActivityTracker::new(Instant::now())),
-            last_cols: Mutex::new(100),
-            last_rows: Mutex::new(32),
-            zdotdir: Mutex::new(None),
+            last_cols: Mutex::new(init_cols),
+            last_rows: Mutex::new(init_rows),
+            runtime_dir: Mutex::new(None),
             child_pid: Mutex::new(None),
-            master_raw_fd: Mutex::new(None),
             session_started_at: AtomicU64::new(task.last_active_at),
+            last_saved_snapshot_gen: AtomicU64::new(1),
             artifacts: Mutex::new(artifacts),
         });
         guard.insert(task.id.clone(), Arc::clone(&handle));
@@ -540,9 +854,47 @@ impl SessionManager {
         req: SpawnSessionRequest,
         preserve_snapshot: bool,
     ) -> Result<Arc<LiveTerminalSession>, String> {
+        self.spawn_inner(req, preserve_snapshot, true)
+    }
+
+    /// Spawns a standalone companion shell PTY that is NOT registered in the sidebar/attention session map.
+    pub fn spawn_ephemeral(
+        &self,
+        req: SpawnSessionRequest,
+    ) -> Result<Arc<LiveTerminalSession>, String> {
+        self.spawn_inner(req, false, false)
+    }
+
+    fn spawn_inner(
+        &self,
+        req: SpawnSessionRequest,
+        preserve_snapshot: bool,
+        register_in_manager: bool,
+    ) -> Result<Arc<LiveTerminalSession>, String> {
         let run_id = self.next_run_id.fetch_add(1, Ordering::Relaxed);
         let cols = req.cols.max(20);
         let rows = req.rows.max(6);
+        let hook_ref = req
+            .hook_endpoint
+            .as_ref()
+            .map(|(port, tok)| (*port, tok.as_str()));
+
+        let prepared = prepare_shell_launch(&ShellLaunchParams {
+            shell: &req.shell,
+            session_id: &req.session_id,
+            run_id,
+            cwd: &req.cwd,
+            target: &req.target,
+            proxy_mode: &req.proxy_mode,
+            local_proxy_port: req.local_proxy_port,
+            no_proxy_rules: &req.no_proxy_rules,
+            ca_cert_path: req.ca_cert_path.as_deref(),
+            agent: &req.agent,
+            override_args: req.override_args.as_deref(),
+            initial_command: req.initial_command.as_deref(),
+            hook_endpoint: hook_ref,
+        })?;
+
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(PtySize {
@@ -551,104 +903,21 @@ impl SessionManager {
                 pixel_width: 0,
                 pixel_height: 0,
             })
-            .map_err(|e| format!("Failed to open PTY: {e}"))?;
-
-        let master_raw_fd = pair.master.as_raw_fd();
-        let mut cmd = CommandBuilder::new(&req.shell);
-        cmd.cwd(&req.cwd);
-        cmd.env("PWD", &req.cwd);
-        cmd.env_remove("OLDPWD");
-        // Scrub leaked parent agent/IDE session env vars so child CLIs never bind to a parent
-        // workspace or conversation when Breso itself is launched from an agent/IDE shell.
-        for leaked_key in [
-            "ANTIGRAVITY_AGENT",
-            "ANTIGRAVITY_TRAJECTORY_ID",
-            "ANTIGRAVITY_CONVERSATION_ID",
-            "ANTIGRAVITY_PROJECT_ID",
-            "ANTIGRAVITY_SOURCE_METADATA",
-            "ANTIGRAVITY_AGENTAPI_EXE",
-            "ANTIGRAVITY_APP_DATA_DIR",
-            "ANTIGRAVITY_CSRF_TOKEN",
-            "ANTIGRAVITY_LS_ADDRESS",
-            "ANTIGRAVITY_LS_VERSION",
-            "CLAUDECODE",
-            "CLAUDE_CODE_ENTRYPOINT",
-            "CODEX_THREAD_ID",
-        ] {
-            cmd.env_remove(leaked_key);
-        }
-        cmd.env("TERM", "xterm-256color");
-        cmd.env("COLORTERM", "truecolor");
-        cmd.env("TERM_PROGRAM", "Breso");
-        if std::env::var("LANG").is_err() {
-            cmd.env("LANG", "en_US.UTF-8");
-        }
-        cmd.env("LC_CTYPE", "UTF-8");
-
-        let is_zsh = req.shell.ends_with("/zsh") || req.shell == "zsh";
-        let hook_ref = req
-            .hook_endpoint
-            .as_ref()
-            .map(|(port, tok)| (*port, tok.as_str()));
-
-        let created_zdotdir = if is_zsh {
-            let zdir = create_zsh_wrapper(&ZshWrapperParams {
-                session_id: &req.session_id,
-                run_id,
-                cwd: &req.cwd,
-                proxy_mode: &req.proxy_mode,
-                local_proxy_port: req.local_proxy_port,
-                no_proxy_rules: &req.no_proxy_rules,
-                ca_cert_path: req.ca_cert_path.as_deref(),
-                agent: &req.agent,
-                override_args: req.override_args.as_deref(),
-                initial_command: req.initial_command.as_deref(),
-                hook_endpoint: hook_ref,
+            .map_err(|e| {
+                if let Some(ref d) = prepared.runtime_dir {
+                    let _ = fs::remove_dir_all(d);
+                }
+                format!("Failed to open PTY: {e}")
             })?;
-            let orig_zdotdir = std::env::var("ZDOTDIR")
-                .ok()
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| {
-                    dirs::home_dir()
-                        .map(|h| h.to_string_lossy().to_string())
-                        .unwrap_or_default()
-                });
-            cmd.env("BRESO_ORIG_ZDOTDIR", orig_zdotdir);
-            cmd.env("ZDOTDIR", zdir.to_string_lossy().to_string());
-            cmd.arg("-i");
-            cmd.arg("-l");
-            Some(zdir)
-        } else {
-            apply_env_directly(
-                &mut cmd,
-                &req.proxy_mode,
-                req.local_proxy_port,
-                &req.no_proxy_rules,
-                req.ca_cert_path.as_deref(),
-                &req.agent,
-            );
-            if let Some(snippet) = build_non_zsh_launch_snippet(
-                &req.shell,
-                &req.agent,
-                &[],
-                req.override_args.as_deref(),
-                req.initial_command.as_deref(),
-            ) {
-                cmd.arg("-l");
-                cmd.arg("-c");
-                cmd.arg(snippet);
-            } else {
-                cmd.arg("-i");
-                cmd.arg("-l");
-            }
-            None
-        };
 
-        let child = pair
-            .slave
-            .spawn_command(cmd)
-            .map_err(|e| format!("Failed to spawn terminal process: {e}"))?;
+        let child = pair.slave.spawn_command(prepared.cmd).map_err(|e| {
+            if let Some(ref d) = prepared.runtime_dir {
+                let _ = fs::remove_dir_all(d);
+            }
+            format!("Failed to spawn terminal process: {e}")
+        })?;
         let child_pid = child.process_id();
+        let process_guard = ProcessGuard::attach(child_pid);
         drop(pair.slave);
 
         let reader = pair
@@ -660,11 +929,33 @@ impl SessionManager {
             .take_writer()
             .map_err(|e| format!("Failed to acquire PTY writer: {e}"))?;
 
+        // Dedicated non-blocking writer thread for this run (prevents term.lock() <-> PTY pipe deadlock)
+        let (pty_tx, pty_rx) = mpsc::sync_channel::<Vec<u8>>(512);
+        let sid_writer = req.session_id.clone();
+        let _ = std::thread::Builder::new()
+            .name(format!(
+                "breso-wr-{}",
+                &sid_writer[..sid_writer.len().min(8)]
+            ))
+            .spawn(move || {
+                let mut writer = writer_box;
+                while let Ok(chunk) = pty_rx.recv() {
+                    if writer.write_all(&chunk).is_err() {
+                        break;
+                    }
+                    let _ = writer.flush();
+                }
+            });
+
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let initial_branch = read_git_branch(&req.cwd);
+        let initial_branch = if req.target.is_ssh() {
+            None
+        } else {
+            read_git_branch(&req.cwd)
+        };
 
         let info = SessionInfo {
             id: req.session_id.clone(),
@@ -674,25 +965,29 @@ impl SessionManager {
             title: req.title.clone(),
             custom_title: req.custom_title,
             cwd: req.cwd.clone(),
+            target: req.target.clone(),
+            worktree_path: req.worktree_path.clone(),
+            worktree_branch: req.worktree_branch.clone(),
             git_branch: initial_branch,
             runtime: RuntimeKind::BuiltinPty,
             status: SessionStatus::Idle,
             is_live: true,
             proxy_mode: req.proxy_mode.clone(),
             local_proxy_port: req.local_proxy_port,
-            router_wired: req.local_proxy_port.is_some(),
+            router_wired: prepared.router_wired,
             created_at: now_secs,
         };
 
-        let has_working_hook = hook_ref.is_some() && req.agent.id == "claude";
-        let has_done_hook =
-            hook_ref.is_some() && (req.agent.id == "claude" || req.agent.id == "codex");
+        let has_working_hook = prepared.hooks_wired_working;
+        let has_done_hook = prepared.hooks_wired_done;
 
-        // Reuse existing Term if present (preserving scrollback on resume) or create fresh
+        let mut detached_old: Option<DetachedProcess> = None;
         let session = {
             let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = guard.get(&req.session_id).cloned() {
-                existing.terminate_process();
+            if register_in_manager && guard.contains_key(&req.session_id) {
+                let existing = guard.get(&req.session_id).cloned().unwrap();
+                // Swap out old process handles under lock, then terminate asynchronously AFTER releasing `sessions` lock
+                detached_old = Some(existing.detach_process());
                 existing.closed.store(false, Ordering::Release);
                 existing.run_id.store(run_id, Ordering::Release);
                 existing
@@ -712,16 +1007,23 @@ impl SessionManager {
                     .primary_agent_name
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = req.agent.name.clone();
+                *existing
+                    .known_agents
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = req.all_agents.clone();
                 *existing.info.lock().unwrap_or_else(|e| e.into_inner()) = info;
-                *existing.writer.lock().unwrap_or_else(|e| e.into_inner()) = Some(writer_box);
+                *existing.pty_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(pty_tx);
                 *existing.master.lock().unwrap_or_else(|e| e.into_inner()) = Some(pair.master);
                 *existing.child.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
-                *existing.zdotdir.lock().unwrap_or_else(|e| e.into_inner()) = created_zdotdir;
-                *existing.child_pid.lock().unwrap_or_else(|e| e.into_inner()) = child_pid;
                 *existing
-                    .master_raw_fd
+                    .process_guard
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = master_raw_fd;
+                    .unwrap_or_else(|e| e.into_inner()) = Some(process_guard);
+                *existing
+                    .runtime_dir
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = prepared.runtime_dir;
+                *existing.child_pid.lock().unwrap_or_else(|e| e.into_inner()) = child_pid;
                 *existing.activity.lock().unwrap_or_else(|e| e.into_inner()) =
                     OutputActivityTracker::new(Instant::now());
                 if !preserve_snapshot {
@@ -739,11 +1041,13 @@ impl SessionManager {
                 existing.resize(cols, rows);
                 existing
             } else {
-                let writer_arc = Arc::new(Mutex::new(Some(writer_box)));
+                let tx_arc = Arc::new(Mutex::new(Some(pty_tx)));
                 let dirty_gen = Arc::new(AtomicU64::new(1));
+                let dirty_notify = Arc::new(Notify::new());
                 let proxy = TermEventProxy {
-                    writer: Arc::clone(&writer_arc),
+                    pty_tx: Arc::clone(&tx_arc),
                     dirty_gen: Arc::clone(&dirty_gen),
+                    dirty_notify: Arc::clone(&dirty_notify),
                 };
                 let mut term = Term::new(
                     TermConfig {
@@ -758,33 +1062,44 @@ impl SessionManager {
                     info: Mutex::new(info),
                     term: Arc::new(FairMutex::new(term)),
                     dirty_gen,
-                    writer: writer_arc,
+                    dirty_notify,
+                    pty_tx: tx_arc,
                     master: Mutex::new(Some(pair.master)),
                     child: Mutex::new(Some(child)),
+                    process_guard: Mutex::new(Some(process_guard)),
                     run_id: AtomicU64::new(run_id),
                     closed: AtomicBool::new(false),
                     has_working_hook: AtomicBool::new(has_working_hook),
                     has_done_hook: AtomicBool::new(has_done_hook),
                     primary_agent_id: Mutex::new(req.agent.id.clone()),
                     primary_agent_name: Mutex::new(req.agent.name.clone()),
+                    known_agents: Mutex::new(req.all_agents),
                     input_capture: Mutex::new(PromptInputCapture::default()),
                     activity: Mutex::new(OutputActivityTracker::new(Instant::now())),
                     last_cols: Mutex::new(cols),
                     last_rows: Mutex::new(rows),
-                    zdotdir: Mutex::new(created_zdotdir),
+                    runtime_dir: Mutex::new(prepared.runtime_dir),
                     child_pid: Mutex::new(child_pid),
-                    master_raw_fd: Mutex::new(master_raw_fd),
                     session_started_at: AtomicU64::new(now_secs.saturating_sub(2)),
+                    last_saved_snapshot_gen: AtomicU64::new(0),
                     artifacts: Mutex::new(SessionArtifactTracker::default()),
                 });
-                guard.insert(req.session_id.clone(), Arc::clone(&s));
+                if register_in_manager {
+                    guard.insert(req.session_id.clone(), Arc::clone(&s));
+                }
                 s
             }
         };
 
-        // Background PTY reader: feeds alacritty_terminal directly (zero IPC/base64 overhead!)
+        if let Some(old) = detached_old {
+            std::thread::spawn(move || old.terminate_now());
+        }
+
+        // Background PTY reader: feeds alacritty_terminal directly and drains until EOF
+        // (essential on Windows ConPTY so ClosePseudoConsole never blocks!)
         let session_for_reader = Arc::clone(&session);
         let ui_ver_reader = Arc::clone(&self.ui_version);
+        let exited_ids_reader = Arc::clone(&self.exited_ids);
         let sid_reader = req.session_id.clone();
         std::thread::Builder::new()
             .name(format!(
@@ -805,16 +1120,17 @@ impl SessionManager {
                         Ok(0) => break,
                         Ok(n) => {
                             if session_for_reader.run_id.load(Ordering::Acquire) != run_id {
-                                break;
+                                // Keep draining silently until EOF so ConPTY ClosePseudoConsole never deadlocks
+                                continue;
                             }
                             let slice = &buf[..n];
                             {
                                 let mut t = session_for_reader.term.lock();
                                 processor.advance(&mut *t, slice);
                             }
-                            session_for_reader.dirty_gen.fetch_add(1, Ordering::Release);
+                            session_for_reader.mark_dirty();
 
-                            // Real-time structured link & file extraction for the right-hand Artifacts panel
+                            // Real-time structured link & file extraction (cached stat/canonicalize)
                             let cur_cwd_for_art = session_for_reader
                                 .info
                                 .lock()
@@ -839,7 +1155,6 @@ impl SessionManager {
                                 );
                             }
 
-                            // BEL detection (skipping BEL inside OSC terminators)
                             let saw_real_bel = bel_state.scan_for_bel(slice);
 
                             // Real-time OSC 7 cwd & git branch tracking
@@ -924,10 +1239,40 @@ impl SessionManager {
                     }
                 }
 
-                // Mark session exited if this run wasn't replaced or explicitly closed
+                // Clean natural exit: save final snapshot, reap child, release temp dir, notify proxy cleanup
                 if session_for_reader.run_id.load(Ordering::Acquire) == run_id
                     && !session_for_reader.closed.load(Ordering::Acquire)
                 {
+                    let snap = session_for_reader.serialize_ansi_snapshot(200);
+                    if !snap.trim().is_empty() {
+                        let _ = task_store::save_clean_snapshot(&sid_reader, &snap);
+                    }
+                    if let Some(mut child) = session_for_reader
+                        .child
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    {
+                        let _ = child.try_wait();
+                    }
+                    session_for_reader
+                        .pty_tx
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    session_for_reader
+                        .process_guard
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    if let Some(dir) = session_for_reader
+                        .runtime_dir
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    {
+                        let _ = fs::remove_dir_all(dir);
+                    }
                     let mut info = session_for_reader
                         .info
                         .lock()
@@ -935,126 +1280,14 @@ impl SessionManager {
                     info.status = SessionStatus::Exited;
                     info.is_live = false;
                     drop(info);
+                    exited_ids_reader
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(sid_reader);
                     ui_ver_reader.fetch_add(1, Ordering::Release);
                 }
             })
             .map_err(|e| format!("Failed to spawn PTY reader thread: {e}"))?;
-
-        // Background watcher: idle decay + foreground agent/git branch sync
-        let session_for_watch = Arc::clone(&session);
-        let ui_ver_watch = Arc::clone(&self.ui_version);
-        let all_agents = req.all_agents;
-        std::thread::Builder::new()
-            .name(format!(
-                "breso-watch-{}",
-                &req.session_id[..req.session_id.len().min(8)]
-            ))
-            .spawn(move || {
-                loop {
-                    std::thread::sleep(Duration::from_millis(900));
-                    if session_for_watch.run_id.load(Ordering::Acquire) != run_id
-                        || session_for_watch.closed.load(Ordering::Acquire)
-                    {
-                        break;
-                    }
-                    let (cur_status, cur_cwd, cur_branch, is_live) = {
-                        let info = session_for_watch
-                            .info
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        (
-                            info.status.clone(),
-                            info.cwd.clone(),
-                            info.git_branch.clone(),
-                            info.is_live,
-                        )
-                    };
-                    if !is_live || cur_status == SessionStatus::Exited {
-                        break;
-                    }
-
-                    // Poll git branch (pure .git/HEAD file read)
-                    let fresh_branch = read_git_branch(&cur_cwd);
-                    if fresh_branch != cur_branch {
-                        session_for_watch
-                            .info
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .git_branch = fresh_branch;
-                        ui_ver_watch.fetch_add(1, Ordering::Release);
-                    }
-
-                    // Layer 2: Pure OS foreground process group check for Shell tabs
-                    let fd = *session_for_watch
-                        .master_raw_fd
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    let shell_pid = *session_for_watch
-                        .child_pid
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    let primary_id = session_for_watch
-                        .primary_agent_id
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone();
-
-                    if primary_id == "shell" {
-                        if let Some(raw_fd) = fd {
-                            let _ = shell_pid;
-                            let detected = inspect_foreground_agent(raw_fd, &all_agents);
-                            if let Some((aid, aname)) = detected {
-                                let mut info = session_for_watch
-                                    .info
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner());
-                                if info.agent_id != aid {
-                                    info.agent_id = aid;
-                                    info.agent_name = aname;
-                                    ui_ver_watch.fetch_add(1, Ordering::Release);
-                                }
-                            } else {
-                                let mut info = session_for_watch
-                                    .info
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner());
-                                if info.agent_id != "shell" {
-                                    info.agent_id = "shell".to_string();
-                                    info.agent_name = "Shell".to_string();
-                                    ui_ver_watch.fetch_add(1, Ordering::Release);
-                                }
-                            }
-                        }
-                    }
-
-                    // Layer 3: Idle decay from Running -> Attention/Idle when no done hook owns it
-                    let uses_done_hook = session_for_watch.has_done_hook.load(Ordering::Acquire);
-                    if !uses_done_hook && cur_status == SessionStatus::Running {
-                        let now = Instant::now();
-                        let mut act = session_for_watch
-                            .activity
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        let quiet_for = now.saturating_duration_since(act.last_substantive_output);
-                        if quiet_for >= Duration::from_millis(2400) {
-                            let ran_for = act.clear_running().unwrap_or_default();
-                            drop(act);
-                            let next = if ran_for >= Duration::from_secs(4) {
-                                SessionStatus::Attention
-                            } else {
-                                SessionStatus::Idle
-                            };
-                            session_for_watch
-                                .info
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .status = next;
-                            ui_ver_watch.fetch_add(1, Ordering::Release);
-                        }
-                    }
-                }
-            })
-            .ok();
 
         self.bump_ui();
         Ok(session)
@@ -1109,10 +1342,20 @@ impl SessionManager {
             info.proxy_mode = proxy_mode;
             if let Some(p) = local_proxy_port {
                 info.local_proxy_port = Some(p);
-                info.router_wired = true;
             }
             drop(info);
             self.bump_ui();
+        }
+    }
+
+    pub fn update_git_branch(&self, session_id: &str, branch: Option<String>) {
+        if let Some(sess) = self.get(session_id) {
+            let mut info = sess.info.lock().unwrap_or_else(|e| e.into_inner());
+            if info.git_branch != branch {
+                info.git_branch = branch;
+                drop(info);
+                self.bump_ui();
+            }
         }
     }
 
@@ -1133,12 +1376,13 @@ impl SessionManager {
             .unwrap_or_else(|e| e.into_inner())
             .remove(session_id)
         {
-            sess.terminate_process();
+            sess.terminate_process_async();
             self.bump_ui();
         }
     }
 
-    /// Periodically persists clean ANSI snapshots for live sessions so crashes/reboots preserve context.
+    /// Periodically persists clean ANSI snapshots ONLY for live sessions whose content changed
+    /// since the previous save (eliminates idle disk churn and Windows rename lock conflicts).
     pub fn snapshot_live_sessions(&self) {
         let live: Vec<(String, Arc<LiveTerminalSession>)> = self
             .sessions
@@ -1149,14 +1393,21 @@ impl SessionManager {
             .map(|(k, v)| (k.clone(), Arc::clone(v)))
             .collect();
         for (sid, sess) in live {
+            let cur_gen = sess.dirty_gen.load(Ordering::Acquire);
+            let prev_gen = sess.last_saved_snapshot_gen.load(Ordering::Acquire);
+            if cur_gen == prev_gen {
+                continue;
+            }
             let snap = sess.serialize_ansi_snapshot(200);
-            if !snap.trim().is_empty() {
-                let _ = task_store::save_clean_snapshot(&sid, &snap);
+            if !snap.trim().is_empty() && task_store::save_clean_snapshot(&sid, &snap).is_ok() {
+                sess.last_saved_snapshot_gen
+                    .store(cur_gen, Ordering::Release);
             }
         }
     }
 
     pub fn save_all_snapshots_and_shutdown(&self) {
+        self.shutdown_flag.store(true, Ordering::Release);
         let all: Vec<(String, Arc<LiveTerminalSession>)> = self
             .sessions
             .lock()
@@ -1211,38 +1462,19 @@ fn apply_deterministic_status(
     }
 }
 
-fn cleanup_stale_zdotdirs() {
-    let tmp = std::env::temp_dir();
-    let Ok(entries) = fs::read_dir(&tmp) else {
-        return;
-    };
-    let my_pid = std::process::id();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        let Some(rest) = name_str.strip_prefix("breso-zdot-") else {
-            continue;
-        };
-        let pid_part = rest.split('-').next().unwrap_or("");
-        if let Ok(pid) = pid_part.parse::<u32>() {
-            if pid != my_pid && !is_process_alive(pid) {
-                let _ = fs::remove_dir_all(entry.path());
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn serializes_colored_terminal_grid_to_ansi_snapshot() {
-        let writer = Arc::new(Mutex::new(None));
+    fn serializes_colored_terminal_grid_to_ansi_snapshot_with_bg_and_flags() {
+        let pty_tx = Arc::new(Mutex::new(None));
         let dirty = Arc::new(AtomicU64::new(1));
+        let notify = Arc::new(Notify::new());
         let proxy = TermEventProxy {
-            writer: Arc::clone(&writer),
+            pty_tx: Arc::clone(&pty_tx),
             dirty_gen: Arc::clone(&dirty),
+            dirty_notify: Arc::clone(&notify),
         };
         let mut term = Term::new(
             TermConfig::default(),
@@ -1250,7 +1482,7 @@ mod tests {
             proxy,
         );
         let mut proc: ansi::Processor = ansi::Processor::new();
-        proc.advance(&mut term, b"\x1b[1;32mBreso\x1b[0m ready\r\nline 2");
+        proc.advance(&mut term, b"\x1b[1;4;32;44mBreso\x1b[0m ready\r\nline 2");
 
         let sess = LiveTerminalSession {
             info: Mutex::new(
@@ -1262,6 +1494,9 @@ mod tests {
                     title: "Shell".into(),
                     custom_title: false,
                     cwd: "/tmp".into(),
+                    target: WorkspaceTarget::Local,
+                    worktree_path: None,
+                    worktree_branch: None,
                     proxy_mode: ProxyMode::Direct,
                     created_at: 1,
                     last_active_at: 1,
@@ -1270,23 +1505,26 @@ mod tests {
             ),
             term: Arc::new(FairMutex::new(term)),
             dirty_gen: dirty,
-            writer,
+            dirty_notify: notify,
+            pty_tx,
             master: Mutex::new(None),
             child: Mutex::new(None),
+            process_guard: Mutex::new(None),
             run_id: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             has_working_hook: AtomicBool::new(false),
             has_done_hook: AtomicBool::new(false),
             primary_agent_id: Mutex::new("shell".into()),
             primary_agent_name: Mutex::new("Shell".into()),
+            known_agents: Mutex::new(Vec::new()),
             input_capture: Mutex::new(PromptInputCapture::default()),
             activity: Mutex::new(OutputActivityTracker::new(Instant::now())),
             last_cols: Mutex::new(40),
             last_rows: Mutex::new(10),
-            zdotdir: Mutex::new(None),
+            runtime_dir: Mutex::new(None),
             child_pid: Mutex::new(None),
-            master_raw_fd: Mutex::new(None),
             session_started_at: AtomicU64::new(0),
+            last_saved_snapshot_gen: AtomicU64::new(0),
             artifacts: Mutex::new(SessionArtifactTracker::default()),
         };
 
@@ -1294,6 +1532,19 @@ mod tests {
         assert!(snap.contains("Breso"));
         assert!(snap.contains("ready"));
         assert!(snap.contains("line 2"));
-        assert!(snap.contains("\x1b[0;1;32m"));
+        assert!(snap.contains("\x1b[0;1;4;32;44m"));
+    }
+
+    #[test]
+    fn pty_write_event_never_blocks_when_channel_is_full() {
+        let (tx, _rx) = mpsc::sync_channel::<Vec<u8>>(1);
+        tx.try_send(b"fill".to_vec()).unwrap();
+        let proxy = TermEventProxy {
+            pty_tx: Arc::new(Mutex::new(Some(tx))),
+            dirty_gen: Arc::new(AtomicU64::new(0)),
+            dirty_notify: Arc::new(Notify::new()),
+        };
+        // Must return immediately even when receiver is stalled and channel is full
+        proxy.send_event(TermEvent::PtyWrite("\x1b[6n".to_string()));
     }
 }

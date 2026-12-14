@@ -1,13 +1,15 @@
 use crate::models::{Project, SessionInfo, SessionStatus};
+use crate::platform;
+use crate::remote_ssh;
 use crate::ui::icons::{icon, IconKind};
 use crate::ui::workspace::{
     ActiveModal, BresoWorkspace, ContextMenuKind, DraggedProject, DraggedSession, SettingsTab,
     IDLE_FOLD_THRESHOLD,
 };
-use crate::ui::{agent_badge_colors, palette, ThemeChrome};
+use crate::ui::{agent_badge_colors_with_accent, palette, ThemeChrome};
 use gpui::{
-    deferred, div, prelude::*, px, AnyElement, Context, Focusable, FontWeight, IntoElement,
-    MouseButton, MouseDownEvent, Window, WindowControlArea,
+    div, prelude::*, px, AnyElement, Context, Focusable, FontWeight, IntoElement, MouseButton,
+    MouseDownEvent, Window, WindowControlArea,
 };
 use std::collections::HashMap;
 
@@ -17,6 +19,7 @@ impl BresoWorkspace {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let lang = self.config.language;
         let compact = self.config.sidebar_density == "compact";
         let all_sessions = self.all_session_infos();
         let active_count = all_sessions
@@ -35,14 +38,19 @@ impl BresoWorkspace {
                 .push(s);
         }
 
-        // Top window header row: traffic-light clearance + Quick Switch + Collapse
+        // Top window header row: traffic-light clearance (macOS only) + Quick Switch + Collapse
         let header = div()
+            .flex_shrink_0()
             .h(px(38.0))
             .w_full()
             .flex()
             .items_center()
             .justify_between()
-            .pl(px(76.0))
+            .pl(if platform::IS_MACOS {
+                px(76.0)
+            } else {
+                px(10.0)
+            })
             .pr_2()
             .border_b_1()
             .border_color(palette::border())
@@ -78,6 +86,7 @@ impl BresoWorkspace {
 
         // Single-row compact filter bar: search input + active-dot filter + fold idle
         let toolbar = div()
+            .flex_shrink_0()
             .flex()
             .flex_col()
             .gap_1p5()
@@ -162,37 +171,74 @@ impl BresoWorkspace {
 
         // PROJECTS section bar placed directly above the directory tree with a clear Folder+ button
         let projects_bar = div()
-            .px_2p5()
+            .id("sidebar-projects-drop-bar")
+            .flex_shrink_0()
+            .mx_1()
+            .px_1p5()
             .pt_2()
             .pb_1()
+            .rounded(px(5.0))
             .flex()
             .items_center()
             .justify_between()
+            .drag_over::<DraggedProject>(|st, _drag, _w, _cx| {
+                st.bg(palette::accent_soft())
+                    .border_b_2()
+                    .border_color(palette::accent())
+            })
+            .on_drop(cx.listener(|this, dragged: &DraggedProject, _w, cx| {
+                this.drop_project_to_bucket(&dragged.project_id, false, None, false, cx);
+            }))
             .child(
                 div()
                     .text_size(px(10.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(palette::text_muted())
-                    .child("PROJECTS"),
+                    .child(lang.t("PROJECTS", "项目")),
             )
             .child(
                 div()
-                    .w(px(22.0))
-                    .h(px(22.0))
-                    .rounded(px(5.0))
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(palette::surface_hover()))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _w, cx| {
-                            this.add_project_via_picker(cx);
-                            cx.stop_propagation();
-                        }),
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .rounded(px(5.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(palette::surface_hover()))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.open_add_ssh_modal(window, cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(icon(IconKind::RemoteHost, 13.0, gpui::rgba(0x22d3eeff))),
                     )
-                    .child(icon(IconKind::FolderPlus, 13.5, palette::folder_amber())),
+                    .child(
+                        div()
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .rounded(px(5.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(palette::surface_hover()))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _w, cx| {
+                                    this.add_project_via_picker(cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(icon(IconKind::FolderPlus, 13.5, palette::folder_amber())),
+                    ),
             );
 
         // Scrollable project & task tree
@@ -205,10 +251,27 @@ impl BresoWorkspace {
             .flex_col()
             .px_1p5()
             .pb_2()
-            .gap_1();
+            .gap_1()
+            .on_scroll(cx.listener(|this, _, _w, cx| {
+                if this.open_context_menu.is_some() {
+                    this.open_context_menu = None;
+                    cx.notify();
+                }
+            }));
 
         let projects = self.config.projects.clone();
         let groups = self.config.project_groups.clone();
+        let project_indices: HashMap<String, usize> = projects
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.id.clone(), i))
+            .collect();
+        let task_indices: HashMap<String, usize> = self
+            .tasks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.id.clone(), i))
+            .collect();
 
         if projects.is_empty() {
             list = list.child(
@@ -223,7 +286,7 @@ impl BresoWorkspace {
                         div()
                             .text_size(px(12.0))
                             .text_color(palette::text_muted())
-                            .child("No projects yet"),
+                            .child(lang.t("No projects yet", "暂无项目")),
                     )
                     .child(
                         div()
@@ -244,7 +307,28 @@ impl BresoWorkspace {
                                     cx.stop_propagation();
                                 }),
                             )
-                            .child("+ Add Project Folder"),
+                            .child(lang.t("+ Add Project Folder", "+ 添加本地项目")),
+                    )
+                    .child(
+                        div()
+                            .px_3()
+                            .py_1p5()
+                            .rounded(px(6.0))
+                            .bg(gpui::rgba(0x06b6d41f))
+                            .border_1()
+                            .border_color(gpui::rgba(0x22d3ee55))
+                            .cursor_pointer()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(gpui::rgba(0x22d3eeff))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.open_add_ssh_modal(window, cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(lang.t("+ Connect SSH Host", "+ 连接远程 SSH")),
                     ),
             );
         } else {
@@ -254,9 +338,12 @@ impl BresoWorkspace {
                 let mut rendered_any = false;
                 let mut pinned_block = div().flex().flex_col().gap(px(2.0));
                 for proj in pinned {
+                    let proj_idx = project_indices.get(&proj.id).copied().unwrap_or(0);
                     if let Some(el) = self.render_project_section(
                         &proj,
+                        proj_idx,
                         &sessions_by_project,
+                        &task_indices,
                         &filter_q,
                         compact,
                         cx,
@@ -269,12 +356,28 @@ impl BresoWorkspace {
                     list = list
                         .child(
                             div()
+                                .id("sidebar-pinned-drop-bar")
                                 .px_2()
                                 .py(px(2.0))
+                                .rounded(px(4.0))
                                 .text_size(px(10.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(palette::text_muted())
-                                .child("PINNED"),
+                                .drag_over::<DraggedProject>(|st, _drag, _w, _cx| {
+                                    st.bg(palette::accent_soft())
+                                        .border_b_2()
+                                        .border_color(palette::accent())
+                                })
+                                .on_drop(cx.listener(|this, dragged: &DraggedProject, _w, cx| {
+                                    this.drop_project_to_bucket(
+                                        &dragged.project_id,
+                                        true,
+                                        None,
+                                        false,
+                                        cx,
+                                    );
+                                }))
+                                .child(lang.t("PINNED", "置顶")),
                         )
                         .child(pinned_block)
                         .child(div().my_1().h(px(1.0)).w_full().bg(palette::border()));
@@ -286,9 +389,16 @@ impl BresoWorkspace {
                 .iter()
                 .filter(|p| !p.pinned && p.group_id.is_none())
             {
-                if let Some(el) =
-                    self.render_project_section(proj, &sessions_by_project, &filter_q, compact, cx)
-                {
+                let proj_idx = project_indices.get(&proj.id).copied().unwrap_or(0);
+                if let Some(el) = self.render_project_section(
+                    proj,
+                    proj_idx,
+                    &sessions_by_project,
+                    &task_indices,
+                    &filter_q,
+                    compact,
+                    cx,
+                ) {
                     list = list.child(el);
                 }
             }
@@ -300,15 +410,14 @@ impl BresoWorkspace {
                     .filter(|p| !p.pinned && p.group_id.as_deref() == Some(grp.id.as_str()))
                     .collect();
                 let gid = grp.id.clone();
+                let gid_drop = grp.id.clone();
                 let gid_menu = grp.id.clone();
-                let gid_del = grp.id.clone();
-                let is_ctx_open = matches!(
-                    self.open_context_menu,
-                    Some(ContextMenuKind::Group { ref group_id }) if group_id == &grp.id
-                );
+                let gid_rclick = grp.id.clone();
 
-                let mut grp_header = div()
+                let grp_header = div()
+                    .id(gpui::SharedString::from(format!("grp-hdr-{}", grp.id)))
                     .relative()
+                    .flex_shrink_0()
                     .mt_1p5()
                     .px_2()
                     .py_1()
@@ -316,28 +425,55 @@ impl BresoWorkspace {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_1()
                     .cursor_pointer()
                     .hover(|s| s.bg(palette::surface_hover()))
+                    .drag_over::<DraggedProject>(|st, _drag, _w, _cx| {
+                        st.bg(palette::accent_soft())
+                            .border_1()
+                            .border_color(palette::accent())
+                    })
+                    .on_drop(cx.listener(move |this, dragged: &DraggedProject, _w, cx| {
+                        this.drop_project_to_bucket(
+                            &dragged.project_id,
+                            false,
+                            Some(gid_drop.clone()),
+                            false,
+                            cx,
+                        );
+                    }))
                     .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _w, cx| {
-                            if let Some(g) =
-                                this.config.project_groups.iter_mut().find(|g| g.id == gid)
-                            {
-                                g.collapsed = !g.collapsed;
-                                this.save_config_now(cx);
-                                cx.notify();
-                            }
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                            this.proxy_menu_open = false;
+                            this.external_menu_open = false;
+                            this.open_context_menu = Some(ContextMenuKind::Group {
+                                group_id: gid_rclick.clone(),
+                                pos: ev.position,
+                            });
+                            cx.notify();
                             cx.stop_propagation();
                         }),
                     )
+                    .on_click(cx.listener(move |this, _, _w, cx| {
+                        this.open_context_menu = None;
+                        if let Some(g) = this.config.project_groups.iter_mut().find(|g| g.id == gid)
+                        {
+                            g.collapsed = !g.collapsed;
+                            this.save_config_now(cx);
+                            cx.notify();
+                        }
+                    }))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_1()
+                            .min_w_0()
+                            .flex_1()
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .text_size(px(10.0))
                                     .text_color(palette::text_muted())
                                     .child(if grp.collapsed { "▸" } else { "▾" }),
@@ -347,10 +483,12 @@ impl BresoWorkspace {
                                     .text_size(px(10.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(palette::text_secondary())
+                                    .truncate()
                                     .child(grp.name.to_uppercase()),
                             )
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .text_size(px(10.0))
                                     .text_color(palette::text_muted())
                                     .child(format!("({})", grp_projects.len())),
@@ -358,6 +496,7 @@ impl BresoWorkspace {
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .px_1()
                             .rounded(px(4.0))
                             .text_size(px(11.0))
@@ -365,10 +504,22 @@ impl BresoWorkspace {
                             .hover(|s| s.bg(palette::surface_active()))
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |this, _, _w, cx| {
-                                    this.open_context_menu = Some(ContextMenuKind::Group {
-                                        group_id: gid_menu.clone(),
-                                    });
+                                cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                                    this.proxy_menu_open = false;
+                                    this.external_menu_open = false;
+                                    let same = matches!(
+                                        this.open_context_menu,
+                                        Some(ContextMenuKind::Group { ref group_id, .. })
+                                            if group_id == &gid_menu
+                                    );
+                                    this.open_context_menu = if same {
+                                        None
+                                    } else {
+                                        Some(ContextMenuKind::Group {
+                                            group_id: gid_menu.clone(),
+                                            pos: ev.position,
+                                        })
+                                    };
                                     cx.notify();
                                     cx.stop_propagation();
                                 }),
@@ -376,41 +527,16 @@ impl BresoWorkspace {
                             .child("⋯"),
                     );
 
-                if is_ctx_open {
-                    grp_header = grp_header.child(
-                        deferred(
-                            div()
-                                .absolute()
-                                .top(px(26.0))
-                                .right(px(4.0))
-                                .w(px(130.0))
-                                .p_1()
-                                .rounded(px(6.0))
-                                .bg(palette::modal_bg())
-                                .border_1()
-                                .border_color(palette::border_strong())
-                                .shadow_lg()
-                                .on_mouse_down(MouseButton::Left, |_, _w, cx| cx.stop_propagation())
-                                .child(context_menu_item(
-                                    "Delete Group",
-                                    true,
-                                    cx.listener(move |this, _, _w, cx| {
-                                        this.delete_project_group(&gid_del, cx);
-                                        cx.stop_propagation();
-                                    }),
-                                )),
-                        )
-                        .with_priority(1),
-                    );
-                }
-
                 list = list.child(grp_header);
 
                 if !grp.collapsed || !filter_q.is_empty() {
                     for proj in grp_projects {
+                        let proj_idx = project_indices.get(&proj.id).copied().unwrap_or(0);
                         if let Some(el) = self.render_project_section(
                             proj,
+                            proj_idx,
                             &sessions_by_project,
+                            &task_indices,
                             &filter_q,
                             compact,
                             cx,
@@ -420,6 +546,30 @@ impl BresoWorkspace {
                     }
                 }
             }
+
+            // Bottom tail drop zone so dragging a project below the last row moves it to the end
+            list = list.child(
+                div()
+                    .id("sidebar-bottom-drop-zone")
+                    .flex_1()
+                    .flex_shrink_0()
+                    .min_h(px(36.0))
+                    .rounded(px(5.0))
+                    .drag_over::<DraggedProject>(|st, _drag, _w, _cx| {
+                        st.border_t_2()
+                            .border_color(palette::accent())
+                            .bg(palette::accent_soft())
+                    })
+                    .on_drop(cx.listener(|this, dragged: &DraggedProject, _w, cx| {
+                        this.drop_project_to_bucket(
+                            &dragged.project_id,
+                            dragged.source_pinned,
+                            dragged.source_group_id.clone(),
+                            true,
+                            cx,
+                        );
+                    })),
+            );
         }
 
         let theme = self.resolved_theme();
@@ -427,6 +577,7 @@ impl BresoWorkspace {
 
         // Dedicated Settings entry anchored cleanly at bottom of sidebar
         let footer = div()
+            .flex_shrink_0()
             .h(px(36.0))
             .w_full()
             .px_2()
@@ -466,18 +617,19 @@ impl BresoWorkspace {
                                 div()
                                     .text_size(px(12.0))
                                     .text_color(palette::text_secondary())
-                                    .child("Settings"),
+                                    .child(lang.t("Settings", "设置")),
                             ),
                     )
                     .child(
                         div()
                             .text_size(px(10.5))
                             .text_color(palette::text_muted())
-                            .child("⌘,"),
+                            .child(format!("{},", platform::secondary_shortcut_prefix())),
                     ),
             );
 
         div()
+            .flex_shrink_0()
             .w(px(264.0))
             .h_full()
             .flex()
@@ -493,10 +645,13 @@ impl BresoWorkspace {
             .child(footer)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_project_section(
         &self,
         proj: &Project,
+        proj_idx: usize,
         sessions_by_project: &HashMap<String, Vec<SessionInfo>>,
+        task_indices: &HashMap<String, usize>,
         filter_q: &str,
         compact: bool,
         cx: &mut Context<Self>,
@@ -508,7 +663,11 @@ impl BresoWorkspace {
 
         let proj_matches = filter_q.is_empty()
             || proj.name.to_lowercase().contains(filter_q)
-            || proj.path.to_lowercase().contains(filter_q);
+            || proj.path.to_lowercase().contains(filter_q)
+            || proj
+                .target
+                .ssh_host()
+                .is_some_and(|h| h.to_lowercase().contains(filter_q));
 
         let has_any_sessions = !project_sessions.is_empty();
         let filtered_sessions: Vec<SessionInfo> = project_sessions
@@ -544,27 +703,31 @@ impl BresoWorkspace {
         let pid_toggle = proj.id.clone();
         let pid_new = proj.id.clone();
         let pid_menu = proj.id.clone();
+        let pid_rclick = proj.id.clone();
         let pid_drop_proj = proj.id.clone();
         let pid_drop_sess = proj.id.clone();
+        let pid_drag_over = proj.id.clone();
+        let proj_pinned = proj.pinned;
+        let proj_group_id = proj.group_id.clone();
         let drag_proj = DraggedProject {
             project_id: proj.id.clone(),
             label: proj.name.clone(),
+            source_index: proj_idx,
+            source_pinned: proj.pinned,
+            source_group_id: proj.group_id.clone(),
         };
-        let is_ctx_open = matches!(
-            self.open_context_menu,
-            Some(ContextMenuKind::Project { ref project_id }) if project_id == &proj.id
-        );
 
         let branch = self.project_branches.get(&proj.id).and_then(|b| b.clone());
 
         let row_py = if compact { px(4.0) } else { px(6.0) };
 
-        let mut header = div()
+        let header = div()
             .id(gpui::SharedString::from(format!("proj-hdr-{}", proj.id)))
             .relative()
             .flex()
             .items_center()
             .justify_between()
+            .gap_1()
             .px_1p5()
             .py(row_py)
             .rounded(px(6.0))
@@ -572,30 +735,42 @@ impl BresoWorkspace {
             .hover(|s| s.bg(palette::surface_hover()))
             .on_drag(drag_proj, |drag, _, _, cx| {
                 cx.new(|_| DragBadgeView {
-                    label: format!("📁 {}", drag.label),
+                    label: drag.label.clone(),
+                    is_project: true,
                 })
             })
-            .on_drop(cx.listener(move |this, dragged: &DraggedProject, _w, cx| {
-                this.reorder_project(&dragged.project_id, &pid_drop_proj, cx);
-            }))
+            .drag_over::<DraggedSession>(|st, _drag, _w, _cx| {
+                st.bg(palette::accent_soft())
+                    .border_1()
+                    .border_color(palette::accent())
+            })
             .on_drop(cx.listener(move |this, dragged: &DraggedSession, _w, cx| {
                 this.reorder_or_move_session(&dragged.session_id, &pid_drop_sess, None, cx);
             }))
             .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _w, cx| {
-                    if !has_any_sessions {
-                        this.open_new_task_modal(&pid_toggle, cx);
-                    } else if let Some(p) =
-                        this.config.projects.iter_mut().find(|p| p.id == pid_toggle)
-                    {
-                        p.collapsed = !p.collapsed;
-                        this.save_config_now(cx);
-                        cx.notify();
-                    }
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                    this.proxy_menu_open = false;
+                    this.external_menu_open = false;
+                    this.open_context_menu = Some(ContextMenuKind::Project {
+                        project_id: pid_rclick.clone(),
+                        pos: ev.position,
+                    });
+                    cx.notify();
                     cx.stop_propagation();
                 }),
             )
+            .on_click(cx.listener(move |this, _, _w, cx| {
+                this.open_context_menu = None;
+                if !has_any_sessions {
+                    this.open_new_task_modal(&pid_toggle, cx);
+                } else if let Some(p) = this.config.projects.iter_mut().find(|p| p.id == pid_toggle)
+                {
+                    p.collapsed = !p.collapsed;
+                    this.save_config_now(cx);
+                    cx.notify();
+                }
+            }))
             .child(
                 div()
                     .flex()
@@ -605,6 +780,7 @@ impl BresoWorkspace {
                     .flex_1()
                     .child(
                         div()
+                            .flex_shrink_0()
                             .w(px(10.0))
                             .text_size(px(10.0))
                             .text_color(palette::text_muted())
@@ -612,24 +788,36 @@ impl BresoWorkspace {
                     )
                     .child(if proj.pinned {
                         div()
+                            .flex_shrink_0()
                             .w(px(13.5))
                             .flex()
                             .justify_center()
                             .text_size(px(11.5))
-                            .text_color(palette::diff_amber())
+                            .text_color(if proj.target.is_ssh() {
+                                gpui::rgba(0x22d3eeff)
+                            } else {
+                                palette::diff_amber()
+                            })
                             .child("★")
                             .into_any_element()
+                    } else if proj.target.is_ssh() {
+                        div()
+                            .flex_shrink_0()
+                            .child(icon(IconKind::RemoteHost, 13.0, gpui::rgba(0x22d3eeff)))
+                            .into_any_element()
                     } else {
-                        icon(
-                            if proj.collapsed {
-                                IconKind::Folder
-                            } else {
-                                IconKind::FolderOpen
-                            },
-                            13.5,
-                            palette::folder_amber(),
-                        )
-                        .into_any_element()
+                        div()
+                            .flex_shrink_0()
+                            .child(icon(
+                                if proj.collapsed {
+                                    IconKind::Folder
+                                } else {
+                                    IconKind::FolderOpen
+                                },
+                                13.5,
+                                palette::folder_amber(),
+                            ))
+                            .into_any_element()
                     })
                     .child(
                         div()
@@ -639,6 +827,27 @@ impl BresoWorkspace {
                             .truncate()
                             .child(proj.name.clone()),
                     )
+                    .when_some(proj.target.ssh_host().map(str::to_string), |d, host| {
+                        let badge = if proj.name == host {
+                            "SSH".to_string()
+                        } else {
+                            host
+                        };
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .px_1()
+                                .py(px(0.5))
+                                .rounded(px(3.5))
+                                .bg(gpui::rgba(0x06b6d422))
+                                .text_size(px(9.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(gpui::rgba(0x22d3eeff))
+                                .max_w(px(74.0))
+                                .truncate()
+                                .child(badge),
+                        )
+                    })
                     .when(!compact && branch.is_some(), |d| {
                         d.child(
                             div()
@@ -651,6 +860,7 @@ impl BresoWorkspace {
             )
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap_1()
@@ -704,10 +914,22 @@ impl BresoWorkspace {
                             .hover(|s| s.bg(palette::surface_active()))
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |this, _, _w, cx| {
-                                    this.open_context_menu = Some(ContextMenuKind::Project {
-                                        project_id: pid_menu.clone(),
-                                    });
+                                cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                                    this.proxy_menu_open = false;
+                                    this.external_menu_open = false;
+                                    let same = matches!(
+                                        this.open_context_menu,
+                                        Some(ContextMenuKind::Project { ref project_id, .. })
+                                            if project_id == &pid_menu
+                                    );
+                                    this.open_context_menu = if same {
+                                        None
+                                    } else {
+                                        Some(ContextMenuKind::Project {
+                                            project_id: pid_menu.clone(),
+                                            pos: ev.position,
+                                        })
+                                    };
                                     cx.notify();
                                     cx.stop_propagation();
                                 }),
@@ -716,12 +938,33 @@ impl BresoWorkspace {
                     ),
             );
 
-        if is_ctx_open {
-            header =
-                header.child(deferred(self.render_project_context_menu(proj, cx)).with_priority(1));
-        }
-
-        let mut section = div().flex().flex_col().gap(px(1.0)).child(header);
+        let mut section = div()
+            .id(gpui::SharedString::from(format!("proj-sec-{}", proj.id)))
+            .flex_shrink_0()
+            .rounded(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(px(1.0))
+            .drag_over::<DraggedProject>(move |st, dragged, _w, _cx| {
+                if dragged.project_id == pid_drag_over {
+                    return st;
+                }
+                let same_bucket = dragged.source_pinned == proj_pinned
+                    && dragged.source_group_id == proj_group_id;
+                if same_bucket && dragged.source_index < proj_idx {
+                    st.border_b_2()
+                        .border_color(palette::accent())
+                        .bg(palette::accent_soft())
+                } else {
+                    st.border_t_2()
+                        .border_color(palette::accent())
+                        .bg(palette::accent_soft())
+                }
+            })
+            .on_drop(cx.listener(move |this, dragged: &DraggedProject, _w, cx| {
+                this.reorder_project(&dragged.project_id, &pid_drop_proj, cx);
+            }))
+            .child(header);
 
         let show_children = !proj.collapsed || !filter_q.is_empty();
         if show_children && !filtered_sessions.is_empty() {
@@ -755,11 +998,18 @@ impl BresoWorkspace {
                 .gap(px(1.5));
 
             for s in visible {
-                task_tree = task_tree.child(self.render_session_row(&s, compact, cx));
+                let sess_idx = task_indices.get(&s.id).copied().unwrap_or(0);
+                task_tree = task_tree.child(self.render_session_row(&s, sess_idx, compact, cx));
             }
 
             if hidden_idle > 0 {
+                let lang = self.config.language;
                 let pid_exp = proj.id.clone();
+                let more_lbl = if lang.is_zh() {
+                    format!("▸ 展开其余 {hidden_idle} 项")
+                } else {
+                    format!("▸ {hidden_idle} more")
+                };
                 task_tree = task_tree.child(
                     div()
                         .px_2()
@@ -780,9 +1030,10 @@ impl BresoWorkspace {
                                 cx.stop_propagation();
                             }),
                         )
-                        .child(format!("▸ {hidden_idle} more")),
+                        .child(more_lbl),
                 );
             } else if expanded && self.expanded_idle_projects.contains(&proj.id) {
+                let lang = self.config.language;
                 let pid_col = proj.id.clone();
                 task_tree = task_tree.child(
                     div()
@@ -801,7 +1052,7 @@ impl BresoWorkspace {
                                 cx.stop_propagation();
                             }),
                         )
-                        .child("▾ Show fewer"),
+                        .child(lang.t("▾ Show fewer", "▾ 收起空闲项")),
                 );
             }
 
@@ -814,15 +1065,12 @@ impl BresoWorkspace {
     fn render_session_row(
         &self,
         s: &SessionInfo,
+        sess_idx: usize,
         compact: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let is_active = self.active_session_id.as_deref() == Some(s.id.as_str());
         let is_renaming = self.renaming_session_id.as_deref() == Some(s.id.as_str());
-        let is_ctx_open = matches!(
-            self.open_context_menu,
-            Some(ContextMenuKind::Session { ref session_id }) if session_id == &s.id
-        );
 
         let dot_color = match s.status {
             SessionStatus::Running => palette::status_running(),
@@ -833,19 +1081,32 @@ impl BresoWorkspace {
 
         let sid_select = s.id.clone();
         let sid_menu = s.id.clone();
+        let sid_rclick = s.id.clone();
         let sid_drop_target = s.id.clone();
         let pid_drop_target = s.project_id.clone();
+        let sid_drag_over = s.id.clone();
+        let pid_drag_over = s.project_id.clone();
         let drag_sess = DraggedSession {
             session_id: s.id.clone(),
+            project_id: s.project_id.clone(),
             label: s.title.clone(),
+            source_index: sess_idx,
         };
 
         let row_py = if compact { px(4.0) } else { px(6.0) };
 
-        let (badge_fg, badge_bg) = agent_badge_colors(&s.agent_id);
+        let agent_preset = self.config.agents.iter().find(|a| a.id == s.agent_id);
+        let (badge_fg, badge_bg) = agent_badge_colors_with_accent(
+            &s.agent_id,
+            agent_preset.and_then(|a| a.accent_color.as_deref()),
+        );
+        let badge_label = agent_preset
+            .map(|a| a.display_badge())
+            .unwrap_or_else(|| short_agent_badge(&s.agent_id).to_string());
         let mut row = div()
             .id(gpui::SharedString::from(format!("sess-row-{}", s.id)))
             .relative()
+            .flex_shrink_0()
             .flex()
             .items_center()
             .justify_between()
@@ -867,10 +1128,27 @@ impl BresoWorkspace {
                     palette::surface_hover()
                 })
             })
-            .on_drag(drag_sess, |drag, _, _, cx| {
-                cx.new(|_| DragBadgeView {
-                    label: drag.label.clone(),
+            .when(!is_renaming, |d| {
+                d.on_drag(drag_sess, |drag, _, _, cx| {
+                    cx.new(|_| DragBadgeView {
+                        label: drag.label.clone(),
+                        is_project: false,
+                    })
                 })
+            })
+            .drag_over::<DraggedSession>(move |st, dragged, _w, _cx| {
+                if dragged.session_id == sid_drag_over {
+                    return st;
+                }
+                if dragged.project_id == pid_drag_over && dragged.source_index < sess_idx {
+                    st.border_b_2()
+                        .border_color(palette::accent())
+                        .bg(palette::accent_soft())
+                } else {
+                    st.border_t_2()
+                        .border_color(palette::accent())
+                        .bg(palette::accent_soft())
+                }
             })
             .on_drop(cx.listener(move |this, dragged: &DraggedSession, _w, cx| {
                 if dragged.session_id != sid_drop_target {
@@ -882,13 +1160,24 @@ impl BresoWorkspace {
                     );
                 }
             }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, window, cx| {
+            .when(!is_renaming, |d| {
+                d.on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                        this.proxy_menu_open = false;
+                        this.external_menu_open = false;
+                        this.open_context_menu = Some(ContextMenuKind::Session {
+                            session_id: sid_rclick.clone(),
+                            pos: ev.position,
+                        });
+                        cx.notify();
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
                     this.select_session(&sid_select, window, cx);
-                    cx.stop_propagation();
-                }),
-            );
+                }))
+            });
 
         // Active cyan accent bar on left edge
         if is_active {
@@ -915,7 +1204,14 @@ impl BresoWorkspace {
                         .gap_1p5()
                         .min_w_0()
                         .flex_1()
-                        .child(div().w(px(6.5)).h(px(6.5)).rounded(px(99.0)).bg(dot_color))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .w(px(6.5))
+                                .h(px(6.5))
+                                .rounded(px(99.0))
+                                .bg(dot_color),
+                        )
                         .child(
                             div()
                                 .text_size(px(11.5))
@@ -937,9 +1233,23 @@ impl BresoWorkspace {
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
                         .flex()
                         .items_center()
                         .gap_1()
+                        .when(s.worktree_branch.is_some(), |d| {
+                            d.child(
+                                div()
+                                    .px_1()
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(palette::branch_violet_soft())
+                                    .text_size(px(9.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette::branch_violet())
+                                    .child("⑂"),
+                            )
+                        })
                         .child(
                             div()
                                 .px_1p5()
@@ -949,7 +1259,7 @@ impl BresoWorkspace {
                                 .text_size(px(9.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(badge_fg)
-                                .child(short_agent_badge(&s.agent_id)),
+                                .child(badge_label),
                         )
                         .child(
                             div()
@@ -960,10 +1270,22 @@ impl BresoWorkspace {
                                 .hover(|st| st.bg(palette::surface_active()))
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(move |this, _, _w, cx| {
-                                        this.open_context_menu = Some(ContextMenuKind::Session {
-                                            session_id: sid_menu.clone(),
-                                        });
+                                    cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                                        this.proxy_menu_open = false;
+                                        this.external_menu_open = false;
+                                        let same = matches!(
+                                            this.open_context_menu,
+                                            Some(ContextMenuKind::Session { ref session_id, .. })
+                                                if session_id == &sid_menu
+                                        );
+                                        this.open_context_menu = if same {
+                                            None
+                                        } else {
+                                            Some(ContextMenuKind::Session {
+                                                session_id: sid_menu.clone(),
+                                                pos: ev.position,
+                                            })
+                                        };
                                         cx.notify();
                                         cx.stop_propagation();
                                     }),
@@ -973,29 +1295,139 @@ impl BresoWorkspace {
                 );
         }
 
-        if is_ctx_open {
-            row = row.child(deferred(self.render_session_context_menu(s, cx)).with_priority(1));
-        }
-
         row
+    }
+
+    pub(crate) fn render_floating_context_menu(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let lang = self.config.language;
+        let menu_kind = self.open_context_menu.clone()?;
+        let vp = window.viewport_size();
+        let vp_w = f32::from(vp.width);
+        let vp_h = f32::from(vp.height);
+
+        match menu_kind {
+            ContextMenuKind::Group { group_id, pos } => {
+                if !self.config.project_groups.iter().any(|g| g.id == group_id) {
+                    return None;
+                }
+                let menu_w = 148.0;
+                let menu_h = 38.0;
+                let (left, top) = compute_clamped_menu_origin(
+                    f32::from(pos.x),
+                    f32::from(pos.y),
+                    menu_w,
+                    menu_h,
+                    vp_w,
+                    vp_h,
+                );
+                let gid_del = group_id;
+                Some(
+                    div()
+                        .absolute()
+                        .left(px(left))
+                        .top(px(top))
+                        .w(px(menu_w))
+                        .p_1()
+                        .rounded(px(7.0))
+                        .bg(palette::modal_bg())
+                        .border_1()
+                        .border_color(palette::border_strong())
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .on_mouse_down(MouseButton::Left, |_, _w, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Right, |_, _w, cx| cx.stop_propagation())
+                        .child(context_menu_item(
+                            lang.t("Delete Group", "删除分组"),
+                            true,
+                            cx.listener(move |this, _, _w, cx| {
+                                this.delete_project_group(&gid_del, cx);
+                                cx.stop_propagation();
+                            }),
+                        ))
+                        .into_any_element(),
+                )
+            }
+            ContextMenuKind::Project { project_id, pos } => {
+                let proj = self
+                    .config
+                    .projects
+                    .iter()
+                    .find(|p| p.id == project_id)?
+                    .clone();
+                Some(
+                    self.render_project_context_menu(&proj, pos, vp_w, vp_h, cx)
+                        .into_any_element(),
+                )
+            }
+            ContextMenuKind::Session { session_id, pos } => {
+                let sess = self
+                    .all_session_infos()
+                    .into_iter()
+                    .find(|s| s.id == session_id)?;
+                Some(
+                    self.render_session_context_menu(&sess, pos, vp_w, vp_h, cx)
+                        .into_any_element(),
+                )
+            }
+        }
     }
 
     fn render_project_context_menu(
         &self,
         proj: &Project,
+        pos: gpui::Point<gpui::Pixels>,
+        vp_w: f32,
+        vp_h: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let lang = self.config.language;
         let pid_pin = proj.id.clone();
         let pid_up = proj.id.clone();
         let pid_dn = proj.id.clone();
         let pid_rm = proj.id.clone();
         let pid_ungrp = proj.id.clone();
 
+        let ssh_cmd_opt = remote_ssh::build_ssh_display_command(&proj.target);
+        let other_groups_count = self
+            .config
+            .project_groups
+            .iter()
+            .filter(|g| proj.group_id.as_deref() != Some(g.id.as_str()))
+            .count();
+        let item_count = 3 // Pin, Move Up, Move Down
+            + usize::from(proj.group_id.is_some())
+            + other_groups_count
+            + 1 // New Folder Group
+            + if ssh_cmd_opt.is_some() { 2 } else { 0 } // Edit SSH + Copy SSH
+            + 1; // Remove Project
+        let divider_count = 2 + usize::from(ssh_cmd_opt.is_some());
+        let raw_est_h = (item_count as f32) * 26.0 + (divider_count as f32) * 10.0 + 12.0;
+        let max_menu_h = (vp_h - 24.0).clamp(120.0, 360.0);
+        let menu_h = raw_est_h.min(max_menu_h);
+        let menu_w = 186.0;
+        let (left, top) = compute_clamped_menu_origin(
+            f32::from(pos.x),
+            f32::from(pos.y),
+            menu_w,
+            menu_h,
+            vp_w,
+            vp_h,
+        );
+
         let mut menu = div()
+            .id("sidebar-project-ctx-menu")
             .absolute()
-            .top(px(26.0))
-            .right(px(4.0))
-            .w(px(164.0))
+            .left(px(left))
+            .top(px(top))
+            .w(px(menu_w))
+            .max_h(px(max_menu_h))
+            .overflow_y_scroll()
             .p_1()
             .rounded(px(7.0))
             .bg(palette::modal_bg())
@@ -1006,11 +1438,12 @@ impl BresoWorkspace {
             .flex_col()
             .gap(px(1.0))
             .on_mouse_down(MouseButton::Left, |_, _w, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _w, cx| cx.stop_propagation())
             .child(context_menu_item(
                 if proj.pinned {
-                    "Unpin from Top"
+                    lang.t("Unpin from Top", "取消置顶")
                 } else {
-                    "Pin to Top"
+                    lang.t("Pin to Top", "置顶项目")
                 },
                 false,
                 cx.listener(move |this, _, _w, cx| {
@@ -1019,7 +1452,7 @@ impl BresoWorkspace {
                 }),
             ))
             .child(context_menu_item(
-                "Move Up",
+                lang.t("Move Up", "上移"),
                 false,
                 cx.listener(move |this, _, _w, cx| {
                     this.move_project_relative(&pid_up, -1, cx);
@@ -1027,7 +1460,7 @@ impl BresoWorkspace {
                 }),
             ))
             .child(context_menu_item(
-                "Move Down",
+                lang.t("Move Down", "下移"),
                 false,
                 cx.listener(move |this, _, _w, cx| {
                     this.move_project_relative(&pid_dn, 1, cx);
@@ -1035,10 +1468,17 @@ impl BresoWorkspace {
                 }),
             ));
 
-        menu = menu.child(div().my_1().h(px(1.0)).w_full().bg(palette::border()));
+        menu = menu.child(
+            div()
+                .flex_shrink_0()
+                .my_1()
+                .h(px(1.0))
+                .w_full()
+                .bg(palette::border()),
+        );
         if proj.group_id.is_some() {
             menu = menu.child(context_menu_item(
-                "Remove from Group",
+                lang.t("Remove from Group", "移出分组"),
                 false,
                 cx.listener(move |this, _, _w, cx| {
                     this.move_project_to_group(&pid_ungrp, None, cx);
@@ -1052,8 +1492,13 @@ impl BresoWorkspace {
             }
             let pid_mv = proj.id.clone();
             let gid_mv = g.id.clone();
+            let mv_lbl = if lang.is_zh() {
+                format!("移至 {}", g.name)
+            } else {
+                format!("Move to {}", g.name)
+            };
             menu = menu.child(context_menu_item(
-                &format!("Move to {}", g.name),
+                &mv_lbl,
                 false,
                 cx.listener(move |this, _, _w, cx| {
                     this.move_project_to_group(&pid_mv, Some(gid_mv.clone()), cx);
@@ -1062,7 +1507,7 @@ impl BresoWorkspace {
             ));
         }
         menu = menu.child(context_menu_item(
-            "New Folder Group…",
+            lang.t("New Folder Group…", "新建分组…"),
             false,
             cx.listener(|this, _, window, cx| {
                 this.open_context_menu = None;
@@ -1074,32 +1519,86 @@ impl BresoWorkspace {
             }),
         ));
 
-        menu.child(div().my_1().h(px(1.0)).w_full().bg(palette::border()))
-            .child(context_menu_item(
-                "Remove Project",
-                true,
-                cx.listener(move |this, _, _w, cx| {
-                    this.remove_project(&pid_rm, cx);
-                    cx.stop_propagation();
-                }),
-            ))
+        if let Some(ssh_cmd) = ssh_cmd_opt {
+            let pid_edit_ssh = proj.id.clone();
+            menu = menu
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .my_1()
+                        .h(px(1.0))
+                        .w_full()
+                        .bg(palette::border()),
+                )
+                .child(context_menu_item(
+                    lang.t("Edit SSH Connection…", "编辑 SSH 连接…"),
+                    false,
+                    cx.listener(move |this, _, window, cx| {
+                        this.open_edit_ssh_modal(&pid_edit_ssh, window, cx);
+                        cx.stop_propagation();
+                    }),
+                ))
+                .child(context_menu_item(
+                    lang.t("Copy SSH Command", "复制 SSH 命令"),
+                    false,
+                    cx.listener(move |this, _, _w, cx| {
+                        this.open_context_menu = None;
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(ssh_cmd.clone()));
+                        let msg = this.t("SSH command copied", "已复制 SSH 命令");
+                        this.set_toast(msg, false, cx);
+                        cx.stop_propagation();
+                    }),
+                ));
+        }
+
+        menu.child(
+            div()
+                .flex_shrink_0()
+                .my_1()
+                .h(px(1.0))
+                .w_full()
+                .bg(palette::border()),
+        )
+        .child(context_menu_item(
+            lang.t("Remove Project", "移除项目"),
+            true,
+            cx.listener(move |this, _, _w, cx| {
+                this.remove_project(&pid_rm, cx);
+                cx.stop_propagation();
+            }),
+        ))
     }
 
     fn render_session_context_menu(
         &self,
         s: &SessionInfo,
+        pos: gpui::Point<gpui::Pixels>,
+        vp_w: f32,
+        vp_h: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let lang = self.config.language;
         let sid_ren = s.id.clone();
         let title_ren = s.title.clone();
         let sid_res = s.id.clone();
         let sid_cls = s.id.clone();
 
+        let menu_w = 158.0;
+        let menu_h = 104.0;
+        let (left, top) = compute_clamped_menu_origin(
+            f32::from(pos.x),
+            f32::from(pos.y),
+            menu_w,
+            menu_h,
+            vp_w,
+            vp_h,
+        );
+
         div()
             .absolute()
-            .top(px(24.0))
-            .right(px(4.0))
-            .w(px(150.0))
+            .left(px(left))
+            .top(px(top))
+            .w(px(menu_w))
             .p_1()
             .rounded(px(7.0))
             .bg(palette::modal_bg())
@@ -1110,8 +1609,9 @@ impl BresoWorkspace {
             .flex_col()
             .gap(px(1.0))
             .on_mouse_down(MouseButton::Left, |_, _w, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _w, cx| cx.stop_propagation())
             .child(context_menu_item(
-                "Rename Task",
+                lang.t("Rename Task", "重命名任务"),
                 false,
                 cx.listener(move |this, _, window, cx| {
                     this.begin_rename_session(&sid_ren, &title_ren, window, cx);
@@ -1119,16 +1619,23 @@ impl BresoWorkspace {
                 }),
             ))
             .child(context_menu_item(
-                "Restart Fresh",
+                lang.t("Restart Fresh", "重新启动会话"),
                 false,
                 cx.listener(move |this, _, window, cx| {
                     this.resume_session(&sid_res, true, window, cx);
                     cx.stop_propagation();
                 }),
             ))
-            .child(div().my_1().h(px(1.0)).w_full().bg(palette::border()))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .my_1()
+                    .h(px(1.0))
+                    .w_full()
+                    .bg(palette::border()),
+            )
             .child(context_menu_item(
-                "Close Task",
+                lang.t("Close Task", "关闭任务"),
                 true,
                 cx.listener(move |this, _, window, cx| {
                     this.request_close_session(&sid_cls, window, cx);
@@ -1140,21 +1647,46 @@ impl BresoWorkspace {
 
 struct DragBadgeView {
     label: String,
+    is_project: bool,
 }
 
 impl gpui::Render for DragBadgeView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        // Deliberately no mouse listeners or cursor style so DragBadgeView never inserts a hitbox
+        // that could block drop-target hit testing underneath the pointer.
         div()
+            .w(px(228.0))
             .px_2p5()
             .py_1()
             .rounded(px(6.0))
             .bg(palette::modal_bg())
+            .opacity(0.92)
             .border_1()
-            .border_color(palette::accent_border())
-            .shadow_md()
-            .text_size(px(11.5))
-            .text_color(palette::text_primary())
-            .child(self.label.clone())
+            .border_color(palette::accent())
+            .shadow_lg()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .child(if self.is_project {
+                icon(IconKind::Folder, 12.5, palette::folder_amber()).into_any_element()
+            } else {
+                div()
+                    .w(px(6.5))
+                    .h(px(6.5))
+                    .rounded(px(99.0))
+                    .bg(palette::accent())
+                    .into_any_element()
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette::text_primary())
+                    .child(self.label.clone()),
+            )
     }
 }
 
@@ -1218,11 +1750,13 @@ fn context_menu_item(
     on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
     div()
+        .flex_shrink_0()
         .px_2()
         .py_1()
         .rounded(px(4.0))
         .cursor_pointer()
         .text_size(px(11.5))
+        .truncate()
         .text_color(if danger {
             palette::status_danger()
         } else {
@@ -1231,6 +1765,27 @@ fn context_menu_item(
         .hover(|s| s.bg(palette::surface_hover()))
         .on_mouse_down(MouseButton::Left, on_click)
         .child(label.to_string())
+}
+
+pub(crate) fn compute_clamped_menu_origin(
+    click_x: f32,
+    click_y: f32,
+    menu_w: f32,
+    menu_h: f32,
+    vp_w: f32,
+    vp_h: f32,
+) -> (f32, f32) {
+    const PAD: f32 = 8.0;
+    let max_x = (vp_w - menu_w - PAD).max(PAD);
+    let left = click_x.clamp(PAD, max_x);
+
+    let max_y = (vp_h - menu_h - PAD).max(PAD);
+    let top = if click_y + menu_h + PAD > vp_h {
+        (click_y - menu_h).clamp(PAD, max_y)
+    } else {
+        click_y.clamp(PAD, max_y)
+    };
+    (left, top)
 }
 
 fn short_agent_badge(agent_id: &str) -> &'static str {
@@ -1243,5 +1798,31 @@ fn short_agent_badge(agent_id: &str) -> &'static str {
         "aider" => "aider",
         "shell" => "zsh",
         _ => "cli",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_clamped_menu_origin;
+
+    #[test]
+    fn context_menu_opens_downward_when_room_available() {
+        let (x, y) = compute_clamped_menu_origin(120.0, 200.0, 186.0, 220.0, 1280.0, 800.0);
+        assert_eq!(x, 120.0);
+        assert_eq!(y, 200.0);
+    }
+
+    #[test]
+    fn context_menu_flips_upward_near_bottom_edge() {
+        let (x, y) = compute_clamped_menu_origin(220.0, 740.0, 186.0, 240.0, 1280.0, 800.0);
+        assert_eq!(x, 220.0);
+        assert_eq!(y, 500.0);
+    }
+
+    #[test]
+    fn context_menu_clamps_within_narrow_or_short_viewport() {
+        let (x, y) = compute_clamped_menu_origin(310.0, 280.0, 186.0, 240.0, 360.0, 300.0);
+        assert_eq!(x, 166.0);
+        assert_eq!(y, 40.0);
     }
 }

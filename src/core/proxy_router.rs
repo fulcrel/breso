@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::RwLock;
+use tokio::sync::{watch, RwLock, Semaphore};
 use tokio::task::JoinHandle;
 use url::Url;
 
@@ -36,6 +36,7 @@ pub struct RoutePolicy {
 pub struct SessionProxyHandle {
     pub port: u16,
     policy: Arc<RwLock<RoutePolicy>>,
+    shutdown_tx: watch::Sender<bool>,
     task: JoinHandle<()>,
 }
 
@@ -46,6 +47,7 @@ impl SessionProxyHandle {
     }
 
     pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
         self.task.abort();
     }
 }
@@ -84,14 +86,24 @@ impl ProxyRouterManager {
 
         let policy = Arc::new(RwLock::new(initial_policy));
         let policy_for_task = Arc::clone(&policy);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let conn_limiter = Arc::new(Semaphore::new(256));
 
         let task = tokio::spawn(async move {
             loop {
                 match listener.accept().await {
                     Ok((stream, _)) => {
+                        let Ok(permit) = Arc::clone(&conn_limiter).try_acquire_owned() else {
+                            continue;
+                        };
                         let p = Arc::clone(&policy_for_task);
+                        let mut cancel_rx = shutdown_rx.clone();
                         tokio::spawn(async move {
-                            let _ = handle_client(stream, p).await;
+                            let _permit = permit;
+                            tokio::select! {
+                                _ = handle_client(stream, p) => {}
+                                _ = cancel_rx.wait_for(|v| *v) => {}
+                            }
                         });
                     }
                     Err(_) => {
@@ -101,7 +113,12 @@ impl ProxyRouterManager {
             }
         });
 
-        let handle = Arc::new(SessionProxyHandle { port, policy, task });
+        let handle = Arc::new(SessionProxyHandle {
+            port,
+            policy,
+            shutdown_tx,
+            task,
+        });
         let mut map = self.handles.write().await;
         if let Some(existing) = map.get(session_id) {
             // Another concurrent caller won the race; abort our redundant listener
@@ -199,7 +216,7 @@ pub fn parse_upstream_url(raw: &str) -> Result<UpstreamTarget, String> {
 
     let scheme = url.scheme().to_ascii_lowercase();
     match scheme.as_str() {
-        "http" | "https" => {
+        "http" => {
             let port = url.port_or_known_default().unwrap_or(8080);
             let auth_header = if decoded_user.is_some() || decoded_pass.is_some() {
                 let creds = format!(
@@ -218,6 +235,9 @@ pub fn parse_upstream_url(raw: &str) -> Result<UpstreamTarget, String> {
                 auth_header,
             })
         }
+        "https" => Err(format!(
+            "HTTPS proxy upstream ('{raw}') requires TLS-to-proxy which is not supported; use http:// or socks5:// (HTTPS target traffic is still end-to-end TLS tunneled via CONNECT)."
+        )),
         "socks5" | "socks5h" | "socks" => {
             let port = url.port().unwrap_or(1080);
             Ok(UpstreamTarget::Socks5 {
@@ -308,29 +328,45 @@ pub fn should_bypass(host: &str, rules: &[String]) -> bool {
     }
 
     for raw_rule in rules {
-        let r = raw_rule.trim().to_ascii_lowercase();
-        if r.is_empty() {
-            continue;
-        }
-        if r == "*" {
-            return true;
-        }
-        // Support macOS scutil ExceptionsList IPv4 prefix rules such as "169.254/16" or "10.0.0.0/8"
-        if let Some((net, bits_str)) = r.split_once('/') {
-            if let Ok(bits) = bits_str.parse::<u32>() {
-                if ipv4_matches_prefix(&h, net, bits) {
+        // Support comma or semicolon delimited rules (Windows ProxyOverride uses ';')
+        for part in raw_rule.split([',', ';']) {
+            let r = part.trim().to_ascii_lowercase();
+            if r.is_empty() {
+                continue;
+            }
+            if r == "*" {
+                return true;
+            }
+            // Windows WinINet "<local>" bypasses unqualified single-label intranet hostnames
+            if r == "<local>" {
+                if !h.contains('.') && !h.contains(':') {
+                    return true;
+                }
+                continue;
+            }
+            // Support macOS scutil ExceptionsList IPv4 prefix rules such as "169.254/16" or "10.0.0.0/8"
+            if let Some((net, bits_str)) = r.split_once('/') {
+                if let Ok(bits) = bits_str.parse::<u32>() {
+                    if ipv4_matches_prefix(&h, net, bits) {
+                        return true;
+                    }
+                }
+                continue;
+            }
+            // Support Windows prefix wildcard rules such as "10.*" or "192.168.*"
+            if let Some(prefix) = r.strip_suffix('*') {
+                if !prefix.is_empty() && !prefix.contains('*') && h.starts_with(prefix) {
                     return true;
                 }
             }
-            continue;
-        }
-        let cleaned = r.trim_start_matches('*');
-        if let Some(bare) = cleaned.strip_prefix('.') {
-            if h == bare || h.ends_with(cleaned) {
+            let cleaned = r.trim_start_matches('*');
+            if let Some(bare) = cleaned.strip_prefix('.') {
+                if h == bare || h.ends_with(cleaned) {
+                    return true;
+                }
+            } else if h == cleaned || h.ends_with(&format!(".{cleaned}")) {
                 return true;
             }
-        } else if h == cleaned || h.ends_with(&format!(".{cleaned}")) {
-            return true;
         }
     }
     false
@@ -382,7 +418,7 @@ pub async fn probe_target(
 
     let fut = connect_via_upstream(effective, host, port);
     match tokio::time::timeout(Duration::from_secs(5), fut).await {
-        Ok(Ok(mut stream)) => {
+        Ok(Ok((mut stream, _))) => {
             let _ = stream.shutdown().await;
             ProxyProbeResult {
                 target,
@@ -467,20 +503,28 @@ async fn handle_client(
             policy.upstream.clone()
         };
 
-        let mut remote = match connect_via_upstream(&effective, &target_host, target_port).await {
-            Ok(s) => s,
-            Err(err) => {
-                let resp = format!("{version} 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
-                let _ = client.write_all(resp.as_bytes()).await;
-                return Err(err);
-            }
-        };
+        let (mut remote, upstream_leftover) =
+            match connect_via_upstream(&effective, &target_host, target_port).await {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let resp = format!("{version} 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
+                    let _ = client.write_all(resp.as_bytes()).await;
+                    return Err(err);
+                }
+            };
 
         let ok_resp = format!("{version} 200 Connection Established\r\n\r\n");
         client
             .write_all(ok_resp.as_bytes())
             .await
             .map_err(|e| format!("Failed to reply 200 to CONNECT: {e}"))?;
+
+        if !upstream_leftover.is_empty() {
+            client
+                .write_all(&upstream_leftover)
+                .await
+                .map_err(|e| format!("Failed forwarding upstream CONNECT leftover: {e}"))?;
+        }
 
         if !leftover.is_empty() {
             remote
@@ -542,15 +586,16 @@ async fn handle_client(
             let _ = tokio::io::copy_bidirectional(&mut client, &mut remote).await;
         }
         UpstreamTarget::Direct | UpstreamTarget::Socks5 { .. } => {
-            let mut remote = match connect_via_upstream(&effective, &target_host, target_port).await
-            {
-                Ok(s) => s,
-                Err(err) => {
-                    let resp = format!("{version} 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
-                    let _ = client.write_all(resp.as_bytes()).await;
-                    return Err(err);
-                }
-            };
+            let (mut remote, upstream_leftover) =
+                match connect_via_upstream(&effective, &target_host, target_port).await {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        let resp =
+                            format!("{version} 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
+                        let _ = client.write_all(resp.as_bytes()).await;
+                        return Err(err);
+                    }
+                };
             let rewritten =
                 rewrite_origin_form_request(method, &path_and_query, version, &header_text);
             remote
@@ -563,6 +608,12 @@ async fn handle_client(
                     .await
                     .map_err(|e| format!("Failed sending origin body: {e}"))?;
             }
+            if !upstream_leftover.is_empty() {
+                client
+                    .write_all(&upstream_leftover)
+                    .await
+                    .map_err(|e| format!("Failed forwarding upstream residual bytes: {e}"))?;
+            }
             let _ = tokio::io::copy_bidirectional(&mut client, &mut remote).await;
         }
     }
@@ -574,7 +625,7 @@ async fn connect_via_upstream(
     upstream: &UpstreamTarget,
     target_host: &str,
     target_port: u16,
-) -> Result<TcpStream, String> {
+) -> Result<(TcpStream, Vec<u8>), String> {
     tokio::time::timeout(
         UPSTREAM_CONNECT_TIMEOUT,
         connect_via_upstream_inner(upstream, target_host, target_port),
@@ -587,10 +638,11 @@ async fn connect_via_upstream_inner(
     upstream: &UpstreamTarget,
     target_host: &str,
     target_port: u16,
-) -> Result<TcpStream, String> {
+) -> Result<(TcpStream, Vec<u8>), String> {
     match upstream {
         UpstreamTarget::Direct => TcpStream::connect((target_host, target_port))
             .await
+            .map(|s| (s, Vec::new()))
             .map_err(|e| format!("Direct connect to {target_host}:{target_port} failed: {e}")),
         UpstreamTarget::Http {
             host,
@@ -619,7 +671,7 @@ async fn connect_via_upstream_inner(
 
             let mut resp_buf = Vec::with_capacity(512);
             let mut byte = [0u8; 256];
-            loop {
+            let header_end = loop {
                 let n = stream
                     .read(&mut byte)
                     .await
@@ -628,39 +680,39 @@ async fn connect_via_upstream_inner(
                     return Err("Upstream HTTP proxy closed during CONNECT".to_string());
                 }
                 resp_buf.extend_from_slice(&byte[..n]);
-                if find_header_end(&resp_buf).is_some() {
-                    break;
+                if let Some(pos) = find_header_end(&resp_buf) {
+                    break pos;
                 }
                 if resp_buf.len() > 16_384 {
                     return Err("Upstream HTTP proxy response too large".to_string());
                 }
-            }
+            };
 
-            let resp_text = String::from_utf8_lossy(&resp_buf);
+            let resp_text = String::from_utf8_lossy(&resp_buf[..header_end]);
             let status_line = resp_text.lines().next().unwrap_or("");
             if !status_line.contains(" 200") {
                 return Err(format!(
                     "Upstream HTTP proxy rejected CONNECT: {status_line}"
                 ));
             }
-            Ok(stream)
+            let residual = resp_buf[header_end..].to_vec();
+            Ok((stream, residual))
         }
         UpstreamTarget::Socks5 {
             host,
             port,
             username,
             password,
-        } => {
-            socks5_connect(
-                host,
-                *port,
-                username.as_deref(),
-                password.as_deref(),
-                target_host,
-                target_port,
-            )
-            .await
-        }
+        } => socks5_connect(
+            host,
+            *port,
+            username.as_deref(),
+            password.as_deref(),
+            target_host,
+            target_port,
+        )
+        .await
+        .map(|s| (s, Vec::new())),
     }
 }
 
@@ -1053,5 +1105,50 @@ mod tests {
         assert!(rewritten.contains("Connection: close\r\n"));
         assert!(rewritten.contains("Proxy-Authorization: Basic dGVzdA==\r\n"));
         assert!(!rewritten.contains("keep-alive"));
+    }
+
+    #[test]
+    fn bypasses_windows_proxy_override_and_rejects_https_upstream() {
+        let rules = vec!["*.corp.local;10.*;<local>".to_string()];
+        assert!(should_bypass("intranet", &rules));
+        assert!(should_bypass("10.1.2.3", &rules));
+        assert!(should_bypass("git.corp.local", &rules));
+        assert!(!should_bypass("api.anthropic.com", &rules));
+        assert!(parse_upstream_url("https://proxy.corp:8443").is_err());
+    }
+
+    #[tokio::test]
+    async fn preserves_coalesced_bytes_after_upstream_connect_200() {
+        // Simulated upstream HTTP proxy that sends 200 + first payload bytes in one TCP write
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = upstream_listener.accept().await {
+                let mut req = [0u8; 512];
+                let _ = s.read(&mut req).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\nHELLO_TLS_FIRST_BYTES")
+                    .await;
+            }
+        });
+
+        let (mut stream, residual) = connect_via_upstream(
+            &UpstreamTarget::Http {
+                host: "127.0.0.1".to_string(),
+                port: upstream_port,
+                auth_header: None,
+            },
+            "example.com",
+            443,
+        )
+        .await
+        .unwrap();
+
+        let mut full = residual;
+        let mut tail = [0u8; 64];
+        if let Ok(n) = stream.read(&mut tail).await {
+            full.extend_from_slice(&tail[..n]);
+        }
+        assert_eq!(full, b"HELLO_TLS_FIRST_BYTES");
     }
 }

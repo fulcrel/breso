@@ -1,7 +1,10 @@
 use crate::models::{ExternalTerminalKind, ProxyMode, SessionStatus};
+use crate::platform;
 use crate::ui::icons::{icon, IconKind};
 use crate::ui::workspace::{external_kind_label, ActiveModal, BresoWorkspace, SettingsTab};
-use crate::ui::{agent_badge_colors, palette, ThemeChrome};
+use crate::ui::{
+    agent_badge_colors_with_accent, palette, render_windows_caption_buttons, ThemeChrome,
+};
 use gpui::{
     deferred, div, prelude::*, px, Context, FontWeight, IntoElement, MouseButton, MouseDownEvent,
     Window, WindowControlArea,
@@ -10,9 +13,11 @@ use gpui::{
 impl BresoWorkspace {
     pub(crate) fn render_topbar(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let lang = self.config.language;
+        let vp_h = f32::from(window.viewport_size().height);
         let active = self.active_session_info();
         let theme = self.resolved_theme();
         let chrome = ThemeChrome::from_theme(&theme);
@@ -41,26 +46,32 @@ impl BresoWorkspace {
             .flex_1()
             .overflow_hidden();
         if !self.sidebar_open {
-            left = left.pl(px(72.0)).child(
-                div()
-                    .w(px(26.0))
-                    .h(px(26.0))
-                    .rounded(px(6.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(palette::surface_hover()))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _w, cx| {
-                            this.sidebar_open = true;
-                            cx.notify();
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .child(icon(IconKind::SidebarLeft, 14.0, palette::text_secondary())),
-            );
+            left = left
+                .pl(if platform::IS_MACOS {
+                    px(72.0)
+                } else {
+                    px(2.0)
+                })
+                .child(
+                    div()
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .rounded(px(6.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(palette::surface_hover()))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _w, cx| {
+                                this.sidebar_open = true;
+                                cx.notify();
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(icon(IconKind::SidebarLeft, 14.0, palette::text_secondary())),
+                );
         }
 
         if let Some(ref info) = active {
@@ -70,20 +81,65 @@ impl BresoWorkspace {
                 SessionStatus::Starting => palette::status_warn(),
                 _ => palette::status_idle(),
             };
-            let proj_label = active_project_name.unwrap_or_else(|| "Workspace".to_string());
-            let (agent_fg, agent_bg) = agent_badge_colors(&info.agent_id);
+            let proj_label =
+                active_project_name.unwrap_or_else(|| lang.t("Workspace", "工作区").to_string());
+            let agent_accent = self
+                .config
+                .agents
+                .iter()
+                .find(|a| a.id == info.agent_id)
+                .and_then(|a| a.accent_color.as_deref());
+            let (agent_fg, agent_bg) = agent_badge_colors_with_accent(&info.agent_id, agent_accent);
+            let is_ssh = info.target.is_ssh();
             left = left
-                .child(div().w(px(7.0)).h(px(7.0)).rounded(px(99.0)).bg(dot_color))
-                .child(icon(IconKind::FolderOpen, 13.5, palette::folder_amber()))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .w(px(7.0))
+                        .h(px(7.0))
+                        .rounded(px(99.0))
+                        .bg(dot_color),
+                )
+                .child(div().flex_shrink_0().child(if is_ssh {
+                    icon(IconKind::RemoteHost, 13.5, gpui::rgba(0x22d3eeff)).into_any_element()
+                } else {
+                    icon(IconKind::FolderOpen, 13.5, palette::folder_amber()).into_any_element()
+                }))
                 .child(
                     div()
                         .text_size(px(12.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette::text_primary())
                         .truncate()
-                        .child(proj_label),
+                        .child(proj_label.clone()),
                 );
+            if let Some(host) = info.target.ssh_host() {
+                let ssh_pill = if proj_label == host {
+                    "SSH".to_string()
+                } else {
+                    format!("SSH · {host}")
+                };
+                left = left.child(
+                    div()
+                        .flex_shrink_0()
+                        .px_1p5()
+                        .py(px(1.5))
+                        .rounded(px(4.5))
+                        .bg(gpui::rgba(0x06b6d422))
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(gpui::rgba(0x22d3eeff))
+                        .max_w(px(130.0))
+                        .truncate()
+                        .child(ssh_pill),
+                );
+            }
             if let Some(ref branch) = info.git_branch {
+                let prefix = if info.worktree_branch.is_some() {
+                    "⑂"
+                } else {
+                    "⎇"
+                };
                 left = left.child(
                     div()
                         .flex_shrink_0()
@@ -94,9 +150,9 @@ impl BresoWorkspace {
                         .text_size(px(10.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(palette::branch_violet())
-                        .max_w(px(150.0))
+                        .max_w(px(165.0))
                         .truncate()
-                        .child(format!("⎇ {branch}")),
+                        .child(format!("{prefix} {branch}")),
                 );
             }
             left = left
@@ -132,12 +188,64 @@ impl BresoWorkspace {
                 div()
                     .text_size(px(12.5))
                     .text_color(palette::text_muted())
-                    .child("No active task"),
+                    .child(lang.t("No active task", "暂无活跃任务")),
             );
         }
 
-        // Right side controls: Proxy Switcher + External Terminal Handoff + Search + Right Panel
+        // Right side controls: Attention Queue + Proxy Switcher + External Terminal Handoff + Search + Right Panel
         let mut right = div().flex().flex_shrink_0().items_center().gap_1p5();
+
+        // Attention Queue pill: surfaces background tasks waiting for user input (click jumps to next)
+        let attention_waiting = self
+            .sessions
+            .list_infos()
+            .values()
+            .filter(|s| {
+                self.active_session_id.as_deref() != Some(s.id.as_str())
+                    && s.status == SessionStatus::Attention
+            })
+            .count();
+        if attention_waiting > 0 {
+            right = right.child(
+                div()
+                    .h(px(26.0))
+                    .px_2()
+                    .rounded(px(6.0))
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .bg(palette::accent_soft())
+                    .border_1()
+                    .border_color(palette::accent_border())
+                    .cursor_pointer()
+                    .hover(|s| s.bg(palette::surface_hover()))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.jump_to_next_attention(window, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .w(px(6.5))
+                            .h(px(6.5))
+                            .rounded(px(99.0))
+                            .bg(palette::status_attention()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette::accent())
+                            .child(if lang.is_zh() {
+                                format!("{attention_waiting} 待处理")
+                            } else {
+                                format!("{attention_waiting} waiting")
+                            }),
+                    ),
+            );
+        }
 
         if let Some(ref info) = active {
             let proxy_label = self.proxy_mode_label(&info.proxy_mode);
@@ -167,6 +275,7 @@ impl BresoWorkspace {
                         cx.listener(|this, _, _w, cx| {
                             this.proxy_menu_open = !this.proxy_menu_open;
                             this.external_menu_open = false;
+                            this.open_context_menu = None;
                             cx.notify();
                             cx.stop_propagation();
                         }),
@@ -192,11 +301,15 @@ impl BresoWorkspace {
 
             if self.proxy_menu_open {
                 let current_mode = info.proxy_mode.clone();
+                let proxy_max_h = (vp_h - 72.0).clamp(140.0, 380.0);
                 let mut menu = div()
+                    .id("topbar-proxy-menu-scroll")
                     .absolute()
                     .top(px(30.0))
                     .right(px(0.0))
                     .w(px(230.0))
+                    .max_h(px(proxy_max_h))
+                    .overflow_y_scroll()
                     .p_1p5()
                     .rounded(px(8.0))
                     .bg(palette::modal_bg())
@@ -215,22 +328,32 @@ impl BresoWorkspace {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(palette::text_muted())
                             .child(if is_hot {
-                                "PROXY ROUTE (HOT-SWITCH)"
+                                lang.t("PROXY ROUTE (HOT-SWITCH)", "代理路由（支持热切换）")
                             } else {
-                                "PROXY ROUTE (NEEDS RESTART)"
+                                lang.t("PROXY ROUTE (NEEDS RESTART)", "代理路由（需重启会话生效）")
                             }),
                     );
 
                 let builtin_modes = [
                     (
                         ProxyMode::InheritShell,
-                        "Follow Terminal (.zshrc)".to_string(),
+                        if info.target.is_ssh() {
+                            lang.t("Follow Remote Shell", "跟随远端 Shell").to_string()
+                        } else if platform::IS_WINDOWS {
+                            lang.t("Follow Shell Env", "跟随 Shell 环境").to_string()
+                        } else {
+                            lang.t("Follow Terminal (.zshrc)", "跟随终端 (.zshrc)")
+                                .to_string()
+                        },
                     ),
                     (
                         ProxyMode::SyncSystem,
                         self.proxy_mode_label(&ProxyMode::SyncSystem),
                     ),
-                    (ProxyMode::Direct, "Direct (No Proxy)".to_string()),
+                    (
+                        ProxyMode::Direct,
+                        lang.t("Direct (No Proxy)", "直连（无代理）").to_string(),
+                    ),
                 ];
                 for (m, label) in builtin_modes {
                     let active_m = current_mode == m;
@@ -261,32 +384,36 @@ impl BresoWorkspace {
                 }
 
                 if !is_hot {
-                    menu = menu.child(
-                        div()
-                            .mt_1()
-                            .pt_1()
-                            .border_t_1()
-                            .border_color(palette::border())
-                            .child(
-                                div()
-                                    .px_2()
-                                    .py_1()
-                                    .rounded(px(5.0))
-                                    .cursor_pointer()
-                                    .text_size(px(11.5))
-                                    .text_color(palette::accent())
-                                    .hover(|s| s.bg(palette::surface_hover()))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, window, cx| {
-                                            this.proxy_menu_open = false;
-                                            this.resume_session(&sid_restart, true, window, cx);
-                                            cx.stop_propagation();
-                                        }),
-                                    )
-                                    .child("↻ Restart session with route"),
-                            ),
-                    );
+                    menu =
+                        menu.child(
+                            div()
+                                .mt_1()
+                                .pt_1()
+                                .border_t_1()
+                                .border_color(palette::border())
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(px(5.0))
+                                        .cursor_pointer()
+                                        .text_size(px(11.5))
+                                        .text_color(palette::accent())
+                                        .hover(|s| s.bg(palette::surface_hover()))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.proxy_menu_open = false;
+                                                this.resume_session(&sid_restart, true, window, cx);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child(lang.t(
+                                            "↻ Restart session with route",
+                                            "↻ 使用此路由重启会话",
+                                        )),
+                                ),
+                        );
                 }
 
                 menu = menu.child(
@@ -315,7 +442,7 @@ impl BresoWorkspace {
                                         cx.stop_propagation();
                                     }),
                                 )
-                                .child("Manage Proxy Profiles…"),
+                                .child(lang.t("Manage Proxy Profiles…", "管理代理配置…")),
                         ),
                 );
                 proxy_wrap = proxy_wrap.child(deferred(menu).with_priority(1));
@@ -350,6 +477,7 @@ impl BresoWorkspace {
                         cx.listener(|this, _, _w, cx| {
                             this.external_menu_open = !this.external_menu_open;
                             this.proxy_menu_open = false;
+                            this.open_context_menu = None;
                             cx.notify();
                             cx.stop_propagation();
                         }),
@@ -366,11 +494,15 @@ impl BresoWorkspace {
             );
 
             if self.external_menu_open {
+                let ext_max_h = (vp_h - 72.0).clamp(120.0, 280.0);
                 let mut emenu = div()
+                    .id("topbar-ext-menu-scroll")
                     .absolute()
                     .top(px(30.0))
                     .right(px(0.0))
                     .w(px(180.0))
+                    .max_h(px(ext_max_h))
+                    .overflow_y_scroll()
                     .p_1p5()
                     .rounded(px(8.0))
                     .bg(palette::modal_bg())
@@ -384,7 +516,7 @@ impl BresoWorkspace {
 
                 let mut kinds = self.env.installed_terminals.clone();
                 if kinds.is_empty() {
-                    kinds.push(ExternalTerminalKind::TerminalApp);
+                    kinds.push(ExternalTerminalKind::default());
                 }
                 if self
                     .config
@@ -419,6 +551,46 @@ impl BresoWorkspace {
                 ext_wrap = ext_wrap.child(deferred(emenu).with_priority(1));
             }
             right = right.child(ext_wrap);
+
+            // Companion split shell toggle icon (⌘⇧\ / Ctrl+Shift+J)
+            right = right.child(
+                div()
+                    .w(px(26.0))
+                    .h(px(26.0))
+                    .rounded(px(6.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .bg(if self.companion_open {
+                        chrome.accent_soft
+                    } else {
+                        gpui::rgba(0x00000000)
+                    })
+                    .border_1()
+                    .border_color(if self.companion_open {
+                        chrome.accent_border
+                    } else {
+                        gpui::rgba(0x00000000)
+                    })
+                    .hover(|s| s.bg(palette::surface_hover()))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.toggle_companion_shell(window, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(icon(
+                        IconKind::SplitBottom,
+                        13.5,
+                        if self.companion_open {
+                            chrome.accent
+                        } else {
+                            palette::text_secondary()
+                        },
+                    )),
+            );
 
             // Search icon button (⌘F)
             right = right.child(
@@ -497,7 +669,12 @@ impl BresoWorkspace {
                 }),
         );
 
+        if !platform::IS_MACOS && !self.right_panel_open {
+            right = right.child(render_windows_caption_buttons());
+        }
+
         div()
+            .flex_shrink_0()
             .h(px(38.0))
             .w_full()
             .flex()

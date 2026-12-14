@@ -5,12 +5,14 @@ use gpui::{
     KeyDownEvent, MouseButton, MouseDownEvent, PaintQuad, Pixels, Point, Render, ShapedLine,
     SharedString, Style, TextRun, UTF16Selection, Window,
 };
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
+use std::sync::Arc;
 
-type TextChangeCallback = Box<dyn Fn(&str, &mut Window, &mut App) + 'static>;
-type EscapeCallback = Box<dyn Fn(&mut Window, &mut App) + 'static>;
+type TextChangeCallback = Arc<dyn Fn(&str, &mut Window, &mut App) + 'static>;
+type EscapeCallback = Arc<dyn Fn(&mut Window, &mut App) + 'static>;
 
-/// Lightweight native GPUI single-line text input with full macOS NSTextInputClient IME support.
+/// Lightweight native GPUI single-line text input with full macOS NSTextInputClient & Windows TSF IME support.
 pub struct TextInput {
     focus_handle: FocusHandle,
     content: String,
@@ -18,7 +20,11 @@ pub struct TextInput {
     cursor: usize, // byte offset in `content`
     marked_range: Option<Range<usize>>,
     selected_all: bool,
+    masked: bool,
     font_size: f32,
+    last_cursor_x: Cell<Pixels>,
+    last_bounds: Cell<Bounds<Pixels>>,
+    last_shaped: RefCell<Option<ShapedLine>>,
     on_change: Option<TextChangeCallback>,
     on_submit: Option<TextChangeCallback>,
     on_escape: Option<EscapeCallback>,
@@ -33,7 +39,11 @@ impl TextInput {
             cursor: 0,
             marked_range: None,
             selected_all: false,
+            masked: false,
             font_size: 12.5,
+            last_cursor_x: Cell::new(px(0.0)),
+            last_bounds: Cell::new(Bounds::default()),
+            last_shaped: RefCell::new(None),
             on_change: None,
             on_submit: None,
             on_escape: None,
@@ -45,18 +55,23 @@ impl TextInput {
         self
     }
 
+    pub fn with_masked(mut self, masked: bool) -> Self {
+        self.masked = masked;
+        self
+    }
+
     pub fn on_change(mut self, cb: impl Fn(&str, &mut Window, &mut App) + 'static) -> Self {
-        self.on_change = Some(Box::new(cb));
+        self.on_change = Some(Arc::new(cb));
         self
     }
 
     pub fn on_submit(mut self, cb: impl Fn(&str, &mut Window, &mut App) + 'static) -> Self {
-        self.on_submit = Some(Box::new(cb));
+        self.on_submit = Some(Arc::new(cb));
         self
     }
 
     pub fn on_escape(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
-        self.on_escape = Some(Box::new(cb));
+        self.on_escape = Some(Arc::new(cb));
         self
     }
 
@@ -72,6 +87,46 @@ impl TextInput {
         cx.notify();
     }
 
+    pub fn set_placeholder(
+        &mut self,
+        placeholder: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        self.placeholder = placeholder.into();
+        cx.notify();
+    }
+
+    pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        self.selected_all = !self.content.is_empty();
+        self.cursor = self.content.len();
+        self.marked_range = None;
+        cx.notify();
+    }
+
+    fn byte_index_for_click_x(&self, click_x: Pixels) -> usize {
+        if self.content.is_empty() {
+            return 0;
+        }
+        let bounds = self.last_bounds.get();
+        let rel_x = (click_x - bounds.origin.x).max(px(0.0));
+        let shaped_ref = self.last_shaped.borrow();
+        let Some(ref shaped) = *shaped_ref else {
+            return self.content.len();
+        };
+        let display_byte = shaped.closest_index_for_x(rel_x);
+        if self.masked {
+            let bullet_len = '•'.len_utf8();
+            let char_idx = display_byte / bullet_len;
+            self.content
+                .char_indices()
+                .nth(char_idx)
+                .map(|(b, _)| b)
+                .unwrap_or(self.content.len())
+        } else {
+            self.clamp_char_boundary(display_byte)
+        }
+    }
+
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.content.clear();
         self.cursor = 0;
@@ -81,10 +136,20 @@ impl TextInput {
     }
 
     fn emit_change(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(cb) = &self.on_change {
+        if let Some(cb) = self.on_change.clone() {
             let snapshot = self.content.clone();
-            cb(&snapshot, window, cx);
+            window.defer(cx, move |window, cx| {
+                cb(&snapshot, window, cx);
+            });
         }
+    }
+
+    fn clamp_char_boundary(&self, byte_offset: usize) -> usize {
+        let mut pos = byte_offset.min(self.content.len());
+        while pos > 0 && !self.content.is_char_boundary(pos) {
+            pos -= 1;
+        }
+        pos
     }
 
     fn utf16_to_byte_offset(&self, utf16_offset: usize) -> usize {
@@ -99,7 +164,7 @@ impl TextInput {
     }
 
     fn byte_to_utf16_offset(&self, byte_offset: usize) -> usize {
-        let clamped = byte_offset.min(self.content.len());
+        let clamped = self.clamp_char_boundary(byte_offset);
         self.content[..clamped].encode_utf16().count()
     }
 
@@ -135,10 +200,15 @@ impl TextInput {
             return;
         }
         let ks = &event.keystroke;
-        let cmd = ks.modifiers.platform;
+        // macOS uses Cmd (`platform`); Windows & Linux use Ctrl (`control`) for standard input editing.
+        let primary_edit = if cfg!(target_os = "macos") {
+            ks.modifiers.platform && !ks.modifiers.control && !ks.modifiers.alt
+        } else {
+            ks.modifiers.control && !ks.modifiers.platform && !ks.modifiers.alt
+        };
         let key = ks.key.as_str();
 
-        if cmd && !ks.modifiers.control && !ks.modifiers.alt {
+        if primary_edit {
             match key {
                 "a" => {
                     self.selected_all = !self.content.is_empty();
@@ -148,14 +218,14 @@ impl TextInput {
                     return;
                 }
                 "c" => {
-                    if !self.content.is_empty() {
+                    if !self.masked && !self.content.is_empty() {
                         cx.write_to_clipboard(ClipboardItem::new_string(self.content.clone()));
                     }
                     cx.stop_propagation();
                     return;
                 }
                 "x" => {
-                    if !self.content.is_empty() {
+                    if !self.masked && !self.content.is_empty() {
                         cx.write_to_clipboard(ClipboardItem::new_string(self.content.clone()));
                         self.content.clear();
                         self.cursor = 0;
@@ -207,16 +277,28 @@ impl TextInput {
         }
 
         match key {
+            "tab" => {
+                if ks.modifiers.shift {
+                    window.focus_prev(cx);
+                } else {
+                    window.focus_next(cx);
+                }
+                cx.stop_propagation();
+            }
             "enter" => {
-                if let Some(cb) = &self.on_submit {
+                if let Some(cb) = self.on_submit.clone() {
                     let snapshot = self.content.clone();
-                    cb(&snapshot, window, cx);
+                    window.defer(cx, move |window, cx| {
+                        cb(&snapshot, window, cx);
+                    });
                     cx.stop_propagation();
                 }
             }
             "escape" => {
-                if let Some(cb) = &self.on_escape {
-                    cb(window, cx);
+                if let Some(cb) = self.on_escape.clone() {
+                    window.defer(cx, move |window, cx| {
+                        cb(window, cx);
+                    });
                     cx.stop_propagation();
                 }
             }
@@ -292,8 +374,13 @@ impl EntityInputHandler for TextInput {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        let start = self.utf16_to_byte_offset(range.start);
-        let end = self.utf16_to_byte_offset(range.end);
+        let raw_start = self.utf16_to_byte_offset(range.start);
+        let raw_end = self.utf16_to_byte_offset(range.end);
+        let (start, end) = if raw_start <= raw_end {
+            (raw_start, raw_end)
+        } else {
+            (raw_end, raw_start)
+        };
         *adjusted_range = Some(self.byte_to_utf16_offset(start)..self.byte_to_utf16_offset(end));
         Some(self.content[start..end].to_string())
     }
@@ -352,11 +439,12 @@ impl EntityInputHandler for TextInput {
         } else {
             self.cursor..self.cursor
         };
-        let start = byte_range.start.min(self.content.len());
-        let end = byte_range.end.min(self.content.len()).max(start);
+        let start = self.clamp_char_boundary(byte_range.start);
+        let end = self.clamp_char_boundary(byte_range.end).max(start);
         self.content.replace_range(start..end, &clean);
         self.cursor = start + clean.len();
         self.marked_range = None;
+        window.notify_text_input_changed(&self.focus_handle);
         self.emit_change(window, cx);
         cx.notify();
     }
@@ -379,8 +467,8 @@ impl EntityInputHandler for TextInput {
         } else {
             self.cursor..self.cursor
         };
-        let start = byte_range.start.min(self.content.len());
-        let end = byte_range.end.min(self.content.len()).max(start);
+        let start = self.clamp_char_boundary(byte_range.start);
+        let end = self.clamp_char_boundary(byte_range.end).max(start);
         self.content.replace_range(start..end, new_text);
         if new_text.is_empty() {
             self.marked_range = None;
@@ -414,11 +502,10 @@ impl EntityInputHandler for TextInput {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
+        let x = (element_bounds.origin.x + self.last_cursor_x.get())
+            .min(element_bounds.origin.x + element_bounds.size.width - px(2.0));
         Some(Bounds::new(
-            point(
-                element_bounds.origin.x + px(8.0),
-                element_bounds.origin.y + px(2.0),
-            ),
+            point(x, element_bounds.origin.y + px(2.0)),
             size(px(2.0), element_bounds.size.height),
         ))
     }
@@ -539,7 +626,17 @@ impl gpui::Element for TextInputLineElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let focus_handle = self.entity.read(cx).focus_handle.clone();
+        let focus_handle = {
+            let input = self.entity.read(cx);
+            input.last_cursor_x.set(prepaint.cursor_x);
+            input.last_bounds.set(bounds);
+            *input.last_shaped.borrow_mut() = if prepaint.show_placeholder {
+                None
+            } else {
+                prepaint.shaped.clone()
+            };
+            input.focus_handle.clone()
+        };
         window.handle_input(
             &focus_handle,
             ElementInputHandler::new(bounds, self.entity.clone()),
@@ -620,6 +717,7 @@ impl Render for TextInput {
             .flex()
             .items_center()
             .w_full()
+            .min_h(px(self.font_size + 14.0))
             .overflow_hidden()
             .px_2()
             .py(px(4.0))
@@ -627,26 +725,51 @@ impl Render for TextInput {
             .bg(palette::app_bg())
             .border_1()
             .border_color(border_col)
+            .cursor_text()
+            .tab_stop(true)
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _ev: &MouseDownEvent, window, cx| {
+                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                     this.focus_handle.focus(window, cx);
-                    this.selected_all = false;
+                    this.marked_range = None;
+                    if ev.click_count >= 2 && !this.content.is_empty() {
+                        this.selected_all = true;
+                        this.cursor = this.content.len();
+                    } else {
+                        this.selected_all = false;
+                        this.cursor = this.byte_index_for_click_x(ev.position.x);
+                    }
+                    window.notify_text_selection_changed(&this.focus_handle);
+                    window.prevent_default();
                     cx.notify();
                     cx.stop_propagation();
                 }),
             )
-            .child(TextInputLineElement {
-                entity: cx.entity(),
-                content: self.content.clone(),
-                placeholder: self.placeholder.clone(),
-                cursor: self.cursor,
-                marked_range: self.marked_range.clone(),
-                selected_all: self.selected_all,
-                focused,
-                font_size: self.font_size,
+            .child({
+                let (display_content, display_cursor, display_marked) = if self.masked {
+                    let bullet_len = '•'.len_utf8();
+                    let clamped = self.clamp_char_boundary(self.cursor);
+                    let cur_chars = self.content[..clamped].chars().count();
+                    (
+                        "•".repeat(self.content.chars().count()),
+                        cur_chars * bullet_len,
+                        None,
+                    )
+                } else {
+                    (self.content.clone(), self.cursor, self.marked_range.clone())
+                };
+                TextInputLineElement {
+                    entity: cx.entity(),
+                    content: display_content,
+                    placeholder: self.placeholder.clone(),
+                    cursor: display_cursor,
+                    marked_range: display_marked,
+                    selected_all: self.selected_all,
+                    focused,
+                    font_size: self.font_size,
+                }
             })
     }
 }

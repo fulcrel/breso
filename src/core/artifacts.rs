@@ -1,8 +1,9 @@
+use crate::platform;
 use percent_encoding::percent_decode_str;
-use std::collections::HashSet;
-use std::fs;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_CAPTURED_LINKS: usize = 200;
@@ -122,11 +123,16 @@ pub struct SessionArtifactsSnapshot {
 #[derive(Default)]
 pub struct SessionArtifactTracker {
     carry: String,
+    carry_scanned_bytes: usize,
     seq: u64,
     links: Vec<CapturedLink>,
     link_set: HashSet<String>,
     files: Vec<CapturedFile>,
     file_set: HashSet<String>,
+    cached_cwd_key: String,
+    cached_cwd_canon: PathBuf,
+    /// Short-lived cache avoiding repeated `stat` + `canonicalize` calls on hot PTY streams.
+    stat_cache: HashMap<PathBuf, Option<(PathBuf, u64)>>,
 }
 
 impl SessionArtifactTracker {
@@ -141,38 +147,51 @@ impl SessionArtifactTracker {
         self.links.len() + self.files.len()
     }
 
+    fn cwd_canon(&mut self, cwd: &str) -> PathBuf {
+        if self.cached_cwd_key != cwd {
+            self.cached_cwd_key = cwd.to_string();
+            self.cached_cwd_canon =
+                platform::canonicalize_clean(Path::new(cwd)).unwrap_or_else(|_| PathBuf::from(cwd));
+            self.stat_cache.clear();
+        }
+        self.cached_cwd_canon.clone()
+    }
+
     /// Ingest raw PTY bytes; returns `true` if any new link or file was discovered.
     pub fn ingest(&mut self, chunk: &[u8], cwd: &str) -> bool {
         let mut changed = false;
 
-        // 1) Extract OSC 8 hyperlinks directly (`\x1b]8;params;URI(\x07|\x1b\\)`)
-        if let Ok(raw_str) = std::str::from_utf8(chunk) {
-            for uri in extract_osc8_uris(raw_str) {
-                if let Some(local_path) = parse_file_uri(&uri) {
-                    if self.record_verified_file(&local_path, cwd, true) {
-                        changed = true;
-                    }
-                } else if self.record_link(&uri) {
+        // 1) Extract OSC 8 hyperlinks directly (`\x1b]8;params;URI(\x07|\x1b\\)`), lossy-safe for split UTF-8
+        let lossy_raw = String::from_utf8_lossy(chunk);
+        for uri in extract_osc8_uris(&lossy_raw) {
+            if let Some(local_path) = parse_file_uri(&uri) {
+                if self.record_verified_file(&local_path, cwd, true) {
                     changed = true;
                 }
+            } else if self.record_link(&uri) {
+                changed = true;
             }
         }
 
-        // 2) Strip ANSI control sequences into plain text, keep a small line carry across chunks
+        // 2) Strip ANSI control sequences into plain text, advancing a cursor to avoid O(N^2) rescans
         let stripped = strip_ansi_lossy(chunk);
         self.carry.push_str(&stripped);
 
         let process_upto = self.carry.rfind(['\n', '\r']).map(|i| i + 1).unwrap_or(0);
         if process_upto > 0 {
+            let scan_start = self.carry_scanned_bytes.min(process_upto);
             let complete: String = self.carry.drain(..process_upto).collect();
-            if self.scan_plain_text(&complete, cwd) {
+            self.carry_scanned_bytes = 0;
+            if scan_start < complete.len() && self.scan_plain_text(&complete[scan_start..], cwd) {
                 changed = true;
             }
-        } else if self.carry.len() > 24 {
-            let peek = self.carry.clone();
-            if let Some(last_ws) = peek.rfind(|c: char| c.is_whitespace()) {
-                let prefix = &peek[..last_ws];
-                if self.scan_plain_text(prefix, cwd) {
+        } else if self.carry.len() > self.carry_scanned_bytes + 24 {
+            let unscanned = &self.carry[self.carry_scanned_bytes..];
+            if let Some(rel_ws) = unscanned.rfind(|c: char| c.is_whitespace()) {
+                let end = self.carry_scanned_bytes + rel_ws + 1;
+                let slice = self.carry[self.carry_scanned_bytes..end].to_string();
+                self.carry_scanned_bytes = end;
+                if self.scan_plain_text(&slice, cwd) {
                     changed = true;
                 }
             }
@@ -185,6 +204,7 @@ impl SessionArtifactTracker {
                 safe += 1;
             }
             self.carry.drain(..safe);
+            self.carry_scanned_bytes = self.carry_scanned_bytes.saturating_sub(safe);
         }
 
         changed
@@ -218,7 +238,7 @@ impl SessionArtifactTracker {
 
             let path_candidate = strip_line_col_suffix(token);
             if looks_like_local_file_path(path_candidate) {
-                let candidate_path = if path_candidate.starts_with('/') {
+                let candidate_path = if is_absolute_path_str(path_candidate) {
                     PathBuf::from(path_candidate)
                 } else {
                     cwd_path.join(path_candidate)
@@ -237,30 +257,42 @@ impl SessionArtifactTracker {
         cwd: &str,
         explicit_file_uri: bool,
     ) -> bool {
-        let Ok(meta) = fs::metadata(candidate_path) else {
+        if self.stat_cache.len() > 512 {
+            self.stat_cache.clear();
+        }
+        let cached = if let Some(entry) = self.stat_cache.get(candidate_path) {
+            entry.clone()
+        } else {
+            let resolved = fs::metadata(candidate_path).ok().and_then(|meta| {
+                if !meta.is_file() {
+                    return None;
+                }
+                let abs_buf = platform::canonicalize_clean(candidate_path)
+                    .unwrap_or_else(|_| candidate_path.to_path_buf());
+                let mtime_secs = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                Some((abs_buf, mtime_secs))
+            });
+            self.stat_cache
+                .insert(candidate_path.to_path_buf(), resolved.clone());
+            resolved
+        };
+        let Some((abs_buf, mtime_secs)) = cached else {
             return false;
         };
-        if !meta.is_file() {
-            return false;
-        }
-        let abs_buf = candidate_path
-            .canonicalize()
-            .unwrap_or_else(|_| candidate_path.to_path_buf());
         let abs = abs_buf.to_string_lossy().to_string();
 
-        let cwd_canon = Path::new(cwd)
-            .canonicalize()
-            .unwrap_or_else(|_| PathBuf::from(cwd));
+        let cwd_canon = self.cwd_canon(cwd);
         let rel_inside_cwd = abs_buf
             .strip_prefix(&cwd_canon)
             .ok()
             .map(|p| p.to_string_lossy().to_string())
             .filter(|s| !s.is_empty());
 
-        // Plain-text path extraction MUST stay strictly scoped inside the project directory
-        // (never pull in ~/.zshrc, /usr/bin/*, ~/.agents/skills/*, /tmp/* noise).
-        // Explicit `file://` URIs are allowed outside cwd (e.g. agent artifact folders),
-        // while still filtering binary/lock/cache junk.
         if !explicit_file_uri {
             let Some(ref rel) = rel_inside_cwd else {
                 return false;
@@ -278,12 +310,6 @@ impl SessionArtifactTracker {
             return false;
         }
 
-        let mtime_secs = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
         let display = rel_inside_cwd.unwrap_or_else(|| {
             abs_buf
                 .file_name()
@@ -441,17 +467,25 @@ fn parse_host_and_path(url: &str) -> (String, String) {
 
 pub fn parse_file_uri(raw: &str) -> Option<PathBuf> {
     let trimmed = clean_url_edges(raw);
-    let rest = trimmed.strip_prefix("file://")?;
+    let without_anchor = trimmed.split(['#', '?']).next().unwrap_or(&trimmed);
+    if let Some(norm) = platform::normalize_file_uri_path(without_anchor, cfg!(windows)) {
+        return Some(PathBuf::from(norm));
+    }
+    let rest = without_anchor.strip_prefix("file://")?;
     let without_host = rest.strip_prefix("localhost").unwrap_or(rest);
-    let without_anchor = without_host
-        .split(['#', '?'])
-        .next()
-        .unwrap_or(without_host);
-    if !without_anchor.starts_with('/') {
+    if !without_host.starts_with('/') {
         return None;
     }
-    let decoded = percent_decode_str(without_anchor).decode_utf8_lossy();
+    let decoded = percent_decode_str(without_host).decode_utf8_lossy();
     Some(PathBuf::from(decoded.as_ref()))
+}
+
+fn is_absolute_path_str(s: &str) -> bool {
+    s.starts_with('/')
+        || (s.len() >= 3
+            && s.as_bytes()[0].is_ascii_alphabetic()
+            && s.as_bytes()[1] == b':'
+            && (s.as_bytes()[2] == b'\\' || s.as_bytes()[2] == b'/'))
 }
 
 pub fn is_safe_http_url(raw: &str) -> bool {
@@ -503,7 +537,7 @@ fn looks_like_local_file_path(s: &str) -> bool {
     if s.starts_with('-') {
         return false;
     }
-    let has_slash = s.contains('/');
+    let has_slash = s.contains('/') || s.contains('\\');
     let has_ext = s
         .rsplit_once('.')
         .map(|(stem, ext)| {
@@ -666,7 +700,7 @@ pub fn read_workspace_file_activity(cwd: &str, session_started_at: u64) -> Works
         return WorkspaceFileActivity::default();
     }
 
-    let git_output = Command::new("git")
+    let git_output = platform::background_command("git")
         .args([
             "-C",
             cwd,
@@ -700,7 +734,7 @@ pub fn read_workspace_file_activity(cwd: &str, session_started_at: u64) -> Works
         };
     };
 
-    let root = Command::new("git")
+    let root = platform::background_command("git")
         .args(["-C", cwd, "rev-parse", "--show-toplevel"])
         .output()
         .ok()
@@ -757,8 +791,7 @@ pub fn read_workspace_file_activity(cwd: &str, session_started_at: u64) -> Works
                 .map(|d| d.as_secs())
                 .unwrap_or(0)
         };
-        let abs = abs_path_buf
-            .canonicalize()
+        let abs = platform::canonicalize_clean(&abs_path_buf)
             .unwrap_or(abs_path_buf)
             .to_string_lossy()
             .to_string();
@@ -832,7 +865,7 @@ pub fn read_git_file_diff(
         .unwrap_or_else(|| rel_path.to_string());
 
     let try_git_diff = |args: &[&str]| -> Option<String> {
-        let out = Command::new("git")
+        let out = platform::background_command("git")
             .args(args)
             .output()
             .ok()
@@ -1131,9 +1164,13 @@ pub fn read_file_preview(path: &Path) -> Result<FilePreview, String> {
         return Err("Not a regular file".to_string());
     }
     let total_bytes = meta.len();
-    let raw = fs::read(path).map_err(|e| format!("Failed reading file: {e}"))?;
-    let truncated = raw.len() > MAX_PREVIEW_BYTES;
-    let slice = if truncated {
+    let file = File::open(path).map_err(|e| format!("Failed opening file: {e}"))?;
+    let mut raw = Vec::with_capacity((total_bytes as usize).min(MAX_PREVIEW_BYTES + 1));
+    file.take((MAX_PREVIEW_BYTES + 1) as u64)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("Failed reading file: {e}"))?;
+    let truncated = raw.len() > MAX_PREVIEW_BYTES || total_bytes as usize > MAX_PREVIEW_BYTES;
+    let slice = if raw.len() > MAX_PREVIEW_BYTES {
         &raw[..MAX_PREVIEW_BYTES]
     } else {
         &raw
@@ -1159,46 +1196,15 @@ pub fn open_url_in_browser(url: &str) {
     if !is_safe_http_url(url) {
         return;
     }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = Command::new("/usr/bin/open").arg(url).spawn();
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let _ = Command::new("xdg-open").arg(url).spawn();
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
-    }
+    platform::open_url_in_browser(url);
 }
 
 pub fn open_path_in_system(path: &str) {
-    #[cfg(target_os = "macos")]
-    {
-        let _ = Command::new("/usr/bin/open").arg(path).spawn();
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let _ = Command::new("xdg-open").arg(path).spawn();
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let _ = Command::new("cmd").args(["/C", "start", "", path]).spawn();
-    }
+    platform::open_path_in_system(path);
 }
 
 pub fn reveal_in_finder(path: &str) {
-    #[cfg(target_os = "macos")]
-    {
-        let _ = Command::new("/usr/bin/open").args(["-R", path]).spawn();
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        if let Some(parent) = Path::new(path).parent() {
-            open_path_in_system(&parent.to_string_lossy());
-        }
-    }
+    platform::reveal_in_file_manager(path);
 }
 
 #[cfg(test)]

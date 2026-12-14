@@ -361,12 +361,16 @@ fn lift_chrome(bg: Rgb, r_add: u8, g_add: u8, b_add: u8) -> Rgb {
     }
 }
 
-/// Choose the best installed developer / Nerd Font from system font list (iTerm2 + OMZ friendly).
+/// Choose the best installed developer / Nerd Font from system font list across macOS, Windows, and Linux.
 pub fn pick_best_mono_font(installed: &[String]) -> String {
     const PREFERRED: &[&str] = &[
         "MesloLGS NF",
         "MesloLGS Nerd Font",
         "MesloLGS Nerd Font Mono",
+        "CaskaydiaCove Nerd Font",
+        "CaskaydiaCove Nerd Font Mono",
+        "Cascadia Code",
+        "Cascadia Mono",
         "JetBrainsMono Nerd Font",
         "JetBrainsMono Nerd Font Mono",
         "JetBrains Mono",
@@ -375,17 +379,24 @@ pub fn pick_best_mono_font(installed: &[String]) -> String {
         "FiraCode Nerd Font",
         "FiraCode Nerd Font Mono",
         "Fira Code",
-        "CaskaydiaCove Nerd Font",
         "SF Mono",
+        "Consolas",
         "Menlo",
         "Monaco",
+        "DejaVu Sans Mono",
     ];
     for candidate in PREFERRED {
         if let Some(exact) = installed.iter().find(|f| f.eq_ignore_ascii_case(candidate)) {
             return exact.clone();
         }
     }
-    "SF Mono".to_string()
+    if cfg!(target_os = "windows") {
+        "Consolas".to_string()
+    } else if cfg!(target_os = "macos") {
+        "SF Mono".to_string()
+    } else {
+        "DejaVu Sans Mono".to_string()
+    }
 }
 
 /// Curated list of available monospace/Nerd fonts installed on this machine.
@@ -395,6 +406,10 @@ pub fn filter_mono_fonts(installed: &[String]) -> Vec<String> {
         "MesloLGS NF",
         "MesloLGS Nerd Font",
         "MesloLGS Nerd Font Mono",
+        "CaskaydiaCove Nerd Font",
+        "CaskaydiaCove Nerd Font Mono",
+        "Cascadia Code",
+        "Cascadia Mono",
         "JetBrainsMono Nerd Font",
         "JetBrainsMono Nerd Font Mono",
         "JetBrains Mono",
@@ -403,10 +418,11 @@ pub fn filter_mono_fonts(installed: &[String]) -> Vec<String> {
         "FiraCode Nerd Font",
         "FiraCode Nerd Font Mono",
         "Fira Code",
-        "CaskaydiaCove Nerd Font",
         "SF Mono",
+        "Consolas",
         "Menlo",
         "Monaco",
+        "DejaVu Sans Mono",
         "PT Mono",
         "Courier New",
     ];
@@ -419,7 +435,10 @@ pub fn filter_mono_fonts(installed: &[String]) -> Vec<String> {
     }
     for font in installed {
         let lower = font.to_lowercase();
-        if (lower.contains("nerd") || lower.contains("mono") || lower.contains("code"))
+        if (lower.contains("nerd")
+            || lower.contains("mono")
+            || lower.contains("code")
+            || lower.contains("consolas"))
             && !lower.starts_with('.')
             && !out.iter().any(|x| x.eq_ignore_ascii_case(font))
         {
@@ -430,8 +449,15 @@ pub fn filter_mono_fonts(installed: &[String]) -> Vec<String> {
         }
     }
     if out.is_empty() {
-        out.push("SF Mono".to_string());
-        out.push("Menlo".to_string());
+        if cfg!(target_os = "windows") {
+            out.push("Cascadia Mono".to_string());
+            out.push("Consolas".to_string());
+        } else if cfg!(target_os = "macos") {
+            out.push("SF Mono".to_string());
+            out.push("Menlo".to_string());
+        } else {
+            out.push("DejaVu Sans Mono".to_string());
+        }
     }
     out
 }

@@ -7,10 +7,12 @@ pub enum IconKind {
     ExternalLink,
     SidebarLeft,
     SidebarRight,
+    SplitBottom,
     Sliders,
     Folder,
     FolderOpen,
     FolderPlus,
+    RemoteHost,
     FileDoc,
     Link,
     GitDiff,
@@ -143,6 +145,24 @@ pub fn icon(kind: IconKind, size_px: f32, color: Rgba) -> impl IntoElement {
                     pb.move_to(p(6.2, 9.0));
                     pb.line_to(p(9.8, 9.0));
                 }
+                IconKind::RemoteHost => {
+                    // Two stacked server blades with crisp indicator pins (signals remote SSH host)
+                    pb.move_to(p(2.5, 3.0));
+                    pb.line_to(p(13.5, 3.0));
+                    pb.line_to(p(13.5, 7.2));
+                    pb.line_to(p(2.5, 7.2));
+                    pb.line_to(p(2.5, 3.0));
+                    pb.move_to(p(4.8, 5.1));
+                    pb.line_to(p(5.8, 5.1));
+
+                    pb.move_to(p(2.5, 9.0));
+                    pb.line_to(p(13.5, 9.0));
+                    pb.line_to(p(13.5, 13.2));
+                    pb.line_to(p(2.5, 13.2));
+                    pb.line_to(p(2.5, 9.0));
+                    pb.move_to(p(4.8, 11.1));
+                    pb.line_to(p(5.8, 11.1));
+                }
                 IconKind::FileDoc => {
                     pb.move_to(p(3.5, 2.5));
                     pb.line_to(p(9.5, 2.5));
@@ -218,6 +238,15 @@ pub fn icon(kind: IconKind, size_px: f32, color: Rgba) -> impl IntoElement {
                     pb.line_to(p(12.0, 12.0));
                     pb.move_to(p(12.0, 4.0));
                     pb.line_to(p(4.0, 12.0));
+                }
+                IconKind::SplitBottom => {
+                    pb.move_to(p(2.5, 3.0));
+                    pb.line_to(p(13.5, 3.0));
+                    pb.line_to(p(13.5, 13.0));
+                    pb.line_to(p(2.5, 13.0));
+                    pb.line_to(p(2.5, 3.0));
+                    pb.move_to(p(2.5, 9.2));
+                    pb.line_to(p(13.5, 9.2));
                 }
             }
 

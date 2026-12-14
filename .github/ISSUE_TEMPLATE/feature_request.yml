@@ -1,0 +1,26 @@
+name: Feature Request
+description: Propose an improvement that fits Breso's lightweight, zero-telemetry design
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Workflow Friction
+      description: What real daily workflow problem are you trying to solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: How should Breso solve this cleanly without bloating the UI or violating zero-telemetry?
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Design Alignment
+      options:
+        - label: This does not require telemetry, cloud sync, or reading external CLI auth/token files.
+          required: true

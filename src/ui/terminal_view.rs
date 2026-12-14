@@ -1,4 +1,6 @@
 use crate::artifacts::{clean_url_edges, is_safe_http_url, open_url_in_browser};
+use crate::models::UiLanguage;
+use crate::platform;
 use crate::session_manager::LiveTerminalSession;
 use crate::themes::{self, TerminalTheme};
 use crate::ui::icons::{icon, IconKind};
@@ -9,13 +11,14 @@ use alacritty_terminal::index::{Column, Line, Point as TermPoint, Side};
 use alacritty_terminal::selection::SelectionType;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::TermMode;
-use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
+use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
 use gpui::{
     deferred, div, fill, point, prelude::*, px, rgba, size, App, Bounds, ClipboardItem, Context,
     CursorStyle, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
     Focusable, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, IntoElement, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, Rgba,
-    ScrollDelta, ScrollEvent, SharedString, Style, TextRun, UTF16Selection, Window,
+    ScrollDelta, ScrollEvent, SharedString, StrikethroughStyle, Style, Task, TextRun,
+    UTF16Selection, Window,
 };
 use std::ops::Range;
 use std::sync::atomic::Ordering;
@@ -25,7 +28,7 @@ use std::time::{Duration, Instant};
 const PADDING_X: f32 = 14.0;
 const PADDING_Y: f32 = 10.0;
 
-type ResumeCallback = Box<dyn Fn(String, &mut Window, &mut App) + 'static>;
+type ResumeCallback = Arc<dyn Fn(String, &mut Window, &mut App) + 'static>;
 type FontSizeCallback = Arc<dyn Fn(f32, &mut App) + 'static>;
 
 #[derive(Clone, Debug)]
@@ -63,6 +66,7 @@ struct TerminalContextMenu {
 pub struct TerminalView {
     session: Option<Arc<LiveTerminalSession>>,
     focus_handle: FocusHandle,
+    language: UiLanguage,
     theme: TerminalTheme,
     font_family: String,
     font_size: f32,
@@ -76,8 +80,11 @@ pub struct TerminalView {
     click_streak: u8,
     scroll_accum_px: f32,
     last_rendered_gen: u64,
+    last_hover_cell: Option<(usize, usize)>,
     hovered_url: Option<HoveredUrl>,
     cmd_held: bool,
+    mouse_reported_down: bool,
+    _dirty_watcher: Option<Task<()>>,
     context_menu: Option<TerminalContextMenu>,
     search_open: bool,
     search_input: Entity<TextInput>,
@@ -89,6 +96,7 @@ pub struct TerminalView {
 
 #[derive(Clone, Debug)]
 pub struct TerminalAppearance {
+    pub language: UiLanguage,
     pub theme: TerminalTheme,
     pub font_family: String,
     pub font_size: f32,
@@ -107,8 +115,11 @@ impl TerminalView {
         let weak_submit = cx.weak_entity();
         let weak_esc = cx.weak_entity();
 
+        let search_placeholder = appearance
+            .language
+            .t("Find in terminal...", "在终端中查找…");
         let search_input = cx.new(|cx| {
-            TextInput::new("Find in terminal...", cx)
+            TextInput::new(search_placeholder, cx)
                 .with_font_size(12.0)
                 .on_change(move |query, _w, cx| {
                     let q = query.to_string();
@@ -130,29 +141,10 @@ impl TerminalView {
 
         let focus_handle = cx.focus_handle();
 
-        // 120Hz frame-synchronized dirty poller (re-renders only when PTY output or state changes)
-        cx.spawn(async move |weak, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(8))
-                .await;
-            let keep_going = weak.update(cx, |this, cx| {
-                if let Some(ref s) = this.session {
-                    let gen = s.dirty_gen.load(Ordering::Acquire);
-                    if gen != this.last_rendered_gen {
-                        this.last_rendered_gen = gen;
-                        cx.notify();
-                    }
-                }
-            });
-            if keep_going.is_err() {
-                break;
-            }
-        })
-        .detach();
-
         Self {
             session: None,
             focus_handle,
+            language: appearance.language,
             theme: appearance.theme,
             font_family: appearance.font_family,
             font_size: appearance.font_size.clamp(9.0, 26.0),
@@ -172,14 +164,17 @@ impl TerminalView {
             click_streak: 0,
             scroll_accum_px: 0.0,
             last_rendered_gen: 0,
+            last_hover_cell: None,
             hovered_url: None,
             cmd_held: false,
+            mouse_reported_down: false,
+            _dirty_watcher: None,
             context_menu: None,
             search_open: false,
             search_input,
             search_matches: Vec::new(),
             search_active_idx: 0,
-            on_resume: Some(Box::new(on_resume)),
+            on_resume: Some(Arc::new(on_resume)),
             on_font_size_change: Some(Arc::new(on_font_size_change)),
         }
     }
@@ -189,17 +184,53 @@ impl TerminalView {
         session: Option<Arc<LiveTerminalSession>>,
         cx: &mut Context<Self>,
     ) {
-        self.session = session;
+        self.session = session.clone();
         self.last_rendered_gen = 0;
+        self.last_hover_cell = None;
         self.scroll_accum_px = 0.0;
         self.ime_preedit.clear();
         self.hovered_url = None;
+        self.mouse_reported_down = false;
         self.context_menu = None;
+
+        // Event-driven dirty notifier: sleeps at 0 Hz when idle, coalesces active PTY output at 120Hz (8ms)
+        self._dirty_watcher = session.map(|sess| {
+            let notify = Arc::clone(&sess.dirty_notify);
+            let dirty_gen = Arc::clone(&sess.dirty_gen);
+            cx.spawn(async move |weak, cx| loop {
+                notify.notified().await;
+                // Coalesce burst writes within a single 120Hz frame
+                cx.background_executor()
+                    .timer(Duration::from_millis(8))
+                    .await;
+                let keep_going = weak.update(cx, |this, cx| {
+                    let gen = dirty_gen.load(Ordering::Acquire);
+                    if gen != this.last_rendered_gen {
+                        this.last_rendered_gen = gen;
+                        cx.notify();
+                    }
+                });
+                if keep_going.is_err() {
+                    break;
+                }
+            })
+        });
+
         if self.search_open {
             let q = self.search_input.read(cx).text().to_string();
             self.run_search(&q, cx);
         }
         cx.notify();
+    }
+
+    pub fn set_language(&mut self, language: UiLanguage, cx: &mut Context<Self>) {
+        if self.language != language {
+            self.language = language;
+            let ph = language.t("Find in terminal...", "在终端中查找…");
+            self.search_input
+                .update(cx, |i, cx| i.set_placeholder(ph, cx));
+            cx.notify();
+        }
     }
 
     pub fn set_theme(&mut self, theme: TerminalTheme, cx: &mut Context<Self>) {
@@ -496,8 +527,12 @@ impl TerminalView {
             return false;
         }
         let sid = sess.info_snapshot().id;
-        if let Some(cb) = &self.on_resume {
-            cb(sid, window, cx);
+        // Defer out of the active `&mut TerminalView` borrow frame so the parent workspace
+        // can safely read/update `TerminalView` without triggering a GPUI re-entrant borrow panic.
+        if let Some(cb) = self.on_resume.clone() {
+            window.defer(cx, move |window, cx| {
+                cb(sid, window, cx);
+            });
         }
         true
     }
@@ -519,7 +554,21 @@ impl TerminalView {
         let mods = ks.modifiers;
         let key = ks.key.as_str();
 
-        if mods.platform && !mods.control && !mods.alt {
+        // Terminal UI shortcuts:
+        // - macOS: Cmd+C/V/K/+/-/0/Left/Right/Backspace
+        // - Windows/Linux: Ctrl+Shift+C/V/K (never hijacking naked Ctrl+C SIGINT!) and Ctrl++/-/0
+        let is_term_shortcut = if cfg!(target_os = "macos") {
+            mods.platform && !mods.control && !mods.alt
+        } else {
+            (mods.control && mods.shift && !mods.platform && !mods.alt)
+                || (mods.control
+                    && !mods.shift
+                    && !mods.platform
+                    && !mods.alt
+                    && matches!(key, "=" | "+" | "-" | "0"))
+        };
+
+        if is_term_shortcut {
             match key {
                 "c" => {
                     if let Some(text) = sess.selection_text() {
@@ -578,28 +627,32 @@ impl TerminalView {
                     cx.stop_propagation();
                     return;
                 }
-                "left" => {
+                "left" if cfg!(target_os = "macos") => {
                     if sess.is_live() {
                         sess.write_bytes(b"\x01");
                     }
                     cx.stop_propagation();
                     return;
                 }
-                "right" => {
+                "right" if cfg!(target_os = "macos") => {
                     if sess.is_live() {
                         sess.write_bytes(b"\x05");
                     }
                     cx.stop_propagation();
                     return;
                 }
-                "backspace" => {
+                "backspace" if cfg!(target_os = "macos") => {
                     if sess.is_live() {
                         sess.write_bytes(b"\x15");
                     }
                     cx.stop_propagation();
                     return;
                 }
-                _ => return,
+                _ => {
+                    if cfg!(target_os = "macos") {
+                        return;
+                    }
+                }
             }
         }
 
@@ -676,6 +729,12 @@ impl TerminalView {
                 }
                 "backspace" => {
                     sess.write_bytes(b"\x1b\x7f");
+                    cx.stop_propagation();
+                    return;
+                }
+                other if other.len() == 1 && other.as_bytes()[0].is_ascii_graphic() => {
+                    let seq = [0x1bu8, other.as_bytes()[0]];
+                    sess.write_bytes(&seq);
                     cx.stop_propagation();
                     return;
                 }
@@ -756,11 +815,47 @@ impl TerminalView {
             return;
         };
 
+        // Clicking inside a dormant historical snapshot (outside Cmd/Ctrl URL link clicks) wakes it immediately
+        let link_mod = if cfg!(target_os = "macos") {
+            event.modifiers.platform
+        } else {
+            event.modifiers.control
+        };
+        if !sess.is_live() && !link_mod {
+            self.trigger_resume_if_stopped(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
         if let Some((col, row, side)) = self.pixel_to_cell(event.position) {
-            // Cmd+Click opens detected HTTP/HTTPS URL immediately (including soft-wrapped URLs)
-            if event.modifiers.platform {
+            let link_mod = if cfg!(target_os = "macos") {
+                event.modifiers.platform
+            } else {
+                event.modifiers.control
+            };
+            // Cmd+Click (macOS) / Ctrl+Click (Windows & Linux) opens detected HTTP/HTTPS URL immediately
+            if link_mod {
                 if let Some(h) = self.hovered_url_at_cell(col, row) {
                     open_url_in_browser(&h.url);
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+
+            // Forward mouse clicks to TUI apps (tmux, vim, lazygit, coding agents) when MOUSE_MODE is active
+            // unless Shift is held (Shift bypasses mouse reporting for local text selection).
+            if sess.is_live() && !event.modifiers.shift {
+                let mode = sess.mode();
+                if mode.intersects(TermMode::MOUSE_MODE) {
+                    let seq = encode_mouse_button_event(
+                        0,
+                        col,
+                        row,
+                        true,
+                        mode.contains(TermMode::SGR_MOUSE),
+                    );
+                    sess.write_raw_pty(&seq);
+                    self.mouse_reported_down = true;
                     cx.stop_propagation();
                     return;
                 }
@@ -800,6 +895,25 @@ impl TerminalView {
         let Some(ref sess) = self.session else {
             return;
         };
+        if self.mouse_reported_down && event.pressed_button == Some(MouseButton::Left) {
+            if let Some((col, row, _)) = self.pixel_to_cell(event.position) {
+                let mode = sess.mode();
+                if mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION)
+                    && self.last_hover_cell != Some((col, row))
+                {
+                    self.last_hover_cell = Some((col, row));
+                    let seq = encode_mouse_button_event(
+                        32,
+                        col,
+                        row,
+                        true,
+                        mode.contains(TermMode::SGR_MOUSE),
+                    );
+                    sess.write_raw_pty(&seq);
+                }
+            }
+            return;
+        }
         if self.selecting && event.pressed_button == Some(MouseButton::Left) {
             if let Some((col, row, side)) = self.pixel_to_cell(event.position) {
                 sess.update_selection(col, row, side);
@@ -807,11 +921,17 @@ impl TerminalView {
             }
             return;
         }
-        // Always highlight hovered URLs so links are immediately discoverable & clickable
-        let next_url = self
-            .pixel_to_cell(event.position)
-            .and_then(|(col, row, _)| self.hovered_url_at_cell(col, row));
-        let next_cmd = event.modifiers.platform;
+        let next_cmd = if cfg!(target_os = "macos") {
+            event.modifiers.platform
+        } else {
+            event.modifiers.control
+        };
+        let cell = self.pixel_to_cell(event.position).map(|(c, r, _)| (c, r));
+        if cell == self.last_hover_cell && next_cmd == self.cmd_held {
+            return;
+        }
+        self.last_hover_cell = cell;
+        let next_url = cell.and_then(|(col, row)| self.hovered_url_at_cell(col, row));
         if next_url != self.hovered_url || next_cmd != self.cmd_held {
             self.hovered_url = next_url;
             self.cmd_held = next_cmd;
@@ -821,10 +941,31 @@ impl TerminalView {
 
     fn handle_mouse_up(
         &mut self,
-        _event: &MouseUpEvent,
+        event: &MouseUpEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.mouse_reported_down {
+            self.mouse_reported_down = false;
+            if let Some(ref sess) = self.session {
+                if sess.is_live() {
+                    let mode = sess.mode();
+                    if mode.intersects(TermMode::MOUSE_MODE) {
+                        if let Some((col, row, _)) = self.pixel_to_cell(event.position) {
+                            let seq = encode_mouse_button_event(
+                                0,
+                                col,
+                                row,
+                                false,
+                                mode.contains(TermMode::SGR_MOUSE),
+                            );
+                            sess.write_raw_pty(&seq);
+                        }
+                    }
+                }
+            }
+            return;
+        }
         if self.selecting {
             self.selecting = false;
             if self.click_streak == 1 {
@@ -852,14 +993,24 @@ impl TerminalView {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .bounds;
-        let max_x = (f32::from(bounds.size.width) - 180.0).max(8.0);
-        let max_y = (f32::from(bounds.size.height) - 160.0).max(8.0);
-        let rel_x = f32::from(event.position.x - bounds.origin.x).clamp(8.0, max_x);
-        let rel_y = f32::from(event.position.y - bounds.origin.y).clamp(8.0, max_y);
         let url = self
             .pixel_to_cell(event.position)
             .and_then(|(col, row, _)| self.hovered_url_at_cell(col, row))
             .map(|h| h.url);
+        let menu_w = 188.0;
+        let menu_h = if url.is_some() { 224.0 } else { 172.0 };
+        let pane_w = f32::from(bounds.size.width);
+        let pane_h = f32::from(bounds.size.height);
+        let raw_x = f32::from(event.position.x - bounds.origin.x);
+        let raw_y = f32::from(event.position.y - bounds.origin.y);
+        let max_x = (pane_w - menu_w - 8.0).max(8.0);
+        let max_y = (pane_h - menu_h - 8.0).max(8.0);
+        let rel_x = raw_x.clamp(8.0, max_x);
+        let rel_y = if raw_y + menu_h + 8.0 > pane_h {
+            (raw_y - menu_h).clamp(8.0, max_y)
+        } else {
+            raw_y.clamp(8.0, max_y)
+        };
         self.context_menu = Some(TerminalContextMenu {
             x: rel_x,
             y: rel_y,
@@ -1105,13 +1256,32 @@ impl gpui::Element for TerminalCanvasElement {
         window.paint_quad(fill(bounds, bg));
 
         let font_size = px(self.font_size);
-        let fallbacks = FontFallbacks::from_fonts(vec![
-            "Symbols Nerd Font Mono".to_string(),
-            "PingFang SC".to_string(),
-            "Hiragino Sans GB".to_string(),
-            "Apple Symbols".to_string(),
-            "Menlo".to_string(),
-        ]);
+        let fallback_names: Vec<String> = if cfg!(target_os = "windows") {
+            vec![
+                "Symbols Nerd Font Mono".to_string(),
+                "Cascadia Mono".to_string(),
+                "Consolas".to_string(),
+                "Microsoft YaHei UI".to_string(),
+                "Segoe UI Emoji".to_string(),
+                "Segoe UI Symbol".to_string(),
+            ]
+        } else if cfg!(target_os = "macos") {
+            vec![
+                "Symbols Nerd Font Mono".to_string(),
+                "PingFang SC".to_string(),
+                "Hiragino Sans GB".to_string(),
+                "Apple Symbols".to_string(),
+                "Menlo".to_string(),
+            ]
+        } else {
+            vec![
+                "Symbols Nerd Font Mono".to_string(),
+                "Noto Sans Mono CJK SC".to_string(),
+                "Noto Color Emoji".to_string(),
+                "DejaVu Sans Mono".to_string(),
+            ]
+        };
+        let fallbacks = FontFallbacks::from_fonts(fallback_names);
         let base_font = Font {
             family: SharedString::from(self.font_family.clone()),
             features: FontFeatures::default(),
@@ -1127,41 +1297,99 @@ impl gpui::Element for TerminalCanvasElement {
             style: FontStyle::Italic,
             ..base_font.clone()
         };
+        let bold_italic_font = Font {
+            weight: FontWeight::BOLD,
+            style: FontStyle::Italic,
+            ..base_font.clone()
+        };
+
+        let scale = window.scale_factor().max(1.0);
+        let snap_px = |v: f32| (v * scale).round() / scale;
 
         let text_system = window.text_system().clone();
         let font_id = text_system.resolve_font(&base_font);
-        let cell_width = text_system
+        let raw_cell_width = text_system
             .advance(font_id, font_size, 'm')
             .map(|adv| f32::from(adv.width))
             .unwrap_or(self.font_size * 0.6)
             .max(4.0);
-        // Match iTerm2 line height closely (`1.24 * vertical_spacing` -> ~15px for Monaco 12 at 1.0)
-        let cell_height = (self.font_size * 1.24 * self.line_spacing)
-            .round()
-            .max(12.0);
+        // Snap cell metrics to physical device pixels to eliminate 1px hairline seams on Windows 125%/150% DPI
+        let cell_width = snap_px(raw_cell_width).max(4.0);
+        let cell_height = snap_px((self.font_size * 1.24 * self.line_spacing).max(12.0));
 
         let inner_w = (f32::from(bounds.size.width) - PADDING_X * 2.0).max(cell_width);
         let inner_h = (f32::from(bounds.size.height) - PADDING_Y * 2.0).max(cell_height);
         let cols = (inner_w / cell_width).floor().max(10.0) as usize;
         let rows = (inner_h / cell_height).floor().max(4.0) as usize;
 
-        if self.session.is_live() {
-            self.session.resize(cols, rows);
+        // Always keep the terminal grid matched to the actual viewport size (both live and dormant
+        // historical snapshots), so dormant snapshots fill the full canvas rather than a top-left
+        // 100x32 sub-rectangle and `grid_dims()` reports the true viewport dimensions on wake.
+        self.session.resize(cols, rows);
+
+        // Snapshot visible terminal cells under `term.lock()`, then IMMEDIATELY release the lock
+        // before running text shaping & GPU paint so PTY output is never blocked by glyph rendering.
+        #[derive(Clone)]
+        struct PaintedCell {
+            c: char,
+            zerowidth: Option<Vec<char>>,
+            fg: Color,
+            bg: Color,
+            flags: Flags,
+            selected: bool,
+        }
+        struct PaintedRow {
+            line_i: i32,
+            cells: Vec<PaintedCell>,
         }
 
-        let term = self.session.term.lock();
-        let grid = term.grid();
-        let display_offset = grid.display_offset() as i32;
-        let actual_rows = grid.screen_lines();
-        let actual_cols = grid.columns();
-        let cursor = grid.cursor.point;
-        let show_cursor = self.session.is_live()
-            && display_offset == 0
-            && term.mode().contains(TermMode::SHOW_CURSOR);
-        let selection_range = term.selection.as_ref().and_then(|s| s.to_range(&*term));
+        let (actual_rows, actual_cols, cursor, cursor_shape, show_cursor, painted_rows) = {
+            let term = self.session.term.lock();
+            let grid = term.grid();
+            let display_offset = grid.display_offset() as i32;
+            let actual_rows = grid.screen_lines();
+            let actual_cols = grid.columns();
+            let cursor = grid.cursor.point;
+            let cursor_shape = term.cursor_style().shape;
+            let show_cursor = self.session.is_live()
+                && display_offset == 0
+                && term.mode().contains(TermMode::SHOW_CURSOR)
+                && cursor_shape != CursorShape::Hidden;
+            let selection_range = term.selection.as_ref().and_then(|s| s.to_range(&*term));
 
-        let origin_x = f32::from(bounds.origin.x) + PADDING_X;
-        let origin_y = f32::from(bounds.origin.y) + PADDING_Y;
+            let mut rows_snap = Vec::with_capacity(actual_rows);
+            for screen_row in 0..actual_rows {
+                let line_i = screen_row as i32 - display_offset;
+                let row = &grid[Line(line_i)];
+                let mut cells = Vec::with_capacity(actual_cols);
+                for col in 0..actual_cols {
+                    let cell = &row[Column(col)];
+                    let selected = selection_range
+                        .as_ref()
+                        .is_some_and(|sr| sr.contains(TermPoint::new(Line(line_i), Column(col))));
+                    cells.push(PaintedCell {
+                        c: cell.c,
+                        zerowidth: cell.zerowidth().map(|zw| zw.to_vec()),
+                        fg: cell.fg,
+                        bg: cell.bg,
+                        flags: cell.flags,
+                        selected,
+                    });
+                }
+                rows_snap.push(PaintedRow { line_i, cells });
+            }
+            (
+                actual_rows,
+                actual_cols,
+                cursor,
+                cursor_shape,
+                show_cursor,
+                rows_snap,
+            )
+        };
+
+        let origin_x = snap_px(f32::from(bounds.origin.x) + PADDING_X);
+        let origin_y = snap_px(f32::from(bounds.origin.y) + PADDING_Y);
 
         if let Ok(mut m) = self.metrics.lock() {
             m.bounds = bounds;
@@ -1179,56 +1407,87 @@ impl gpui::Element for TerminalCanvasElement {
         let cursor_col = rgb_to_rgba(self.theme.cursor);
         let url_underline_col = rgb_to_rgba(self.theme.accent);
 
-        for screen_row in 0..actual_rows {
-            let line_i = screen_row as i32 - display_offset;
-            let row = &grid[Line(line_i)];
-            let row_y = origin_y + (screen_row as f32) * cell_height;
+        for (screen_row, prow) in painted_rows.iter().enumerate() {
+            let line_i = prow.line_i;
+            let row_y = snap_px(origin_y + (screen_row as f32) * cell_height);
 
-            // Paint cell backgrounds & selection
-            for col in 0..actual_cols {
-                let cell = &row[Column(col)];
+            // Batch adjacent identical-color cell backgrounds into horizontal quads
+            let mut col = 0usize;
+            while col < actual_cols {
+                let cell = &prow.cells[col];
                 if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    col += 1;
                     continue;
                 }
-                let span = if cell.flags.contains(Flags::WIDE_CHAR) {
-                    2
-                } else {
-                    1
-                };
-                let cell_x = origin_x + (col as f32) * cell_width;
-                let cell_w = (span as f32) * cell_width;
-
                 let inv = cell.flags.contains(Flags::INVERSE);
                 let raw_bg = if inv { cell.fg } else { cell.bg };
                 if inv || raw_bg != Color::Named(NamedColor::Background) {
                     let bg_rgb = themes::resolve_color(&self.theme, raw_bg, false);
+                    let start_col = col;
+                    let mut end_col = col
+                        + if cell.flags.contains(Flags::WIDE_CHAR) {
+                            2
+                        } else {
+                            1
+                        };
+                    while end_col < actual_cols {
+                        let next = &prow.cells[end_col];
+                        if next.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                            end_col += 1;
+                            continue;
+                        }
+                        let n_inv = next.flags.contains(Flags::INVERSE);
+                        let n_raw_bg = if n_inv { next.fg } else { next.bg };
+                        if (n_inv || n_raw_bg != Color::Named(NamedColor::Background))
+                            && themes::resolve_color(&self.theme, n_raw_bg, false) == bg_rgb
+                        {
+                            end_col += if next.flags.contains(Flags::WIDE_CHAR) {
+                                2
+                            } else {
+                                1
+                            };
+                        } else {
+                            break;
+                        }
+                    }
+                    let x = snap_px(origin_x + (start_col as f32) * cell_width);
+                    let w = snap_px(((end_col - start_col) as f32) * cell_width);
                     window.paint_quad(fill(
-                        Bounds::new(
-                            point(px(cell_x), px(row_y)),
-                            size(px(cell_w), px(cell_height)),
-                        ),
+                        Bounds::new(point(px(x), px(row_y)), size(px(w), px(cell_height))),
                         rgb_to_rgba(bg_rgb),
                     ));
+                    col = end_col;
+                } else {
+                    col += 1;
                 }
+            }
 
-                if let Some(ref sr) = selection_range {
-                    if sr.contains(TermPoint::new(Line(line_i), Column(col))) {
-                        window.paint_quad(fill(
-                            Bounds::new(
-                                point(px(cell_x), px(row_y)),
-                                size(px(cell_w), px(cell_height)),
-                            ),
-                            sel_bg,
-                        ));
+            // Batch selection highlight per row
+            let mut scol = 0usize;
+            while scol < actual_cols {
+                if prow.cells[scol].selected {
+                    let start_col = scol;
+                    while scol < actual_cols && prow.cells[scol].selected {
+                        scol += 1;
                     }
+                    let x = snap_px(origin_x + (start_col as f32) * cell_width);
+                    let w = snap_px(((scol - start_col) as f32) * cell_width);
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(x), px(row_y)), size(px(w), px(cell_height))),
+                        sel_bg,
+                    ));
+                } else {
+                    scol += 1;
                 }
             }
 
             // Paint search match highlights
             for (idx, sm) in self.search_matches.iter().enumerate() {
                 if sm.line == line_i {
-                    let x = origin_x + (sm.start_col as f32) * cell_width;
-                    let w = ((sm.end_col.saturating_sub(sm.start_col) + 1) as f32) * cell_width;
+                    let x = snap_px(origin_x + (sm.start_col as f32) * cell_width);
+                    let w = snap_px(
+                        ((sm.end_col.saturating_sub(sm.start_col) + 1) as f32) * cell_width,
+                    );
                     let col_fill = if idx == self.search_active_idx {
                         active_match_bg
                     } else {
@@ -1241,12 +1500,12 @@ impl gpui::Element for TerminalCanvasElement {
                 }
             }
 
-            // Paint hovered URL underline directly on the Metal canvas
+            // Paint hovered URL underline directly on the GPU canvas
             if let Some(ref h) = self.hovered_url {
                 for &(span_line, s_col, e_col) in &h.spans {
                     if span_line == line_i {
-                        let x = origin_x + (s_col as f32) * cell_width;
-                        let w = ((e_col.saturating_sub(s_col) + 1) as f32) * cell_width;
+                        let x = snap_px(origin_x + (s_col as f32) * cell_width);
+                        let w = snap_px(((e_col.saturating_sub(s_col) + 1) as f32) * cell_width);
                         window.paint_quad(fill(
                             Bounds::new(
                                 point(px(x), px(row_y + cell_height - 2.0)),
@@ -1261,10 +1520,10 @@ impl gpui::Element for TerminalCanvasElement {
             // Paint batched glyphs per color/style run
             let mut col = 0usize;
             while col < actual_cols {
-                let cell = &row[Column(col)];
+                let cell = &prow.cells[col];
                 if cell.flags.contains(Flags::WIDE_CHAR_SPACER)
                     || cell.flags.contains(Flags::HIDDEN)
-                    || cell.c == ' '
+                    || (cell.c == ' ' && cell.zerowidth.is_none())
                 {
                     col += 1;
                     continue;
@@ -1275,33 +1534,56 @@ impl gpui::Element for TerminalCanvasElement {
                 let dim = cell.flags.contains(Flags::DIM);
                 let bold = cell.flags.contains(Flags::BOLD);
                 let italic = cell.flags.contains(Flags::ITALIC);
-                let underline = cell.flags.contains(Flags::UNDERLINE);
+                let underline = cell.flags.intersects(
+                    Flags::UNDERLINE
+                        | Flags::DOUBLE_UNDERLINE
+                        | Flags::UNDERCURL
+                        | Flags::DOTTED_UNDERLINE
+                        | Flags::DASHED_UNDERLINE,
+                );
+                let wavy_underline = cell.flags.contains(Flags::UNDERCURL);
+                let strikeout = cell.flags.contains(Flags::STRIKEOUT);
                 let fg_color = if inv { cell.bg } else { cell.fg };
                 let fg_rgb = themes::resolve_color(&self.theme, fg_color, dim);
 
                 let is_wide = cell.flags.contains(Flags::WIDE_CHAR);
                 let mut text = String::new();
-                if is_wide {
+                if is_wide || cell.zerowidth.is_some() {
                     text.push(cell.c);
-                    col += 2;
+                    if let Some(ref zw) = cell.zerowidth {
+                        for &ch in zw {
+                            text.push(ch);
+                        }
+                    }
+                    col += if is_wide { 2 } else { 1 };
                 } else {
                     while col < actual_cols {
-                        let c2 = &row[Column(col)];
+                        let c2 = &prow.cells[col];
+                        let c2_under = c2.flags.intersects(
+                            Flags::UNDERLINE
+                                | Flags::DOUBLE_UNDERLINE
+                                | Flags::UNDERCURL
+                                | Flags::DOTTED_UNDERLINE
+                                | Flags::DASHED_UNDERLINE,
+                        );
                         if c2.flags.contains(Flags::WIDE_CHAR)
                             || c2.flags.contains(Flags::WIDE_CHAR_SPACER)
                             || c2.flags.contains(Flags::HIDDEN)
+                            || c2.zerowidth.is_some()
                             || c2.flags.contains(Flags::INVERSE) != inv
                             || c2.flags.contains(Flags::DIM) != dim
                             || c2.flags.contains(Flags::BOLD) != bold
                             || c2.flags.contains(Flags::ITALIC) != italic
-                            || c2.flags.contains(Flags::UNDERLINE) != underline
+                            || c2_under != underline
+                            || c2.flags.contains(Flags::UNDERCURL) != wavy_underline
+                            || c2.flags.contains(Flags::STRIKEOUT) != strikeout
                             || (if inv { c2.bg } else { c2.fg }) != fg_color
                         {
                             break;
                         }
                         if c2.c == ' ' && col > start_col {
                             let next_is_space =
-                                col + 1 >= actual_cols || row[Column(col + 1)].c == ' ';
+                                col + 1 >= actual_cols || prow.cells[col + 1].c == ' ';
                             if next_is_space {
                                 break;
                             }
@@ -1317,12 +1599,11 @@ impl gpui::Element for TerminalCanvasElement {
                 }
                 text.truncate(trimmed_len);
 
-                let run_font = if bold {
-                    bold_font.clone()
-                } else if italic {
-                    italic_font.clone()
-                } else {
-                    base_font.clone()
+                let run_font = match (bold, italic) {
+                    (true, true) => bold_italic_font.clone(),
+                    (true, false) => bold_font.clone(),
+                    (false, true) => italic_font.clone(),
+                    (false, false) => base_font.clone(),
                 };
                 let run = TextRun {
                     len: text.len(),
@@ -1333,18 +1614,24 @@ impl gpui::Element for TerminalCanvasElement {
                         Some(gpui::UnderlineStyle {
                             thickness: px(1.0),
                             color: Some(rgb_to_rgba(fg_rgb).into()),
-                            wavy: false,
+                            wavy: wavy_underline,
                         })
                     } else {
                         None
                     },
-                    strikethrough: None,
+                    strikethrough: if strikeout {
+                        Some(StrikethroughStyle {
+                            thickness: px(1.0),
+                            color: Some(rgb_to_rgba(fg_rgb).into()),
+                        })
+                    } else {
+                        None
+                    },
                 };
-                // Never squish wide CJK/emoji chars into a single narrow cell_width
                 let force_w = if is_wide { None } else { Some(px(cell_width)) };
                 let shaped =
                     text_system.shape_line(SharedString::from(text), font_size, &[run], force_w);
-                let x = origin_x + (start_col as f32) * cell_width;
+                let x = snap_px(origin_x + (start_col as f32) * cell_width);
                 let _ = shaped.paint(
                     point(px(x), px(row_y)),
                     px(cell_height),
@@ -1356,18 +1643,45 @@ impl gpui::Element for TerminalCanvasElement {
             }
         }
 
-        // Paint cursor
+        // Paint cursor respecting terminal DECSCUSR cursor shape (Block / Underline / Beam)
         if show_cursor {
-            let cur_x = origin_x + (cursor.column.0 as f32) * cell_width;
-            let cur_y = origin_y + (cursor.line.0.max(0) as f32) * cell_height;
+            let cur_x = snap_px(origin_x + (cursor.column.0 as f32) * cell_width);
+            let cur_y = snap_px(origin_y + (cursor.line.0.max(0) as f32) * cell_height);
             if self.focused {
-                window.paint_quad(fill(
-                    Bounds::new(
-                        point(px(cur_x), px(cur_y + 1.0)),
-                        size(px(2.2), px(cell_height - 2.0)),
-                    ),
-                    cursor_col,
-                ));
+                match cursor_shape {
+                    CursorShape::Underline => {
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(px(cur_x), px(cur_y + cell_height - 2.5)),
+                                size(px(cell_width), px(2.0)),
+                            ),
+                            cursor_col,
+                        ));
+                    }
+                    CursorShape::Beam => {
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(px(cur_x), px(cur_y + 1.0)),
+                                size(px(2.2), px(cell_height - 2.0)),
+                            ),
+                            cursor_col,
+                        ));
+                    }
+                    CursorShape::Block | CursorShape::HollowBlock | CursorShape::Hidden => {
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(px(cur_x), px(cur_y + 1.0)),
+                                size(px(cell_width), px(cell_height - 2.0)),
+                            ),
+                            rgba(
+                                (self.theme.cursor.r as u32) << 24
+                                    | (self.theme.cursor.g as u32) << 16
+                                    | (self.theme.cursor.b as u32) << 8
+                                    | 0x66,
+                            ),
+                        ));
+                    }
+                }
             } else {
                 window.paint_quad(gpui::PaintQuad {
                     bounds: Bounds::new(
@@ -1402,15 +1716,19 @@ impl gpui::Element for TerminalCanvasElement {
                     None,
                 );
                 let pill_w = shaped.width + px(6.0);
+                // Clamp preedit overlay inside right viewport edge so CJK input near EOL is never clipped
+                let max_x = f32::from(bounds.origin.x + bounds.size.width - pill_w - px(4.0))
+                    .max(f32::from(bounds.origin.x) + 4.0);
+                let clamped_x = (cur_x - 2.0).min(max_x);
                 window.paint_quad(fill(
                     Bounds::new(
-                        point(px(cur_x - 2.0), px(cur_y)),
+                        point(px(clamped_x), px(cur_y)),
                         size(pill_w, px(cell_height)),
                     ),
                     rgba(0x1f2937ee),
                 ));
                 let _ = shaped.paint(
-                    point(px(cur_x + 1.0), px(cur_y)),
+                    point(px(clamped_x + 3.0), px(cur_y)),
                     px(cell_height),
                     gpui::TextAlign::Left,
                     None,
@@ -1427,7 +1745,19 @@ impl Render for TerminalView {
         let theme = self.theme;
         let bg = rgb_to_rgba(theme.bg);
 
+        let lang = self.language;
         let Some(sess) = self.session.clone() else {
+            let empty_hint = if lang.is_zh() {
+                format!(
+                    "添加项目目录，或按 {}T 新建编程 Agent 任务。",
+                    platform::primary_shortcut_prefix()
+                )
+            } else {
+                format!(
+                    "Add a project folder or press {}T to start a coding agent task.",
+                    platform::primary_shortcut_prefix()
+                )
+            };
             return div()
                 .flex_1()
                 .flex()
@@ -1448,7 +1778,7 @@ impl Render for TerminalView {
                     div()
                         .text_size(px(12.5))
                         .text_color(palette::text_muted())
-                        .child("Add a project folder or press ⌘T to start a coding agent task."),
+                        .child(empty_hint),
                 )
                 .into_any_element();
         };
@@ -1668,7 +1998,11 @@ impl Render for TerminalView {
                             .text_size(px(11.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(palette::accent())
-                            .child("↗ ⌘+Click"),
+                            .child(format!(
+                                "↗ {}{}",
+                                platform::secondary_shortcut_prefix(),
+                                lang.t("Click", "点击")
+                            )),
                     )
                     .child(
                         div()
@@ -1702,7 +2036,10 @@ impl Render for TerminalView {
                         div()
                             .text_size(px(12.0))
                             .text_color(palette::text_secondary())
-                            .child("Historical snapshot · Press Enter or click Resume to continue"),
+                            .child(lang.t(
+                                "Historical snapshot · Click or start typing to resume",
+                                "历史快照 · 点击终端或开始输入即可唤醒会话",
+                            )),
                     )
                     .child(
                         div()
@@ -1717,13 +2054,16 @@ impl Render for TerminalView {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, window, cx| {
-                                    if let Some(cb) = &this.on_resume {
-                                        cb(sid_resume.clone(), window, cx);
+                                    if let Some(cb) = this.on_resume.clone() {
+                                        let sid = sid_resume.clone();
+                                        window.defer(cx, move |window, cx| {
+                                            cb(sid, window, cx);
+                                        });
                                     }
                                     cx.stop_propagation();
                                 }),
                             )
-                            .child("Resume Session"),
+                            .child(lang.t("Resume Session", "唤醒会话")),
                     ),
             );
         }
@@ -1752,11 +2092,13 @@ impl Render for TerminalView {
                 .gap(px(1.0))
                 .on_mouse_down(MouseButton::Left, |_, _w, cx| cx.stop_propagation());
 
+            let pri = platform::primary_shortcut_prefix();
+            let sec = platform::secondary_shortcut_prefix();
             if let Some(url) = url_opt {
                 menu = menu
                     .child(term_ctx_item(
-                        "Open Link",
-                        "⌘Click",
+                        lang.t("Open Link", "打开链接"),
+                        format!("{sec}{}", lang.t("Click", "点击")),
                         true,
                         cx.listener(move |this, _, _w, cx| {
                             open_url_in_browser(&url);
@@ -1770,8 +2112,8 @@ impl Render for TerminalView {
 
             if has_selection {
                 menu = menu.child(term_ctx_item(
-                    "Copy",
-                    "⌘C",
+                    lang.t("Copy", "复制"),
+                    format!("{pri}C"),
                     false,
                     cx.listener(move |this, _, _w, cx| {
                         if let Some(text) = sess_copy.selection_text() {
@@ -1789,8 +2131,8 @@ impl Render for TerminalView {
 
             if is_live {
                 menu = menu.child(term_ctx_item(
-                    "Paste",
-                    "⌘V",
+                    lang.t("Paste", "粘贴"),
+                    format!("{pri}V"),
                     false,
                     cx.listener(move |this, _, _w, cx| {
                         if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
@@ -1816,8 +2158,8 @@ impl Render for TerminalView {
             menu = menu
                 .child(div().my_1().h(px(1.0)).w_full().bg(palette::border()))
                 .child(term_ctx_item(
-                    "Find in Terminal",
-                    "⌘F",
+                    lang.t("Find in Terminal", "在终端中查找"),
+                    format!("{pri}F"),
                     false,
                     cx.listener(|this, _, window, cx| {
                         this.context_menu = None;
@@ -1826,8 +2168,8 @@ impl Render for TerminalView {
                     }),
                 ))
                 .child(term_ctx_item(
-                    "Clear Screen",
-                    "⌘K",
+                    lang.t("Clear Screen", "清屏"),
+                    format!("{pri}K"),
                     false,
                     cx.listener(move |this, _, _w, cx| {
                         sess_clear.clear_screen();
@@ -1846,7 +2188,7 @@ impl Render for TerminalView {
 
 fn term_ctx_item(
     label: &'static str,
-    shortcut: &'static str,
+    shortcut: String,
     accent: bool,
     on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
@@ -1890,6 +2232,31 @@ pub fn encode_mouse_wheel_report(scroll_up: bool, col: usize, row: usize, sgr: b
             b'[',
             b'M',
             32u8.saturating_add(btn),
+            32u8.saturating_add(col1.min(223) as u8),
+            32u8.saturating_add(row1.min(223) as u8),
+        ]
+    }
+}
+
+pub fn encode_mouse_button_event(
+    btn: u8,
+    col: usize,
+    row: usize,
+    pressed: bool,
+    sgr: bool,
+) -> Vec<u8> {
+    let col1 = col.saturating_add(1);
+    let row1 = row.saturating_add(1);
+    if sgr {
+        let suffix = if pressed { 'M' } else { 'm' };
+        format!("\x1b[<{btn};{col1};{row1}{suffix}").into_bytes()
+    } else {
+        let code = if pressed { btn } else { 3 };
+        vec![
+            0x1b,
+            b'[',
+            b'M',
+            32u8.saturating_add(code),
             32u8.saturating_add(col1.min(223) as u8),
             32u8.saturating_add(row1.min(223) as u8),
         ]

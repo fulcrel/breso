@@ -28,6 +28,18 @@ pub struct ProxyProfile {
     pub no_proxy_extra: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentHookKind {
+    #[default]
+    None,
+    ClaudeSettings,
+    CodexNotify,
+    OscOnly,
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentPreset {
     pub id: String,
@@ -42,6 +54,18 @@ pub struct AgentPreset {
     /// Verified CLI arguments that open the CLI's native interactive session picker (e.g. `claude --resume`, `codex resume`)
     #[serde(default)]
     pub pick_args: Vec<String>,
+    /// Short badge label displayed in sidebar rows (defaults to `id` / `command`)
+    #[serde(default)]
+    pub badge: Option<String>,
+    /// Optional hex accent color (e.g. `#d97757`) for custom agent pills
+    #[serde(default)]
+    pub accent_color: Option<String>,
+    /// Deterministic lifecycle hook integration strategy
+    #[serde(default)]
+    pub hook_kind: AgentHookKind,
+    /// Hide from default New Task picker without losing config
+    #[serde(default)]
+    pub hidden: bool,
     /// Lower number = higher popularity in picker ordering
     #[serde(default = "default_popularity_rank")]
     pub popularity_rank: u16,
@@ -60,8 +84,130 @@ pub struct AgentPreset {
     pub builtin: bool,
 }
 
+impl AgentPreset {
+    pub fn display_badge(&self) -> String {
+        if let Some(ref b) = self.badge {
+            let trimmed = b.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        if self.id == "shell" {
+            return crate::platform::default_shell_short_label().to_string();
+        }
+        let base = if !self.command.trim().is_empty() {
+            self.command.trim()
+        } else {
+            self.id.as_str()
+        };
+        let short = base
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(base)
+            .trim_end_matches(".exe")
+            .trim_end_matches(".cmd");
+        if short.len() > 10 {
+            short[..10].to_string()
+        } else {
+            short.to_string()
+        }
+    }
+}
+
 fn default_popularity_rank() -> u16 {
     100
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Execution location for a project/session (`Local` directory or zero-server `Ssh` host).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WorkspaceTarget {
+    #[default]
+    Local,
+    Ssh {
+        /// SSH host alias from `~/.ssh/config` or `[user@]hostname`
+        host: String,
+        /// Optional SSH port override (omitted when using `~/.ssh/config`)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        port: Option<u16>,
+        /// Remote working directory (e.g. `~/code/api` or `/srv/app`)
+        #[serde(default)]
+        remote_path: String,
+        /// Optional path to private key / certificate file (`ssh -i <path>`); only path is stored, never key contents
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        identity_file: Option<String>,
+        /// True when password is stored securely in OS Keychain / Windows Credential Manager (never in config.json)
+        #[serde(default)]
+        use_keychain_password: bool,
+        /// Auto-attach/create remote `tmux` session when `tmux` is installed on the host
+        #[serde(default = "default_true")]
+        use_tmux: bool,
+        /// Forward Breso's local ProxyRouter over `ssh -R` when proxy mode is System/Custom/Direct
+        #[serde(default = "default_true")]
+        forward_proxy: bool,
+    },
+}
+
+impl WorkspaceTarget {
+    pub fn is_ssh(&self) -> bool {
+        matches!(self, Self::Ssh { .. })
+    }
+
+    pub fn ssh_host(&self) -> Option<&str> {
+        match self {
+            Self::Ssh { host, .. } => Some(host.as_str()),
+            Self::Local => None,
+        }
+    }
+
+    /// Deterministic OS Keychain / Credential Manager account identifier for this SSH host.
+    pub fn keychain_account(&self) -> Option<String> {
+        match self {
+            Self::Ssh { host, port, .. } => Some(format!("ssh:{}:{}", host, port.unwrap_or(22))),
+            Self::Local => None,
+        }
+    }
+
+    pub fn same_endpoint(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Local, Self::Local) => true,
+            (
+                Self::Ssh {
+                    host: h1,
+                    port: p1,
+                    remote_path: r1,
+                    ..
+                },
+                Self::Ssh {
+                    host: h2,
+                    port: p2,
+                    remote_path: r2,
+                    ..
+                },
+            ) => h1 == h2 && p1 == p2 && r1 == r2,
+            _ => false,
+        }
+    }
+
+    pub fn display_location(&self, fallback_path: &str) -> String {
+        match self {
+            Self::Local => fallback_path.to_string(),
+            Self::Ssh {
+                host, remote_path, ..
+            } => {
+                let p = if remote_path.trim().is_empty() {
+                    "~"
+                } else {
+                    remote_path.trim()
+                };
+                format!("{host}:{p}")
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,6 +215,8 @@ pub struct Project {
     pub id: String,
     pub name: String,
     pub path: String,
+    #[serde(default)]
+    pub target: WorkspaceTarget,
     pub default_agent_id: Option<String>,
     pub proxy_override: Option<ProxyMode>,
     pub created_at: u64,
@@ -88,29 +236,32 @@ pub struct ProjectGroup {
     pub collapsed: bool,
 }
 
-#[allow(dead_code)]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ProjectLayoutPatch {
-    pub id: String,
-    #[serde(default)]
-    pub collapsed: bool,
-    #[serde(default)]
-    pub pinned: bool,
-    #[serde(default)]
-    pub group_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ExternalTerminalKind {
-    #[default]
     Iterm2,
     TerminalApp,
     Ghostty,
+    WindowsTerminal,
+    PowerShell,
+    Wsl,
+    #[serde(other)]
     Custom,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl Default for ExternalTerminalKind {
+    fn default() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::Iterm2
+        } else if cfg!(target_os = "windows") {
+            Self::WindowsTerminal
+        } else {
+            Self::Custom
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TerminalConfig {
     #[serde(default)]
     pub default_external: ExternalTerminalKind,
@@ -118,17 +269,40 @@ pub struct TerminalConfig {
     pub custom_command_template: Option<String>,
 }
 
-impl Default for TerminalConfig {
-    fn default() -> Self {
-        Self {
-            default_external: ExternalTerminalKind::Iterm2,
-            custom_command_template: None,
+pub const CURRENT_CONFIG_SCHEMA_VERSION: u32 = 2;
+
+fn default_schema_version() -> u32 {
+    CURRENT_CONFIG_SCHEMA_VERSION
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum UiLanguage {
+    #[default]
+    #[serde(rename = "en")]
+    En,
+    #[serde(rename = "zh-CN", alias = "zh", alias = "zh_CN")]
+    ZhCn,
+}
+
+impl UiLanguage {
+    pub fn is_zh(self) -> bool {
+        matches!(self, Self::ZhCn)
+    }
+
+    pub fn t<'a>(self, en: &'a str, zh: &'a str) -> &'a str {
+        match self {
+            Self::En => en,
+            Self::ZhCn => zh,
         }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub language: UiLanguage,
     #[serde(default)]
     pub projects: Vec<Project>,
     #[serde(default)]
@@ -143,6 +317,9 @@ pub struct AppConfig {
     pub no_proxy_rules: Vec<String>,
     #[serde(default)]
     pub terminal_config: TerminalConfig,
+    /// Optional shell override (e.g. `pwsh.exe`, `powershell.exe`, `cmd.exe`, `wsl:Ubuntu`, `/bin/zsh`)
+    #[serde(default)]
+    pub default_shell_override: Option<String>,
     #[serde(default = "default_terminal_theme")]
     pub terminal_theme: String,
     #[serde(default)]
@@ -153,10 +330,20 @@ pub struct AppConfig {
     pub terminal_line_spacing: Option<f32>,
     #[serde(default = "default_sidebar_density")]
     pub sidebar_density: String,
+    /// Global default for isolating new local Git tasks in a dedicated Git worktree
+    #[serde(default)]
+    pub default_git_worktree: bool,
+    /// Send native OS desktop notifications when background tasks need attention
+    #[serde(default = "default_true")]
+    pub desktop_notifications: bool,
 }
 
 pub fn default_terminal_theme() -> String {
-    "match-iterm2".to_string()
+    if cfg!(target_os = "macos") {
+        "match-iterm2".to_string()
+    } else {
+        "iterm-dark".to_string()
+    }
 }
 
 pub fn default_sidebar_density() -> String {
@@ -175,6 +362,8 @@ pub fn default_no_proxy_rules() -> Vec<String> {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            schema_version: CURRENT_CONFIG_SCHEMA_VERSION,
+            language: UiLanguage::En,
             projects: Vec::new(),
             project_groups: Vec::new(),
             agents: default_agent_presets(),
@@ -182,16 +371,35 @@ impl Default for AppConfig {
             default_proxy_mode: ProxyMode::InheritShell,
             no_proxy_rules: default_no_proxy_rules(),
             terminal_config: TerminalConfig::default(),
+            default_shell_override: None,
             terminal_theme: default_terminal_theme(),
             terminal_font_family: None,
             terminal_font_size: None,
             terminal_line_spacing: None,
             sidebar_density: default_sidebar_density(),
+            default_git_worktree: false,
+            desktop_notifications: true,
         }
     }
 }
 
 pub fn default_agent_presets() -> Vec<AgentPreset> {
+    let claude_install = if cfg!(target_os = "windows") {
+        "irm https://claude.ai/install.ps1 | iex"
+    } else {
+        "curl -fsSL https://claude.ai/install.sh | bash"
+    };
+    let codex_install = if cfg!(target_os = "windows") {
+        "npm install -g @openai/codex"
+    } else {
+        "curl -fsSL https://chatgpt.com/codex/install.sh | sh"
+    };
+    let opencode_install = if cfg!(target_os = "windows") {
+        "npm install -g opencode-ai"
+    } else {
+        "curl -fsSL https://opencode.ai/v2/install | bash"
+    };
+
     vec![
         AgentPreset {
             id: "claude".to_string(),
@@ -200,8 +408,12 @@ pub fn default_agent_presets() -> Vec<AgentPreset> {
             args: Vec::new(),
             resume_args: vec!["--continue".to_string()],
             pick_args: vec!["--resume".to_string()],
+            badge: Some("claude".to_string()),
+            accent_color: Some("#f59e0b".to_string()),
+            hook_kind: AgentHookKind::ClaudeSettings,
+            hidden: false,
             popularity_rank: 1,
-            install_command: Some("curl -fsSL https://claude.ai/install.sh | bash".to_string()),
+            install_command: Some(claude_install.to_string()),
             docs_url: Some("https://docs.anthropic.com/en/docs/claude-code".to_string()),
             default_proxy_mode: None,
             custom_env: HashMap::new(),
@@ -214,10 +426,12 @@ pub fn default_agent_presets() -> Vec<AgentPreset> {
             args: Vec::new(),
             resume_args: vec!["resume".to_string(), "--last".to_string()],
             pick_args: vec!["resume".to_string()],
+            badge: Some("codex".to_string()),
+            accent_color: Some("#22c55e".to_string()),
+            hook_kind: AgentHookKind::CodexNotify,
+            hidden: false,
             popularity_rank: 2,
-            install_command: Some(
-                "curl -fsSL https://chatgpt.com/codex/install.sh | sh".to_string(),
-            ),
+            install_command: Some(codex_install.to_string()),
             docs_url: Some("https://github.com/openai/codex".to_string()),
             default_proxy_mode: None,
             custom_env: HashMap::new(),
@@ -230,6 +444,10 @@ pub fn default_agent_presets() -> Vec<AgentPreset> {
             args: Vec::new(),
             resume_args: vec!["--resume".to_string(), "latest".to_string()],
             pick_args: Vec::new(),
+            badge: Some("gemini".to_string()),
+            accent_color: Some("#38bdf8".to_string()),
+            hook_kind: AgentHookKind::OscOnly,
+            hidden: false,
             popularity_rank: 3,
             install_command: Some("npm install -g @google/gemini-cli".to_string()),
             docs_url: Some("https://github.com/google-gemini/gemini-cli".to_string()),
@@ -244,6 +462,10 @@ pub fn default_agent_presets() -> Vec<AgentPreset> {
             args: Vec::new(),
             resume_args: vec!["--continue".to_string()],
             pick_args: Vec::new(),
+            badge: Some("agy".to_string()),
+            accent_color: Some("#60a5fa".to_string()),
+            hook_kind: AgentHookKind::OscOnly,
+            hidden: false,
             popularity_rank: 4,
             install_command: None,
             docs_url: Some("https://antigravity.google/docs/getting-started".to_string()),
@@ -258,8 +480,12 @@ pub fn default_agent_presets() -> Vec<AgentPreset> {
             args: Vec::new(),
             resume_args: vec!["--continue".to_string()],
             pick_args: Vec::new(),
+            badge: Some("opencode".to_string()),
+            accent_color: Some("#a78bfa".to_string()),
+            hook_kind: AgentHookKind::OscOnly,
+            hidden: false,
             popularity_rank: 5,
-            install_command: Some("curl -fsSL https://opencode.ai/v2/install | bash".to_string()),
+            install_command: Some(opencode_install.to_string()),
             docs_url: Some("https://opencode.ai".to_string()),
             default_proxy_mode: None,
             custom_env: HashMap::new(),
@@ -272,6 +498,10 @@ pub fn default_agent_presets() -> Vec<AgentPreset> {
             args: Vec::new(),
             resume_args: Vec::new(),
             pick_args: Vec::new(),
+            badge: Some("aider".to_string()),
+            accent_color: Some("#f472b6".to_string()),
+            hook_kind: AgentHookKind::None,
+            hidden: false,
             popularity_rank: 6,
             install_command: Some("uv tool install aider-chat".to_string()),
             docs_url: Some("https://aider.chat".to_string()),
@@ -286,6 +516,10 @@ pub fn default_agent_presets() -> Vec<AgentPreset> {
             args: Vec::new(),
             resume_args: Vec::new(),
             pick_args: Vec::new(),
+            badge: None,
+            accent_color: Some("#4ade80".to_string()),
+            hook_kind: AgentHookKind::None,
+            hidden: false,
             popularity_rank: 99,
             install_command: None,
             docs_url: None,
@@ -357,6 +591,8 @@ pub struct DetectedAgent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DetectedEnvironment {
     pub shell: String,
+    #[serde(default)]
+    pub available_shells: Vec<(String, String)>,
     pub shell_path_env: String,
     pub shell_proxies: ShellProxyInfo,
     pub system_proxy: SystemProxyInfo,
@@ -408,6 +644,14 @@ pub struct SessionInfo {
     /// True once user explicitly named/renamed this task (stops auto-title overwrite)
     pub custom_title: bool,
     pub cwd: String,
+    #[serde(default)]
+    pub target: WorkspaceTarget,
+    /// When set, this task runs inside an isolated Git worktree directory
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
+    /// Dedicated Git branch created for this task's worktree
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_branch: Option<String>,
     pub git_branch: Option<String>,
     pub runtime: RuntimeKind,
     pub status: SessionStatus,
@@ -431,6 +675,12 @@ pub struct PersistedTask {
     pub custom_title: bool,
     pub cwd: String,
     #[serde(default)]
+    pub target: WorkspaceTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_branch: Option<String>,
+    #[serde(default)]
     pub proxy_mode: ProxyMode,
     pub created_at: u64,
     pub last_active_at: u64,
@@ -446,6 +696,9 @@ impl PersistedTask {
             title: info.title.clone(),
             custom_title: info.custom_title,
             cwd: info.cwd.clone(),
+            target: info.target.clone(),
+            worktree_path: info.worktree_path.clone(),
+            worktree_branch: info.worktree_branch.clone(),
             proxy_mode: info.proxy_mode.clone(),
             created_at: info.created_at,
             last_active_at: now,
@@ -461,7 +714,14 @@ impl PersistedTask {
             title: self.title.clone(),
             custom_title: self.custom_title,
             cwd: self.cwd.clone(),
-            git_branch: crate::git_info::read_git_branch(&self.cwd),
+            target: self.target.clone(),
+            worktree_path: self.worktree_path.clone(),
+            worktree_branch: self.worktree_branch.clone(),
+            git_branch: if self.target.is_ssh() {
+                None
+            } else {
+                crate::git_info::read_git_branch(&self.cwd)
+            },
             runtime: RuntimeKind::BuiltinPty,
             status: SessionStatus::Stopped,
             proxy_mode: self.proxy_mode.clone(),
@@ -471,15 +731,6 @@ impl PersistedTask {
             created_at: self.created_at,
         }
     }
-}
-
-#[allow(dead_code)]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SwitchProxyResponse {
-    pub session: SessionInfo,
-    /// True if the running CLI picks up the change immediately on its next request
-    pub hot_switched: bool,
-    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

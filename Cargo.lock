@@ -524,6 +524,7 @@ dependencies = [
  "alacritty_terminal",
  "base64 0.22.1",
  "dirs",
+ "dunce",
  "gpui",
  "gpui_platform",
  "libc",
@@ -536,6 +537,7 @@ dependencies = [
  "tokio",
  "url",
  "uuid",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4768,7 +4770,6 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",
