@@ -1,18 +1,15 @@
-# Dependencies
-node_modules/
-.pnpm-store/
-
 # Build outputs
-dist/
-src-tauri/target/
+/target
+*.dmg
+*.app
 
-# OS & editor files
+# macOS
 .DS_Store
-*.swp
-.idea/
-.vscode/
+.AppleDouble
+.LSOverride
 
-# Logs
-*.log
-npm-debug.log*
-pnpm-debug.log*
+# Editor / IDE
+.vscode/
+.idea/
+*.swp
+*.swo

@@ -8,7 +8,8 @@ Breso is designed as a strictly local desktop utility:
 - **No External Credential Inspection**: Breso never reads external CLI authentication files or tokens.
 - **Local-Only Proxy Router**: Per-session local HTTP proxy listeners bind strictly to loopback (`127.0.0.1:0`), enforce bounded read/connect timeouts, and force loopback (`127.0.0.1`, `localhost`, `::1`) and `NO_PROXY` targets direct at the forwarding layer.
 - **Restricted Local Storage**: Configuration (`~/.config/breso/config.json`), task metadata (`tasks.json`), and terminal snapshots (`snapshots/*.log`) are written atomically with `0700` directory / `0600` file permissions on Unix.
-- **Strict Production CSP**: Tauri enforces a locked-down Content Security Policy in production bundles.
+- **Pure Native GPU Rendering (Zero WebView)**: Breso renders directly via Rust GPUI + Metal with no embedded browser, no WebView IPC bridge, and no remote web assets.
+- **Authenticated Loopback Hook Receiver**: Ephemeral per-session agent status hooks bind strictly to `127.0.0.1:0` and require a per-launch random bearer token.
 
 ## Reporting a Vulnerability
 

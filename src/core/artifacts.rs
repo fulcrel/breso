@@ -1,0 +1,1314 @@
+use percent_encoding::percent_decode_str;
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const MAX_CAPTURED_LINKS: usize = 200;
+const MAX_CAPTURED_FILES: usize = 150;
+const MAX_GIT_CHANGES: usize = 200;
+const MAX_PREVIEW_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkCategory {
+    /// High-signal deliverable / preview / PR / doc links (Feishu, PR/MR, localhost, preview deployments, docs)
+    Output,
+    /// General cited / reference URLs
+    Reference,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapturedLink {
+    pub url: String,
+    pub host: String,
+    pub path_summary: String,
+    pub category: LinkCategory,
+    pub seen_count: u32,
+    pub last_seen_seq: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapturedFile {
+    pub path: String,
+    pub display: String,
+    pub filename: String,
+    pub dir_part: String,
+    pub mtime_secs: u64,
+    pub last_seen_seq: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ChangeKind {
+    Added,
+    Modified,
+    Renamed,
+    Deleted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitFileChange {
+    pub status: String,
+    pub kind: ChangeKind,
+    pub rel_path: String,
+    pub filename: String,
+    pub dir_part: String,
+    pub abs_path: String,
+    pub mtime_secs: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct DirEntryInfo {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct FilePreview {
+    pub path: String,
+    pub name: String,
+    pub content: String,
+    pub truncated: bool,
+    pub total_bytes: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkspaceFileActivity {
+    pub is_git_repo: bool,
+    /// Clean Git working-tree changes (UTF-8, noise filtered; includes deletions for Code Review)
+    pub git_changes: Vec<GitFileChange>,
+    /// Files created or modified on disk at/after `session_started_at` (works in BOTH Git & non-Git folders)
+    pub session_fs_files: Vec<GitFileChange>,
+    /// Recently modified clean files in the folder (graceful fallback in `Changes` when `!is_git_repo`)
+    pub recent_folder_files: Vec<GitFileChange>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffLineKind {
+    Header,
+    Hunk,
+    Added,
+    Removed,
+    Context,
+}
+
+#[derive(Clone, Debug)]
+pub struct DiffLine {
+    pub kind: DiffLineKind,
+    pub text: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct FileDiffPreview {
+    pub name: String,
+    pub rel_path: String,
+    pub abs_path: String,
+    pub kind: ChangeKind,
+    pub additions: usize,
+    pub deletions: usize,
+    pub lines: Vec<DiffLine>,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SessionArtifactsSnapshot {
+    pub links: Vec<CapturedLink>,
+    pub mentioned_files: Vec<CapturedFile>,
+}
+
+/// Real-time extractor that inspects raw PTY output chunks (stripping ANSI escapes)
+/// to collect deliverable/reference links and verified local files (including `file://` URIs).
+#[derive(Default)]
+pub struct SessionArtifactTracker {
+    carry: String,
+    seq: u64,
+    links: Vec<CapturedLink>,
+    link_set: HashSet<String>,
+    files: Vec<CapturedFile>,
+    file_set: HashSet<String>,
+}
+
+impl SessionArtifactTracker {
+    pub fn snapshot(&self) -> SessionArtifactsSnapshot {
+        SessionArtifactsSnapshot {
+            links: self.links.clone(),
+            mentioned_files: self.files.clone(),
+        }
+    }
+
+    pub fn count(&self) -> usize {
+        self.links.len() + self.files.len()
+    }
+
+    /// Ingest raw PTY bytes; returns `true` if any new link or file was discovered.
+    pub fn ingest(&mut self, chunk: &[u8], cwd: &str) -> bool {
+        let mut changed = false;
+
+        // 1) Extract OSC 8 hyperlinks directly (`\x1b]8;params;URI(\x07|\x1b\\)`)
+        if let Ok(raw_str) = std::str::from_utf8(chunk) {
+            for uri in extract_osc8_uris(raw_str) {
+                if let Some(local_path) = parse_file_uri(&uri) {
+                    if self.record_verified_file(&local_path, cwd, true) {
+                        changed = true;
+                    }
+                } else if self.record_link(&uri) {
+                    changed = true;
+                }
+            }
+        }
+
+        // 2) Strip ANSI control sequences into plain text, keep a small line carry across chunks
+        let stripped = strip_ansi_lossy(chunk);
+        self.carry.push_str(&stripped);
+
+        let process_upto = self.carry.rfind(['\n', '\r']).map(|i| i + 1).unwrap_or(0);
+        if process_upto > 0 {
+            let complete: String = self.carry.drain(..process_upto).collect();
+            if self.scan_plain_text(&complete, cwd) {
+                changed = true;
+            }
+        } else if self.carry.len() > 24 {
+            let peek = self.carry.clone();
+            if let Some(last_ws) = peek.rfind(|c: char| c.is_whitespace()) {
+                let prefix = &peek[..last_ws];
+                if self.scan_plain_text(prefix, cwd) {
+                    changed = true;
+                }
+            }
+        }
+
+        if self.carry.len() > 2048 {
+            let cut = self.carry.len() - 512;
+            let mut safe = cut;
+            while safe < self.carry.len() && !self.carry.is_char_boundary(safe) {
+                safe += 1;
+            }
+            self.carry.drain(..safe);
+        }
+
+        changed
+    }
+
+    fn scan_plain_text(&mut self, text: &str, cwd: &str) -> bool {
+        let mut changed = false;
+        let cwd_path = Path::new(cwd);
+
+        for raw_token in text.split_whitespace() {
+            let token = clean_token_edges(raw_token);
+            if token.len() < 4 {
+                continue;
+            }
+
+            if is_safe_http_url(token) {
+                if self.record_link(token) {
+                    changed = true;
+                }
+                continue;
+            }
+
+            if token.starts_with("file://") {
+                if let Some(local_path) = parse_file_uri(token) {
+                    if self.record_verified_file(&local_path, cwd, true) {
+                        changed = true;
+                    }
+                }
+                continue;
+            }
+
+            let path_candidate = strip_line_col_suffix(token);
+            if looks_like_local_file_path(path_candidate) {
+                let candidate_path = if path_candidate.starts_with('/') {
+                    PathBuf::from(path_candidate)
+                } else {
+                    cwd_path.join(path_candidate)
+                };
+                if self.record_verified_file(&candidate_path, cwd, false) {
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    fn record_verified_file(
+        &mut self,
+        candidate_path: &Path,
+        cwd: &str,
+        explicit_file_uri: bool,
+    ) -> bool {
+        let Ok(meta) = fs::metadata(candidate_path) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        let abs_buf = candidate_path
+            .canonicalize()
+            .unwrap_or_else(|_| candidate_path.to_path_buf());
+        let abs = abs_buf.to_string_lossy().to_string();
+
+        let cwd_canon = Path::new(cwd)
+            .canonicalize()
+            .unwrap_or_else(|_| PathBuf::from(cwd));
+        let rel_inside_cwd = abs_buf
+            .strip_prefix(&cwd_canon)
+            .ok()
+            .map(|p| p.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty());
+
+        // Plain-text path extraction MUST stay strictly scoped inside the project directory
+        // (never pull in ~/.zshrc, /usr/bin/*, ~/.agents/skills/*, /tmp/* noise).
+        // Explicit `file://` URIs are allowed outside cwd (e.g. agent artifact folders),
+        // while still filtering binary/lock/cache junk.
+        if !explicit_file_uri {
+            let Some(ref rel) = rel_inside_cwd else {
+                return false;
+            };
+            if is_noise_workspace_path(rel) {
+                return false;
+            }
+        } else if is_noise_filename(
+            abs_buf
+                .file_name()
+                .map(|n| n.to_string_lossy())
+                .as_deref()
+                .unwrap_or(""),
+        ) {
+            return false;
+        }
+
+        let mtime_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let display = rel_inside_cwd.unwrap_or_else(|| {
+            abs_buf
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| abs.clone())
+        });
+        self.record_file(abs, display, mtime_secs)
+    }
+
+    fn record_link(&mut self, raw_url: &str) -> bool {
+        let url = clean_url_edges(raw_url);
+        if !is_safe_http_url(&url) || url.len() < 11 {
+            return false;
+        }
+        // Ignore Breso's internal loopback hook receiver
+        if url.starts_with("http://127.0.0.1:") && url.contains("/hook?") {
+            return false;
+        }
+        self.seq = self.seq.saturating_add(1);
+        let seq = self.seq;
+
+        if !self.link_set.insert(url.clone()) {
+            if let Some(pos) = self.links.iter().position(|l| l.url == url) {
+                let mut item = self.links.remove(pos);
+                item.seen_count = item.seen_count.saturating_add(1);
+                item.last_seen_seq = seq;
+                self.links.insert(0, item);
+                return pos > 0;
+            }
+            return false;
+        }
+
+        let (host, path_summary) = parse_host_and_path(&url);
+        let category = classify_link(&url, &host);
+        self.links.insert(
+            0,
+            CapturedLink {
+                url,
+                host,
+                path_summary,
+                category,
+                seen_count: 1,
+                last_seen_seq: seq,
+            },
+        );
+        if self.links.len() > MAX_CAPTURED_LINKS {
+            if let Some(old) = self.links.pop() {
+                self.link_set.remove(&old.url);
+            }
+        }
+        true
+    }
+
+    fn record_file(&mut self, abs: String, display: String, mtime_secs: u64) -> bool {
+        self.seq = self.seq.saturating_add(1);
+        let seq = self.seq;
+        let (filename, dir_part) = split_filename_and_dir(&display);
+
+        if !self.file_set.insert(abs.clone()) {
+            if let Some(pos) = self.files.iter().position(|f| f.path == abs) {
+                let mut item = self.files.remove(pos);
+                item.mtime_secs = mtime_secs;
+                item.last_seen_seq = seq;
+                self.files.insert(0, item);
+                return pos > 0;
+            }
+            return false;
+        }
+        self.files.insert(
+            0,
+            CapturedFile {
+                path: abs,
+                display,
+                filename,
+                dir_part,
+                mtime_secs,
+                last_seen_seq: seq,
+            },
+        );
+        if self.files.len() > MAX_CAPTURED_FILES {
+            if let Some(old) = self.files.pop() {
+                self.file_set.remove(&old.path);
+            }
+        }
+        true
+    }
+}
+
+/// Classifies URLs into high-signal Deliverable/Output links (docs, PR/MR, local/preview apps)
+/// vs general reference citations.
+pub fn classify_link(url: &str, host: &str) -> LinkCategory {
+    let h = host.to_ascii_lowercase();
+    let u = url.to_ascii_lowercase();
+
+    // Local dev servers / preview deployments
+    if h == "localhost"
+        || h == "127.0.0.1"
+        || h == "0.0.0.0"
+        || h.ends_with(".local")
+        || h.ends_with(".vercel.app")
+        || h.ends_with(".netlify.app")
+        || h.ends_with(".pages.dev")
+        || h.ends_with(".aiforce.cloud")
+        || h.ends_with(".ngrok.io")
+        || h.ends_with(".ngrok-free.app")
+    {
+        return LinkCategory::Output;
+    }
+
+    // Collaborative docs / specs / spreadsheets / whiteboards / slides
+    if h.contains("feishu.cn")
+        || h.contains("larkoffice.com")
+        || h.contains("larksuite.com")
+        || h.contains("notion.so")
+        || h.contains("notion.site")
+        || h.contains("docs.google.com")
+        || h.contains("figma.com")
+        || h.contains("linear.app")
+        || h.contains("yuque.com")
+    {
+        return LinkCategory::Output;
+    }
+
+    // Code review / PR / MR / Issue / Release artifacts
+    if u.contains("/pull/")
+        || u.contains("/merge_requests/")
+        || u.contains("/commit/")
+        || u.contains("/issues/")
+        || u.contains("/releases/")
+        || u.contains("/actions/runs/")
+    {
+        return LinkCategory::Output;
+    }
+
+    LinkCategory::Reference
+}
+
+fn parse_host_and_path(url: &str) -> (String, String) {
+    if let Ok(parsed) = url::Url::parse(url) {
+        let host = match parsed.port() {
+            Some(port) => format!("{}:{port}", parsed.host_str().unwrap_or("link")),
+            None => parsed.host_str().unwrap_or("link").to_string(),
+        };
+        let path = parsed.path().trim_end_matches('/');
+        let summary = if path.is_empty() || path == "/" {
+            parsed.query().map(|q| format!("?{q}")).unwrap_or_default()
+        } else {
+            path.to_string()
+        };
+        (host, summary)
+    } else {
+        ("link".to_string(), url.to_string())
+    }
+}
+
+pub fn parse_file_uri(raw: &str) -> Option<PathBuf> {
+    let trimmed = clean_url_edges(raw);
+    let rest = trimmed.strip_prefix("file://")?;
+    let without_host = rest.strip_prefix("localhost").unwrap_or(rest);
+    let without_anchor = without_host
+        .split(['#', '?'])
+        .next()
+        .unwrap_or(without_host);
+    if !without_anchor.starts_with('/') {
+        return None;
+    }
+    let decoded = percent_decode_str(without_anchor).decode_utf8_lossy();
+    Some(PathBuf::from(decoded.as_ref()))
+}
+
+pub fn is_safe_http_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.starts_with("http://") || trimmed.starts_with("https://")
+}
+
+pub fn clean_url_edges(raw: &str) -> String {
+    let mut s = raw
+        .trim()
+        .trim_start_matches(['(', '[', '{', '<', '"', '\'', '`'])
+        .trim_end_matches([
+            ')', ']', '}', '>', '.', ',', ';', ':', '!', '?', '"', '\'', '`',
+        ])
+        .to_string();
+    while s.ends_with(')') && s.matches('(').count() < s.matches(')').count() {
+        s.pop();
+    }
+    s
+}
+
+fn clean_token_edges(raw: &str) -> &str {
+    raw.trim_matches(|c: char| {
+        matches!(
+            c,
+            '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '"' | '\'' | '`' | ',' | ';' | '*'
+        )
+    })
+}
+
+fn strip_line_col_suffix(token: &str) -> &str {
+    let mut s = token;
+    for _ in 0..2 {
+        if let Some((prefix, tail)) = s.rsplit_once(':') {
+            if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) {
+                s = prefix;
+                continue;
+            }
+        }
+        break;
+    }
+    s
+}
+
+fn looks_like_local_file_path(s: &str) -> bool {
+    if s.len() < 3 || s.len() > 260 || s.contains("://") || s.contains('\0') {
+        return false;
+    }
+    if s.starts_with('-') {
+        return false;
+    }
+    let has_slash = s.contains('/');
+    let has_ext = s
+        .rsplit_once('.')
+        .map(|(stem, ext)| {
+            !stem.is_empty()
+                && (1..=8).contains(&ext.len())
+                && ext.chars().all(|c| c.is_ascii_alphanumeric())
+        })
+        .unwrap_or(false);
+    has_slash || has_ext
+}
+
+fn extract_osc8_uris(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    while let Some(pos) = rest.find("\x1b]8;") {
+        let after = &rest[pos + 4..];
+        let Some(semi) = after.find(';') else {
+            break;
+        };
+        let uri_start = &after[semi + 1..];
+        let end_idx = uri_start
+            .find('\x07')
+            .into_iter()
+            .chain(uri_start.find("\x1b\\"))
+            .min();
+        let Some(end) = end_idx else {
+            break;
+        };
+        let uri = uri_start[..end].trim();
+        if is_safe_http_url(uri) || uri.starts_with("file://") {
+            out.push(uri.to_string());
+        }
+        rest = &uri_start[end + 1..];
+    }
+    out
+}
+
+pub fn strip_ansi_lossy(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    let mut prev_esc = false;
+                    for c in chars.by_ref() {
+                        if c == '\x07' || (prev_esc && c == '\\') {
+                            break;
+                        }
+                        prev_esc = c == '\x1b';
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+        } else if !ch.is_control() || ch == '\n' || ch == '\r' || ch == '\t' {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn split_filename_and_dir(rel: &str) -> (String, String) {
+    match rel.rsplit_once('/') {
+        Some((dir, name)) => (name.to_string(), dir.to_string()),
+        None => (rel.to_string(), String::new()),
+    }
+}
+
+/// Returns `true` for hidden tool/IDE/cache directories, lockfiles, and build/temp artifacts
+/// that should never pollute the user-facing Outputs panel.
+pub fn is_noise_workspace_path(rel_path: &str) -> bool {
+    const NOISE_DIRS: &[&str] = &[
+        "node_modules",
+        "target",
+        "dist",
+        "build",
+        "out",
+        "coverage",
+        "__pycache__",
+        "vendor",
+        "Pods",
+        "DerivedData",
+    ];
+    let normalized = rel_path.replace('\\', "/");
+    let parts: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return true;
+    }
+    for (idx, part) in parts.iter().enumerate() {
+        let is_last = idx + 1 == parts.len();
+        // Skip ALL dot-directories (.qoder/, .helixharness/, .pnpm-store/, .claude/, .next/, etc.)
+        if !is_last && part.starts_with('.') {
+            return true;
+        }
+        if !is_last && NOISE_DIRS.contains(part) {
+            return true;
+        }
+        if is_last {
+            if part.starts_with('.') {
+                return true;
+            }
+            if is_noise_filename(part) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_noise_filename(name: &str) -> bool {
+    if name.is_empty() {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        ".ds_store"
+            | "thumbs.db"
+            | "cargo.lock"
+            | "package-lock.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "bun.lock"
+            | "bun.lockb"
+            | "poetry.lock"
+            | "uv.lock"
+            | "composer.lock"
+            | "gemfile.lock"
+            | "go.sum"
+            | "flake.lock"
+    ) {
+        return true;
+    }
+    const NOISE_EXTS: &[&str] = &[
+        ".lock", ".pid", ".swp", ".swo", ".tmp", ".temp", ".bak", ".orig", ".pyc", ".pyo",
+        ".class", ".o", ".a", ".so", ".dylib", ".dll", ".exe", ".db", ".db-wal", ".db-shm",
+        ".sqlite", ".sqlite3", ".log",
+    ];
+    NOISE_EXTS.iter().any(|ext| lower.ends_with(ext))
+}
+
+/// Reads both Git working-tree state (when inside a Git repo) and session-scoped filesystem writes
+/// (working seamlessly in Git repos, `.gitignore`d output folders, and non-Git directories alike).
+pub fn read_workspace_file_activity(cwd: &str, session_started_at: u64) -> WorkspaceFileActivity {
+    let cwd_path = Path::new(cwd);
+    if !cwd_path.is_dir() {
+        return WorkspaceFileActivity::default();
+    }
+
+    let git_output = Command::new("git")
+        .args([
+            "-C",
+            cwd,
+            "-c",
+            "core.quotepath=false",
+            "status",
+            "--porcelain",
+            "-uall",
+        ])
+        .output()
+        .ok()
+        .filter(|o| o.status.success());
+
+    let Some(output) = git_output else {
+        // Non-Git directory: single bounded scan feeds both Session Files and Recently Modified fallback
+        let recent_folder_files = scan_recent_workspace_files(cwd_path, None, 80);
+        let session_fs_files = if session_started_at > 0 {
+            recent_folder_files
+                .iter()
+                .filter(|f| f.mtime_secs >= session_started_at)
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        return WorkspaceFileActivity {
+            is_git_repo: false,
+            git_changes: Vec::new(),
+            session_fs_files,
+            recent_folder_files,
+        };
+    };
+
+    let root = Command::new("git")
+        .args(["-C", cwd, "rev-parse", "--show-toplevel"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| cwd_path.to_path_buf());
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut git_changes = Vec::new();
+    for line in stdout.lines() {
+        if line.len() < 4 {
+            continue;
+        }
+        let code = line[..2].trim().to_string();
+        let status = if code.is_empty() {
+            "M".to_string()
+        } else {
+            code
+        };
+        let kind = match status.as_str() {
+            "??" | "A" | "AM" => ChangeKind::Added,
+            "D" | "AD" | "DD" => ChangeKind::Deleted,
+            "R" | "RM" => ChangeKind::Renamed,
+            _ => ChangeKind::Modified,
+        };
+
+        let raw_path = line[3..].trim();
+        let rel = raw_path
+            .rsplit_once(" -> ")
+            .map(|(_, dst)| dst)
+            .unwrap_or(raw_path)
+            .trim_matches('"')
+            .to_string();
+
+        if is_noise_workspace_path(&rel) {
+            continue;
+        }
+
+        let abs_path_buf = root.join(&rel);
+        let mtime_secs = if kind == ChangeKind::Deleted {
+            0
+        } else {
+            let Ok(meta) = fs::metadata(&abs_path_buf) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            meta.modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+        };
+        let abs = abs_path_buf
+            .canonicalize()
+            .unwrap_or(abs_path_buf)
+            .to_string_lossy()
+            .to_string();
+        let (filename, dir_part) = split_filename_and_dir(&rel);
+        git_changes.push(GitFileChange {
+            status,
+            kind,
+            rel_path: rel,
+            filename,
+            dir_part,
+            abs_path: abs,
+            mtime_secs,
+        });
+    }
+
+    // Sort BEFORE truncating so newest generated/modified files are never dropped by alphabetical order
+    git_changes.sort_by(|a, b| {
+        b.mtime_secs
+            .cmp(&a.mtime_secs)
+            .then_with(|| a.kind.cmp(&b.kind))
+            .then_with(|| a.rel_path.cmp(&b.rel_path))
+    });
+    git_changes.truncate(MAX_GIT_CHANGES);
+
+    // Build session_fs_files from (1) live session git changes (excluding Deleted) +
+    // (2) bounded shallow FS scan so gitignored generated outputs (reports/images) are also captured
+    let mut session_fs_files: Vec<GitFileChange> = Vec::new();
+    let mut seen_abs: HashSet<String> = HashSet::new();
+    if session_started_at > 0 {
+        for ch in &git_changes {
+            if ch.kind != ChangeKind::Deleted
+                && ch.mtime_secs >= session_started_at
+                && seen_abs.insert(ch.abs_path.clone())
+            {
+                session_fs_files.push(ch.clone());
+            }
+        }
+        for fs_file in scan_recent_workspace_files(cwd_path, Some(session_started_at), 60) {
+            if seen_abs.insert(fs_file.abs_path.clone()) {
+                session_fs_files.push(fs_file);
+            }
+        }
+        session_fs_files.sort_by(|a, b| {
+            b.mtime_secs
+                .cmp(&a.mtime_secs)
+                .then_with(|| a.kind.cmp(&b.kind))
+                .then_with(|| a.rel_path.cmp(&b.rel_path))
+        });
+    }
+
+    WorkspaceFileActivity {
+        is_git_repo: true,
+        git_changes,
+        session_fs_files,
+        recent_folder_files: Vec::new(),
+    }
+}
+
+/// Produces a clean, syntax-categorized Unified Diff for a changed file in a Git repository.
+/// For newly untracked files (which `git diff HEAD` does not cover), synthesizes an all-added green diff.
+pub fn read_git_file_diff(
+    cwd: &str,
+    rel_path: &str,
+    abs_path: &str,
+    kind: ChangeKind,
+) -> Result<FileDiffPreview, String> {
+    const MAX_DIFF_LINES: usize = 1200;
+    let name = Path::new(rel_path)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| rel_path.to_string());
+
+    let try_git_diff = |args: &[&str]| -> Option<String> {
+        let out = Command::new("git")
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())?;
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        if text.trim().is_empty() {
+            None
+        } else {
+            Some(text)
+        }
+    };
+
+    let raw_diff = try_git_diff(&[
+        "-C",
+        cwd,
+        "-c",
+        "core.quotepath=false",
+        "diff",
+        "--no-color",
+        "HEAD",
+        "--",
+        rel_path,
+    ])
+    .or_else(|| {
+        try_git_diff(&[
+            "-C",
+            cwd,
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--no-color",
+            "--cached",
+            "--",
+            rel_path,
+        ])
+    })
+    .or_else(|| {
+        try_git_diff(&[
+            "-C",
+            cwd,
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--no-color",
+            "--",
+            rel_path,
+        ])
+    });
+
+    if let Some(diff_text) = raw_diff {
+        let mut lines = Vec::new();
+        let mut additions = 0usize;
+        let mut deletions = 0usize;
+        let mut truncated = false;
+        for raw_line in diff_text.lines() {
+            if lines.len() >= MAX_DIFF_LINES {
+                truncated = true;
+                break;
+            }
+            let line_kind = if raw_line.starts_with("@@") {
+                DiffLineKind::Hunk
+            } else if raw_line.starts_with("diff --git")
+                || raw_line.starts_with("index ")
+                || raw_line.starts_with("--- ")
+                || raw_line.starts_with("+++ ")
+                || raw_line.starts_with("new file")
+                || raw_line.starts_with("deleted file")
+                || raw_line.starts_with("rename ")
+                || raw_line.starts_with("similarity ")
+                || raw_line.starts_with("Binary files")
+            {
+                DiffLineKind::Header
+            } else if raw_line.starts_with('+') {
+                additions += 1;
+                DiffLineKind::Added
+            } else if raw_line.starts_with('-') {
+                deletions += 1;
+                DiffLineKind::Removed
+            } else {
+                DiffLineKind::Context
+            };
+            lines.push(DiffLine {
+                kind: line_kind,
+                text: raw_line.to_string(),
+            });
+        }
+        return Ok(FileDiffPreview {
+            name,
+            rel_path: rel_path.to_string(),
+            abs_path: abs_path.to_string(),
+            kind,
+            additions,
+            deletions,
+            lines,
+            truncated,
+        });
+    }
+
+    // Untracked / brand new file: synthesize an all-green added diff from file content
+    if kind != ChangeKind::Deleted {
+        let preview = read_file_preview(Path::new(abs_path))?;
+        let mut lines = vec![
+            DiffLine {
+                kind: DiffLineKind::Header,
+                text: format!("new file: {rel_path}"),
+            },
+            DiffLine {
+                kind: DiffLineKind::Hunk,
+                text: format!("@@ -0,0 +1,{} @@", preview.content.lines().count()),
+            },
+        ];
+        let mut additions = 0usize;
+        let mut truncated = preview.truncated;
+        for l in preview.content.lines() {
+            if lines.len() >= MAX_DIFF_LINES {
+                truncated = true;
+                break;
+            }
+            additions += 1;
+            lines.push(DiffLine {
+                kind: DiffLineKind::Added,
+                text: format!("+{l}"),
+            });
+        }
+        return Ok(FileDiffPreview {
+            name,
+            rel_path: rel_path.to_string(),
+            abs_path: abs_path.to_string(),
+            kind,
+            additions,
+            deletions: 0,
+            lines,
+            truncated,
+        });
+    }
+
+    Err("No diff available for this file".to_string())
+}
+
+/// Bounded shallow scan for clean recently modified files (supports both session-scoped and folder-wide fallback).
+fn scan_recent_workspace_files(
+    root: &Path,
+    since_secs: Option<u64>,
+    limit: usize,
+) -> Vec<GitFileChange> {
+    if since_secs == Some(0) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut visited = 0usize;
+    scan_dir_recent(root, root, since_secs, 0, &mut visited, &mut out);
+    out.sort_by(|a, b| {
+        b.mtime_secs
+            .cmp(&a.mtime_secs)
+            .then_with(|| a.rel_path.cmp(&b.rel_path))
+    });
+    out.truncate(limit);
+    out
+}
+
+fn scan_dir_recent(
+    root: &Path,
+    dir: &Path,
+    since_secs: Option<u64>,
+    depth: usize,
+    visited: &mut usize,
+    out: &mut Vec<GitFileChange>,
+) {
+    if depth > 3 || *visited >= 600 || out.len() >= 180 {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        *visited += 1;
+        if *visited >= 600 || out.len() >= 180 {
+            break;
+        }
+        let path = entry.path();
+        let Ok(rel_path) = path.strip_prefix(root) else {
+            continue;
+        };
+        let rel = rel_path.to_string_lossy().to_string();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.')
+                || matches!(
+                    name.as_str(),
+                    "node_modules" | "target" | "dist" | "build" | "__pycache__" | "vendor"
+                )
+            {
+                continue;
+            }
+            scan_dir_recent(root, &path, since_secs, depth + 1, visited, out);
+        } else if ft.is_file() {
+            if is_noise_workspace_path(&rel) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let mtime_secs = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if since_secs.is_none_or(|s| mtime_secs >= s) {
+                let (filename, dir_part) = split_filename_and_dir(&rel);
+                out.push(GitFileChange {
+                    status: "M".to_string(),
+                    kind: ChangeKind::Modified,
+                    rel_path: rel,
+                    filename,
+                    dir_part,
+                    abs_path: path
+                        .canonicalize()
+                        .unwrap_or(path)
+                        .to_string_lossy()
+                        .to_string(),
+                    mtime_secs,
+                });
+            }
+        }
+    }
+}
+
+pub fn format_relative_age(mtime_secs: u64) -> String {
+    if mtime_secs == 0 {
+        return String::new();
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let diff = now.saturating_sub(mtime_secs);
+    if diff < 60 {
+        "now".to_string()
+    } else if diff < 3600 {
+        format!("{}m", diff / 60)
+    } else if diff < 86_400 {
+        format!("{}h", diff / 3600)
+    } else {
+        format!("{}d", diff / 86_400)
+    }
+}
+
+pub fn list_directory(path: &Path) -> Vec<DirEntryInfo> {
+    const IGNORED: &[&str] = &[
+        ".git",
+        "node_modules",
+        "target",
+        "dist",
+        "build",
+        ".next",
+        ".DS_Store",
+        "__pycache__",
+        ".venv",
+    ];
+    let Ok(rd) = fs::read_dir(path) else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if IGNORED.contains(&name.as_str()) {
+            continue;
+        }
+        let p = entry.path();
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        entries.push(DirEntryInfo {
+            name,
+            path: p.to_string_lossy().to_string(),
+            is_dir,
+        });
+    }
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    entries.truncate(200);
+    entries
+}
+
+pub fn read_file_preview(path: &Path) -> Result<FilePreview, String> {
+    let meta = fs::metadata(path).map_err(|e| format!("Cannot read file: {e}"))?;
+    if !meta.is_file() {
+        return Err("Not a regular file".to_string());
+    }
+    let total_bytes = meta.len();
+    let raw = fs::read(path).map_err(|e| format!("Failed reading file: {e}"))?;
+    let truncated = raw.len() > MAX_PREVIEW_BYTES;
+    let slice = if truncated {
+        &raw[..MAX_PREVIEW_BYTES]
+    } else {
+        &raw
+    };
+    if slice.contains(&0) {
+        return Err("Binary file preview not supported (use Open Externally)".to_string());
+    }
+    let content = String::from_utf8_lossy(slice).into_owned();
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.to_string_lossy().to_string());
+    Ok(FilePreview {
+        path: path.to_string_lossy().to_string(),
+        name,
+        content,
+        truncated,
+        total_bytes,
+    })
+}
+
+pub fn open_url_in_browser(url: &str) {
+    if !is_safe_http_url(url) {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("/usr/bin/open").arg(url).spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = Command::new("xdg-open").arg(url).spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
+    }
+}
+
+pub fn open_path_in_system(path: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("/usr/bin/open").arg(path).spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = Command::new("xdg-open").arg(path).spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = Command::new("cmd").args(["/C", "start", "", path]).spawn();
+    }
+}
+
+pub fn reveal_in_finder(path: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("/usr/bin/open").args(["-R", path]).spawn();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(parent) = Path::new(path).parent() {
+            open_path_in_system(&parent.to_string_lossy());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_links_classifies_outputs_and_resolves_file_uris() {
+        let dir = std::env::temp_dir().join(format!("breso-art-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dir.join("src")).unwrap();
+        let file = dir.join("src/demo.rs");
+        fs::write(&file, "fn main() {}\n").unwrap();
+        let report = dir.join("report.md");
+        fs::write(&report, "# Report\n").unwrap();
+
+        let mut tracker = SessionArtifactTracker::default();
+        let sample = format!(
+            "\x1b[32mUpdated\x1b[0m src/demo.rs:12 and PR (https://github.com/breso/breso/pull/1) and doc https://my.feishu.cn/docx/abc123\r\n\
+             See also https://docs.rs/gpui and file://{}#L1-L5\r\n",
+            report.to_string_lossy()
+        );
+        let changed = tracker.ingest(sample.as_bytes(), &dir.to_string_lossy());
+        assert!(changed);
+
+        let snap = tracker.snapshot();
+        assert_eq!(snap.links.len(), 3);
+        let pr = snap
+            .links
+            .iter()
+            .find(|l| l.url.contains("/pull/1"))
+            .unwrap();
+        assert_eq!(pr.category, LinkCategory::Output);
+        let feishu = snap
+            .links
+            .iter()
+            .find(|l| l.host.contains("feishu.cn"))
+            .unwrap();
+        assert_eq!(feishu.category, LinkCategory::Output);
+        let docs = snap.links.iter().find(|l| l.host == "docs.rs").unwrap();
+        assert_eq!(docs.category, LinkCategory::Reference);
+
+        assert_eq!(snap.mentioned_files.len(), 2);
+        assert!(snap
+            .mentioned_files
+            .iter()
+            .any(|f| f.filename == "report.md"));
+        assert!(snap.mentioned_files.iter().any(|f| f.filename == "demo.rs"));
+
+        // Internal hook URLs must never pollute the user's links list
+        let hook_noise = b"http://127.0.0.1:45512/hook?sid=abc&state=working\n";
+        assert!(!tracker.ingest(hook_noise, &dir.to_string_lossy()));
+
+        // Hidden tool/IDE/cache/lock files must be filtered out as noise
+        assert!(is_noise_workspace_path(
+            ".qoder/repowiki/knowledge/zh/技术栈.md"
+        ));
+        assert!(is_noise_workspace_path(
+            ".helixharness/telemetry-v2/ledger.lock"
+        ));
+        assert!(is_noise_workspace_path(".pnpm-store/v11/index.db"));
+        assert!(is_noise_workspace_path("pnpm-lock.yaml"));
+        assert!(is_noise_workspace_path("draft/.presentation-decision.json"));
+        assert!(!is_noise_workspace_path("src/pages/HomePage.tsx"));
+        assert!(!is_noise_workspace_path("docs/架构设计.md"));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn lists_directory_sorted_and_ignores_build_artifacts() {
+        let dir = std::env::temp_dir().join(format!("breso-tree-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::create_dir_all(dir.join("target")).unwrap();
+        fs::create_dir_all(dir.join("node_modules")).unwrap();
+        fs::write(dir.join("README.md"), "# hi").unwrap();
+
+        let items = list_directory(&dir);
+        let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, vec!["src", "README.md"]);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn synthesizes_added_diff_for_new_file_and_detects_non_git_recent_files() {
+        let dir = std::env::temp_dir().join(format!("breso-diff-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let note = dir.join("design.md");
+        fs::write(&note, "# Title\nLine two\n").unwrap();
+
+        let act = read_workspace_file_activity(&dir.to_string_lossy(), 1);
+        assert!(!act.is_git_repo);
+        assert!(act.git_changes.is_empty());
+        assert_eq!(act.session_fs_files.len(), 1);
+        assert_eq!(act.recent_folder_files.len(), 1);
+
+        let diff = read_git_file_diff(
+            &dir.to_string_lossy(),
+            "design.md",
+            &note.to_string_lossy(),
+            ChangeKind::Added,
+        )
+        .expect("synthesizes added diff");
+        assert_eq!(diff.additions, 2);
+        assert_eq!(diff.deletions, 0);
+        assert!(diff
+            .lines
+            .iter()
+            .any(|l| l.kind == DiffLineKind::Added && l.text == "+# Title"));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+}
