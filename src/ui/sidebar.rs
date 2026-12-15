@@ -3,10 +3,10 @@ use crate::platform;
 use crate::remote_ssh;
 use crate::ui::icons::{icon, IconKind};
 use crate::ui::workspace::{
-    ActiveModal, BresoWorkspace, ContextMenuKind, DraggedProject, DraggedSession, SettingsTab,
+    BresoWorkspace, ContextMenuKind, DraggedProject, DraggedSession, SidebarFilterTab,
     IDLE_FOLD_THRESHOLD,
 };
-use crate::ui::{agent_badge_colors_with_accent, palette, ThemeChrome};
+use crate::ui::{living_agent_glyph, palette};
 use gpui::{
     div, prelude::*, px, AnyElement, Context, Focusable, FontWeight, IntoElement, MouseButton,
     MouseDownEvent, Window, WindowControlArea,
@@ -20,11 +20,18 @@ impl BresoWorkspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let lang = self.config.language;
+        let chrome = self.chrome();
         let compact = self.config.sidebar_density == "compact";
         let all_sessions = self.all_session_infos();
-        let active_count = all_sessions
+        let waiting_sessions: Vec<SessionInfo> = all_sessions
             .iter()
-            .filter(|s| s.status == SessionStatus::Running || s.status == SessionStatus::Attention)
+            .filter(|s| s.status == SessionStatus::Attention)
+            .cloned()
+            .collect();
+        let waiting_count = waiting_sessions.len();
+        let running_count = all_sessions
+            .iter()
+            .filter(|s| s.status == SessionStatus::Running)
             .count();
 
         let filter_q = self.sidebar_filter.trim().to_lowercase();
@@ -38,7 +45,7 @@ impl BresoWorkspace {
                 .push(s);
         }
 
-        // Top window header row: traffic-light clearance (macOS only) + Quick Switch + Collapse
+        // Top window header row: traffic-light clearance beside 48px Left Rail (48 + 30 = 78px on macOS)
         let header = div()
             .flex_shrink_0()
             .h(px(38.0))
@@ -47,13 +54,13 @@ impl BresoWorkspace {
             .items_center()
             .justify_between()
             .pl(if platform::IS_MACOS {
-                px(76.0)
+                px(30.0)
             } else {
-                px(10.0)
+                px(12.0)
             })
             .pr_2()
             .border_b_1()
-            .border_color(palette::border())
+            .border_color(chrome.border)
             .window_control_area(WindowControlArea::Drag)
             .on_mouse_down(MouseButton::Left, |ev: &MouseDownEvent, window, cx| {
                 if ev.click_count == 2 {
@@ -61,100 +68,129 @@ impl BresoWorkspace {
                     cx.stop_propagation();
                 }
             })
-            .child(div().flex_1())
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(header_icon_btn(
-                        IconKind::Search,
-                        cx.listener(|this, _, window, cx| {
-                            this.open_quick_switcher(window, cx);
-                            cx.stop_propagation();
-                        }),
-                    ))
-                    .child(header_icon_btn(
-                        IconKind::SidebarLeft,
-                        cx.listener(|this, _, _w, cx| {
-                            this.sidebar_open = false;
-                            cx.notify();
-                            cx.stop_propagation();
-                        }),
-                    )),
-            );
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(chrome.text_primary)
+                    .child("Breso"),
+            )
+            .child(div().flex().items_center().gap_1().child(header_icon_btn(
+                IconKind::SidebarLeft,
+                cx.listener(|this, _, _w, cx| {
+                    this.sidebar_open = false;
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            )));
 
-        // Single-row compact filter bar: search input + active-dot filter + fold idle
+        // OpenBot-inspired tactile toolbar: rounded pill search + high-contrast circular `+` button
+        // followed by crisp underline filter tabs: `All | Waiting (N) | Running (M)` + smart-fold
+        let target_pid_for_plus = self
+            .active_session_info()
+            .map(|s| s.project_id)
+            .or_else(|| self.config.projects.first().map(|p| p.id.clone()));
+        let cur_tab = self.sidebar_filter_tab;
         let toolbar = div()
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .gap_1p5()
-            .px_2()
-            .py_2()
+            .gap_2()
+            .px_2p5()
+            .pt_2p5()
+            .pb_1p5()
             .border_b_1()
-            .border_color(palette::border())
+            .border_color(chrome.border)
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .gap_1p5()
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
+                            .rounded(px(99.0))
+                            .bg(chrome.surface)
+                            .border_1()
+                            .border_color(chrome.border)
+                            .px_1()
                             .child(self.sidebar_filter_input.clone()),
                     )
                     .child(
-                        // Active-only filter toggle (green dot + count only when >0)
+                        // High-contrast circular `+` primary CTA (creates new task or adds first folder)
                         div()
-                            .h(px(24.0))
-                            .px_1p5()
-                            .rounded(px(5.0))
+                            .flex_shrink_0()
+                            .w(px(26.0))
+                            .h(px(26.0))
+                            .rounded(px(99.0))
+                            .bg(chrome.accent)
+                            .cursor_pointer()
                             .flex()
                             .items_center()
-                            .gap_1()
-                            .cursor_pointer()
-                            .bg(if self.active_only {
-                                palette::accent_soft()
-                            } else {
-                                gpui::rgba(0x00000000)
-                            })
-                            .border_1()
-                            .border_color(if self.active_only {
-                                palette::accent_border()
-                            } else {
-                                palette::border()
-                            })
-                            .hover(|s| s.bg(palette::surface_hover()))
+                            .justify_center()
+                            .hover(|s| s.opacity(0.88))
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, _, _w, cx| {
-                                    this.active_only = !this.active_only;
-                                    cx.notify();
+                                cx.listener(move |this, _, _w, cx| {
+                                    if let Some(ref pid) = target_pid_for_plus {
+                                        this.open_new_task_modal(pid, cx);
+                                    } else {
+                                        this.add_project_via_picker(cx);
+                                    }
                                     cx.stop_propagation();
                                 }),
                             )
-                            .child(div().w(px(6.5)).h(px(6.5)).rounded(px(99.0)).bg(
-                                if active_count > 0 || self.active_only {
-                                    palette::status_running()
-                                } else {
-                                    palette::status_idle()
-                                },
+                            .child(icon(IconKind::Plus, 13.5, chrome.accent_fg)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2p5()
+                            .child(sidebar_underline_tab(
+                                lang.t("All", "全部"),
+                                None,
+                                cur_tab == SidebarFilterTab::All,
+                                chrome.accent,
+                                chrome,
+                                cx.listener(|this, _, _w, cx| {
+                                    this.sidebar_filter_tab = SidebarFilterTab::All;
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
                             ))
-                            .when(active_count > 0, |d| {
-                                d.child(
-                                    div()
-                                        .text_size(px(10.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(if self.active_only {
-                                            palette::accent()
-                                        } else {
-                                            palette::text_secondary()
-                                        })
-                                        .child(format!("{active_count}")),
-                                )
-                            }),
+                            .child(sidebar_underline_tab(
+                                lang.t("Waiting", "待处理"),
+                                (waiting_count > 0).then_some(waiting_count),
+                                cur_tab == SidebarFilterTab::Waiting,
+                                palette::diff_amber(),
+                                chrome,
+                                cx.listener(|this, _, _w, cx| {
+                                    this.sidebar_filter_tab = SidebarFilterTab::Waiting;
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            ))
+                            .child(sidebar_underline_tab(
+                                lang.t("Running", "运行中"),
+                                (running_count > 0).then_some(running_count),
+                                cur_tab == SidebarFilterTab::Running,
+                                palette::status_running(),
+                                chrome,
+                                cx.listener(|this, _, _w, cx| {
+                                    this.sidebar_filter_tab = SidebarFilterTab::Running;
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            )),
                     )
                     .child(toolbar_icon_btn(
                         IconKind::FoldVertical,
@@ -258,6 +294,111 @@ impl BresoWorkspace {
                     cx.notify();
                 }
             }));
+
+        // OpenBot-inspired `Needs You` auto-pinned section at the top whenever agents are waiting
+        if !waiting_sessions.is_empty() && cur_tab != SidebarFilterTab::Running {
+            let mut needs_col = div()
+                .mb_1p5()
+                .p_1p5()
+                .rounded(px(8.0))
+                .bg(palette::diff_amber_soft())
+                .border_1()
+                .border_color(gpui::rgba(0xf59e0b44))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .px_1()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(palette::diff_amber())
+                                .child(lang.t("NEEDS YOU", "等你处理")),
+                        )
+                        .child(
+                            div()
+                                .px_1p5()
+                                .py(px(0.5))
+                                .rounded(px(99.0))
+                                .bg(palette::diff_amber())
+                                .text_size(px(8.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(gpui::rgba(0x140d03ff))
+                                .child(format!("{waiting_count}")),
+                        ),
+                );
+            for ws in &waiting_sessions {
+                let sid_jump = ws.id.clone();
+                let proj_label = self
+                    .config
+                    .projects
+                    .iter()
+                    .find(|p| p.id == ws.project_id)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_default();
+                let accent_hex = self
+                    .config
+                    .agents
+                    .iter()
+                    .find(|a| a.id == ws.agent_id)
+                    .and_then(|a| a.accent_color.as_deref());
+                needs_col = needs_col.child(
+                    div()
+                        .px_1p5()
+                        .py_1()
+                        .rounded(px(6.0))
+                        .bg(chrome.surface)
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .hover(|s| s.bg(chrome.surface_hover))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                this.select_session(&sid_jump, window, cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(living_agent_glyph(
+                            &ws.agent_id,
+                            accent_hex,
+                            ws.status.clone(),
+                            self.pulse_tick,
+                            22.0,
+                            false,
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .min_w_0()
+                                .flex_1()
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(chrome.text_primary)
+                                        .truncate()
+                                        .child(ws.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .text_color(chrome.text_muted)
+                                        .truncate()
+                                        .child(proj_label),
+                                ),
+                        ),
+                );
+            }
+            list = list.child(needs_col);
+        }
 
         let projects = self.config.projects.clone();
         let groups = self.config.project_groups.clone();
@@ -572,65 +713,9 @@ impl BresoWorkspace {
             );
         }
 
-        let theme = self.resolved_theme();
-        let chrome = ThemeChrome::from_theme(&theme);
-
-        // Dedicated Settings entry anchored cleanly at bottom of sidebar
-        let footer = div()
-            .flex_shrink_0()
-            .h(px(36.0))
-            .w_full()
-            .px_2()
-            .border_t_1()
-            .border_color(chrome.border)
-            .flex()
-            .items_center()
-            .child(
-                div()
-                    .w_full()
-                    .px_2()
-                    .py_1()
-                    .rounded(px(6.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(palette::surface_hover()))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _w, cx| {
-                            this.open_context_menu = None;
-                            this.modal = ActiveModal::Settings {
-                                tab: SettingsTab::Appearance,
-                            };
-                            cx.notify();
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(icon(IconKind::Sliders, 13.5, palette::link_blue()))
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(palette::text_secondary())
-                                    .child(lang.t("Settings", "设置")),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(palette::text_muted())
-                            .child(format!("{},", platform::secondary_shortcut_prefix())),
-                    ),
-            );
-
         div()
             .flex_shrink_0()
-            .w(px(264.0))
+            .w(px(262.0))
             .h_full()
             .flex()
             .flex_col()
@@ -642,7 +727,6 @@ impl BresoWorkspace {
             .child(toolbar)
             .child(projects_bar)
             .child(list)
-            .child(footer)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -673,9 +757,11 @@ impl BresoWorkspace {
         let filtered_sessions: Vec<SessionInfo> = project_sessions
             .into_iter()
             .filter(|s| {
-                let status_ok = !self.active_only
-                    || s.status == SessionStatus::Running
-                    || s.status == SessionStatus::Attention;
+                let status_ok = match self.sidebar_filter_tab {
+                    SidebarFilterTab::All => true,
+                    SidebarFilterTab::Waiting => s.status == SessionStatus::Attention,
+                    SidebarFilterTab::Running => s.status == SessionStatus::Running,
+                };
                 let text_ok = filter_q.is_empty()
                     || proj_matches
                     || s.title.to_lowercase().contains(filter_q)
@@ -687,7 +773,7 @@ impl BresoWorkspace {
         if !filter_q.is_empty() && !proj_matches && filtered_sessions.is_empty() {
             return None;
         }
-        if self.active_only && filtered_sessions.is_empty() {
+        if self.sidebar_filter_tab != SidebarFilterTab::All && filtered_sessions.is_empty() {
             return None;
         }
 
@@ -1069,15 +1155,9 @@ impl BresoWorkspace {
         compact: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let chrome = self.chrome();
         let is_active = self.active_session_id.as_deref() == Some(s.id.as_str());
         let is_renaming = self.renaming_session_id.as_deref() == Some(s.id.as_str());
-
-        let dot_color = match s.status {
-            SessionStatus::Running => palette::status_running(),
-            SessionStatus::Attention => palette::status_attention(),
-            SessionStatus::Starting => palette::status_warn(),
-            _ => palette::status_idle(),
-        };
 
         let sid_select = s.id.clone();
         let sid_menu = s.id.clone();
@@ -1093,16 +1173,11 @@ impl BresoWorkspace {
             source_index: sess_idx,
         };
 
-        let row_py = if compact { px(4.0) } else { px(6.0) };
+        let row_py = if compact { px(4.0) } else { px(5.5) };
+        let glyph_size = if compact { 20.0 } else { 24.0 };
 
         let agent_preset = self.config.agents.iter().find(|a| a.id == s.agent_id);
-        let (badge_fg, badge_bg) = agent_badge_colors_with_accent(
-            &s.agent_id,
-            agent_preset.and_then(|a| a.accent_color.as_deref()),
-        );
-        let badge_label = agent_preset
-            .map(|a| a.display_badge())
-            .unwrap_or_else(|| short_agent_badge(&s.agent_id).to_string());
+        let accent_hex = agent_preset.and_then(|a| a.accent_color.as_deref());
         let mut row = div()
             .id(gpui::SharedString::from(format!("sess-row-{}", s.id)))
             .relative()
@@ -1114,18 +1189,18 @@ impl BresoWorkspace {
             .pl(px(6.0))
             .pr_1p5()
             .py(row_py)
-            .rounded(px(5.0))
+            .rounded(px(7.0))
             .cursor_pointer()
             .bg(if is_active {
-                palette::surface_active()
+                chrome.surface_active
             } else {
                 gpui::rgba(0x00000000)
             })
             .hover(|st| {
                 st.bg(if is_active {
-                    palette::surface_active()
+                    chrome.surface_active
                 } else {
-                    palette::surface_hover()
+                    chrome.surface_hover
                 })
             })
             .when(!is_renaming, |d| {
@@ -1179,17 +1254,17 @@ impl BresoWorkspace {
                 }))
             });
 
-        // Active cyan accent bar on left edge
+        // Active accent bar on left edge
         if is_active {
             row = row.child(
                 div()
                     .absolute()
                     .left(px(0.0))
-                    .top(px(4.0))
-                    .bottom(px(4.0))
+                    .top(px(5.0))
+                    .bottom(px(5.0))
                     .w(px(2.5))
-                    .rounded(px(2.0))
-                    .bg(palette::accent()),
+                    .rounded(px(99.0))
+                    .bg(chrome.accent),
             );
         }
 
@@ -1201,31 +1276,31 @@ impl BresoWorkspace {
                     div()
                         .flex()
                         .items_center()
-                        .gap_1p5()
+                        .gap_2()
                         .min_w_0()
                         .flex_1()
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .w(px(6.5))
-                                .h(px(6.5))
-                                .rounded(px(99.0))
-                                .bg(dot_color),
-                        )
+                        .child(living_agent_glyph(
+                            &s.agent_id,
+                            accent_hex,
+                            s.status.clone(),
+                            self.pulse_tick,
+                            glyph_size,
+                            is_active,
+                        ))
                         .child(
                             div()
                                 .text_size(px(11.5))
                                 .font_weight(if is_active {
-                                    FontWeight::MEDIUM
+                                    FontWeight::SEMIBOLD
                                 } else {
                                     FontWeight::NORMAL
                                 })
                                 .text_color(if is_active {
-                                    palette::text_primary()
+                                    chrome.text_primary
                                 } else if s.is_live {
-                                    palette::text_secondary()
+                                    chrome.text_secondary
                                 } else {
-                                    palette::text_muted()
+                                    chrome.text_muted
                                 })
                                 .truncate()
                                 .child(s.title.clone()),
@@ -1252,22 +1327,11 @@ impl BresoWorkspace {
                         })
                         .child(
                             div()
-                                .px_1p5()
-                                .py(px(1.0))
-                                .rounded(px(4.0))
-                                .bg(badge_bg)
-                                .text_size(px(9.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(badge_fg)
-                                .child(badge_label),
-                        )
-                        .child(
-                            div()
                                 .px_1()
                                 .rounded(px(4.0))
                                 .text_size(px(10.5))
-                                .text_color(palette::text_muted())
-                                .hover(|st| st.bg(palette::surface_active()))
+                                .text_color(chrome.text_muted)
+                                .hover(|st| st.bg(chrome.surface_hover))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
@@ -1788,17 +1852,58 @@ pub(crate) fn compute_clamped_menu_origin(
     (left, top)
 }
 
-fn short_agent_badge(agent_id: &str) -> &'static str {
-    match agent_id {
-        "claude" => "claude",
-        "codex" => "codex",
-        "gemini" => "gemini",
-        "agy" => "agy",
-        "opencode" => "opencode",
-        "aider" => "aider",
-        "shell" => "zsh",
-        _ => "cli",
-    }
+fn sidebar_underline_tab(
+    label: &'static str,
+    count: Option<usize>,
+    active: bool,
+    accent: gpui::Rgba,
+    chrome: crate::ui::ThemeChrome,
+    on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .pb(px(4.0))
+        .border_b_2()
+        .border_color(if active {
+            accent
+        } else {
+            gpui::rgba(0x00000000)
+        })
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .gap_1()
+        .on_mouse_down(MouseButton::Left, on_click)
+        .child(
+            div()
+                .text_size(px(11.0))
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if active {
+                    chrome.text_primary
+                } else {
+                    chrome.text_muted
+                })
+                .child(label),
+        )
+        .when_some(count, |d, n| {
+            d.child(
+                div()
+                    .px_1()
+                    .rounded(px(99.0))
+                    .bg(if active {
+                        chrome.accent_soft
+                    } else {
+                        chrome.surface
+                    })
+                    .text_size(px(9.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if active { accent } else { chrome.text_muted })
+                    .child(format!("{n}")),
+            )
+        })
 }
 
 #[cfg(test)]

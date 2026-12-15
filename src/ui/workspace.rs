@@ -14,14 +14,14 @@ use crate::ipc_server::{
 };
 use crate::iterm_profile::{load_iterm2_default_visual_profile, ItermVisualProfile};
 use crate::models::{
-    AgentHookKind, AgentPreset, AppConfig, DetectedAgent, DetectedEnvironment,
+    AgentHookKind, AgentPreset, AppConfig, AppSkin, DetectedAgent, DetectedEnvironment,
     ExternalTerminalKind, LaunchMode, PersistedTask, Project, ProjectGroup, ProxyMode,
     ProxyProbeResult, ProxyProfile, SessionInfo, SessionStatus, UiLanguage, WorkspaceTarget,
 };
 use crate::notifications;
 use crate::platform;
 use crate::proxy_router::{resolve_route_policy, ProxyRouterManager, RoutePolicy};
-use crate::pty_shell::has_agy_cached_conversation;
+use crate::pty_shell::{probe_agent_folder_history, FolderHistoryState};
 use crate::remote_ssh::{self, SshConfigHost};
 use crate::session_manager::{LiveTerminalSession, SessionManager, SpawnSessionRequest};
 use crate::task_store;
@@ -57,6 +57,27 @@ pub enum SettingsTab {
     Proxy,
     ExternalTerminal,
     Shortcuts,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspaceViewMode {
+    Terminal,
+    MissionControl,
+    WaitingInbox,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MissionFilter {
+    Active,
+    Waiting,
+    All,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SidebarFilterTab {
+    All,
+    Waiting,
+    Running,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,7 +126,7 @@ pub enum ActiveModal {
     NewTask {
         project_id: String,
         launch_mode: LaunchMode,
-        agy_has_folder_history: bool,
+        folder_history: HashMap<String, FolderHistoryState>,
         is_git_repo: bool,
         use_worktree: bool,
     },
@@ -193,11 +214,16 @@ pub struct BresoWorkspace {
     pub window_is_active: bool,
     pub notified_attention_sessions: HashSet<String>,
 
+    // Left Icon Rail & View Mode
+    pub view_mode: WorkspaceViewMode,
+    pub mission_filter: MissionFilter,
+    pub pulse_tick: u8,
+
     // Sidebar state
     pub sidebar_open: bool,
     pub sidebar_filter_input: Entity<TextInput>,
     pub sidebar_filter: String,
-    pub active_only: bool,
+    pub sidebar_filter_tab: SidebarFilterTab,
     pub expanded_idle_projects: HashSet<String>,
     pub renaming_session_id: Option<String>,
     pub rename_input: Entity<TextInput>,
@@ -665,6 +691,16 @@ impl BresoWorkspace {
                     this.check_and_send_attention_notifications(cx);
                     dirty = true;
                 }
+                // Tick living glyph equalizer ONLY when at least one session is actively Running (0% idle CPU)
+                if this
+                    .sessions
+                    .list_infos()
+                    .values()
+                    .any(|i| i.status == SessionStatus::Running)
+                {
+                    this.pulse_tick = this.pulse_tick.wrapping_add(1);
+                    dirty = true;
+                }
                 if !exited_ids.is_empty() {
                     let pm = Arc::clone(&this.proxy_manager);
                     this.runtime.spawn(async move {
@@ -939,10 +975,13 @@ impl BresoWorkspace {
             root_focus: cx.focus_handle(),
             window_is_active: true,
             notified_attention_sessions: HashSet::new(),
+            view_mode: WorkspaceViewMode::Terminal,
+            mission_filter: MissionFilter::Active,
+            pulse_tick: 0,
             sidebar_open: true,
             sidebar_filter_input,
             sidebar_filter: String::new(),
-            active_only: false,
+            sidebar_filter_tab: SidebarFilterTab::All,
             expanded_idle_projects: HashSet::new(),
             renaming_session_id: None,
             rename_input,
@@ -1249,6 +1288,7 @@ impl BresoWorkspace {
         self.open_context_menu = None;
         self.proxy_menu_open = false;
         self.external_menu_open = false;
+        self.view_mode = WorkspaceViewMode::Terminal;
         self.active_session_id = Some(session_id.to_string());
         self.sessions.clear_attention(session_id);
         self.notified_attention_sessions.remove(session_id);
@@ -1723,9 +1763,17 @@ impl BresoWorkspace {
             .iter()
             .find(|p| p.id == project_id)
             .cloned();
-        let agy_has_folder_history = proj_opt
-            .as_ref()
-            .is_some_and(|p| !p.target.is_ssh() && has_agy_cached_conversation(&p.path));
+        let mut folder_history = HashMap::new();
+        if let Some(ref proj) = proj_opt {
+            if !proj.target.is_ssh() {
+                for agent in &self.config.agents {
+                    let st = probe_agent_folder_history(&agent.id, &proj.path);
+                    if st != FolderHistoryState::Unknown {
+                        folder_history.insert(agent.id.clone(), st);
+                    }
+                }
+            }
+        }
         let is_git_repo = proj_opt.as_ref().is_some_and(|p| {
             !p.target.is_ssh() && git_worktree::is_git_repo(std::path::Path::new(&p.path))
         });
@@ -1735,7 +1783,7 @@ impl BresoWorkspace {
         self.modal = ActiveModal::NewTask {
             project_id: project_id.to_string(),
             launch_mode: LaunchMode::ContinueLast,
-            agy_has_folder_history,
+            folder_history,
             is_git_repo,
             use_worktree,
         };
@@ -1931,18 +1979,24 @@ impl BresoWorkspace {
             LaunchMode::ContinueLast => {
                 if agent.resume_args.is_empty() || worktree_path.is_some() {
                     None
-                } else if agent.id == "agy" {
-                    // Unified folder-scoped rule: for local projects, only pass `agy --continue` when
-                    // THIS exact folder has a cached conversation (and no sibling tab already holds it).
-                    // For SSH projects, let the remote host's `agy` handle `--continue`.
-                    if !has_sibling_live_agy
-                        && (project.target.is_ssh() || has_agy_cached_conversation(&effective_cwd))
-                    {
-                        Some(agent.resume_args.clone())
-                    } else {
-                        None
+                } else if !project.target.is_ssh() {
+                    // Unified folder-scoped rule across ALL agents:
+                    // - If verified NoHistory for this exact folder (Claude, agy, Gemini): launch fresh directly
+                    // - For agy, also avoid grabbing the same cached conversation across two live sibling tabs
+                    // - If HasHistory or Unknown (Codex, OpenCode, custom): pass resume_args (backed by 25s fallback)
+                    match probe_agent_folder_history(&agent.id, &effective_cwd) {
+                        FolderHistoryState::NoHistory => None,
+                        FolderHistoryState::HasHistory => {
+                            if agent.id == "agy" && has_sibling_live_agy {
+                                None
+                            } else {
+                                Some(agent.resume_args.clone())
+                            }
+                        }
+                        FolderHistoryState::Unknown => Some(agent.resume_args.clone()),
                     }
                 } else {
+                    // Remote SSH projects delegate resume checking to the remote host + 25s fallback wrapper
                     Some(agent.resume_args.clone())
                 }
             }
@@ -1998,6 +2052,7 @@ impl BresoWorkspace {
                 }
 
                 self.active_session_id = Some(session_id.clone());
+                self.view_mode = WorkspaceViewMode::Terminal;
                 self.modal = ActiveModal::None;
                 self.terminal_view
                     .update(cx, |tv, cx| tv.set_session(Some(sess), cx));
@@ -2096,20 +2151,28 @@ impl BresoWorkspace {
                 .unwrap_or_else(|| info.cwd.clone())
         };
 
-        // Unified folder-scoped rule for `agy`: only pass `--continue` when THIS exact folder has a
-        // cached conversation and no other live `agy` tab in this project already holds it.
-        // For remote SSH projects, let the remote host's own `agy` handle `--continue`.
-        let agy_can_continue = agent.id != "agy"
-            || target.is_ssh()
-            || (has_agy_cached_conversation(&target_cwd)
-                && !self.sessions.list_infos().values().any(|other| {
-                    other.id != session_id
-                        && other.project_id == info.project_id
-                        && other.agent_id == "agy"
-                        && other.is_live
-                }));
+        // Unified folder-scoped rule across ALL agents on resume:
+        // never pass `--continue`/`--resume latest` when this local folder has verified NoHistory
+        // (or when a sibling live `agy` tab already holds that folder's conversation).
+        let can_continue = if target.is_ssh() {
+            true
+        } else {
+            match probe_agent_folder_history(&agent.id, &target_cwd) {
+                FolderHistoryState::NoHistory => false,
+                FolderHistoryState::HasHistory => {
+                    agent.id != "agy"
+                        || !self.sessions.list_infos().values().any(|other| {
+                            other.id != session_id
+                                && other.project_id == info.project_id
+                                && other.agent_id == "agy"
+                                && other.is_live
+                        })
+                }
+                FolderHistoryState::Unknown => true,
+            }
+        };
 
-        let override_args = if fresh_restart || agent.resume_args.is_empty() || !agy_can_continue {
+        let override_args = if fresh_restart || agent.resume_args.is_empty() || !can_continue {
             if fresh_restart {
                 task_store::remove_snapshot(session_id);
             }
@@ -2682,6 +2745,16 @@ impl BresoWorkspace {
 
     pub fn resolved_theme(&self) -> TerminalTheme {
         themes::resolve_theme(&self.config.terminal_theme, self.iterm_profile.as_ref())
+    }
+
+    pub fn chrome(&self) -> ThemeChrome {
+        ThemeChrome::from_skin(self.config.app_skin, &self.resolved_theme())
+    }
+
+    pub fn set_app_skin(&mut self, skin: AppSkin, cx: &mut Context<Self>) {
+        self.config.app_skin = skin;
+        self.save_config_now(cx);
+        cx.notify();
     }
 
     pub fn effective_font_size(&self) -> f32 {
@@ -4527,6 +4600,17 @@ impl BresoWorkspace {
             && !ks.modifiers.platform
             && matches!(key, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9");
 
+        // Escape returns from Mission Control / Waiting Inbox back to Terminal
+        if matches!(self.modal, ActiveModal::None)
+            && self.view_mode != WorkspaceViewMode::Terminal
+            && key == "escape"
+        {
+            self.view_mode = WorkspaceViewMode::Terminal;
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+
         if !mac_cmd && !non_mac_ws && !non_mac_settings && !non_mac_alt_digit {
             return;
         }
@@ -4556,6 +4640,18 @@ impl BresoWorkspace {
                     self.select_session(&sid, window, cx);
                 }
             }
+            cx.stop_propagation();
+            return;
+        }
+
+        // Cmd+Shift+M (macOS) / Ctrl+Shift+M (Windows/Linux): Toggle Mission Control Bento Grid
+        if key == "m" && ks.modifiers.shift {
+            self.view_mode = if self.view_mode == WorkspaceViewMode::MissionControl {
+                WorkspaceViewMode::Terminal
+            } else {
+                WorkspaceViewMode::MissionControl
+            };
+            cx.notify();
             cx.stop_propagation();
             return;
         }
@@ -4668,15 +4764,14 @@ impl Render for BresoWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.window_is_active = window.is_window_active();
         let lang = self.config.language;
-        let theme = self.resolved_theme();
-        let chrome = ThemeChrome::from_theme(&theme);
+        let chrome = self.chrome();
         let mut root = div()
             .relative()
             .flex()
             .flex_row()
             .size_full()
             .bg(chrome.app_bg)
-            .text_color(palette::text_primary())
+            .text_color(chrome.text_primary)
             .track_focus(&self.root_focus)
             .on_action(cx.listener(|this, _: &OpenSettings, _w, cx| {
                 this.open_context_menu = None;
@@ -4745,11 +4840,14 @@ impl Render for BresoWorkspace {
                 }),
             );
 
+        // Far-left 48px Icon Rail (Workspace / Mission Control / Waiting Inbox / Utilities)
+        root = root.child(self.render_left_rail(chrome, cx));
+
         if self.sidebar_open {
             root = root.child(self.render_sidebar(window, cx));
         }
 
-        // Main center workspace pane (Topbar + Native Metal TerminalView + optional Companion Shell split)
+        // Main center workspace pane (Topbar + Terminal / Mission Control Bento / Welcome Bento + per-Task Companion Shell)
         let mut center_col = div()
             .flex_1()
             .flex()
@@ -4757,18 +4855,33 @@ impl Render for BresoWorkspace {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
-            .child(self.render_topbar(window, cx))
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .min_h_0()
-                    .overflow_hidden()
-                    .child(self.terminal_view.clone()),
-            );
+            .child(self.render_topbar(window, cx));
 
-        if self.is_active_companion_open() {
+        match self.view_mode {
+            WorkspaceViewMode::MissionControl => {
+                center_col = center_col.child(self.render_mission_control(false, chrome, cx));
+            }
+            WorkspaceViewMode::WaitingInbox => {
+                center_col = center_col.child(self.render_mission_control(true, chrome, cx));
+            }
+            WorkspaceViewMode::Terminal => {
+                if self.active_session_id.is_some() {
+                    center_col = center_col.child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .child(self.terminal_view.clone()),
+                    );
+                } else {
+                    center_col = center_col.child(self.render_welcome_bento(chrome, cx));
+                }
+            }
+        }
+
+        if self.view_mode == WorkspaceViewMode::Terminal && self.is_active_companion_open() {
             let active_info = self.active_session_info();
             let comp_loc = active_info
                 .as_ref()
@@ -4917,29 +5030,58 @@ impl Render for BresoWorkspace {
             root = root.child(self.render_right_panel(window, cx));
         }
 
-        // Toast notification (bottom-right)
+        // Sleek bottom-center floating pill Toast (click to dismiss)
         if let Some((ref msg, is_err, _)) = self.toast {
+            let dot = if is_err {
+                palette::status_danger()
+            } else {
+                chrome.accent
+            };
             let border = if is_err {
                 palette::status_danger()
             } else {
-                palette::accent_border()
+                chrome.border_strong
             };
             root = root.child(
                 div()
                     .absolute()
-                    .bottom(px(16.0))
-                    .right(px(16.0))
-                    .max_w(px(380.0))
-                    .px_3()
-                    .py_2()
-                    .rounded(px(8.0))
-                    .bg(palette::modal_bg())
-                    .border_1()
-                    .border_color(border)
-                    .shadow_lg()
-                    .text_size(px(12.0))
-                    .text_color(palette::text_primary())
-                    .child(msg.clone()),
+                    .bottom(px(18.0))
+                    .left(px(0.0))
+                    .right(px(0.0))
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .max_w(px(460.0))
+                            .px_3p5()
+                            .py(px(7.0))
+                            .rounded(px(99.0))
+                            .bg(chrome.surface_raised)
+                            .border_1()
+                            .border_color(border)
+                            .shadow_lg()
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _w, cx| {
+                                    this.toast = None;
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(div().w(px(7.0)).h(px(7.0)).rounded(px(99.0)).bg(dot))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(chrome.text_primary)
+                                    .truncate()
+                                    .child(msg.clone()),
+                            ),
+                    ),
             );
         }
 

@@ -1,4 +1,5 @@
 pub mod icons;
+pub mod mission_control;
 pub mod modals;
 pub mod right_panel;
 pub mod sidebar;
@@ -7,35 +8,261 @@ pub mod text_input;
 pub mod topbar;
 pub mod workspace;
 
-use crate::themes::{self, TerminalTheme};
-use gpui::{div, prelude::*, px, rgba, IntoElement, MouseButton, Rgba, WindowControlArea};
+use crate::models::{AppSkin, SessionStatus};
+use crate::themes::TerminalTheme;
+use gpui::{
+    div, prelude::*, px, rgba, FontWeight, IntoElement, MouseButton, Rgba, WindowControlArea,
+};
 
-/// Theme-aware chrome colors so sidebar/topbar/modals harmonize with any selected iTerm2 theme.
+/// Full semantic chrome palette derived from `AppSkin` so Left Rail, Sidebar, Topbar,
+/// Mission Control Bento Grid, Welcome Canvas, and Right Panel share a tactile, harmonious visual identity.
 #[derive(Clone, Copy)]
 pub struct ThemeChrome {
+    pub rail_bg: Rgba,
     pub app_bg: Rgba,
     pub sidebar_bg: Rgba,
     pub topbar_bg: Rgba,
     pub surface: Rgba,
+    pub surface_raised: Rgba,
+    pub surface_hover: Rgba,
+    pub surface_active: Rgba,
     pub border: Rgba,
+    pub border_strong: Rgba,
+    pub text_primary: Rgba,
+    pub text_secondary: Rgba,
+    pub text_muted: Rgba,
     pub accent: Rgba,
+    pub accent_fg: Rgba,
     pub accent_soft: Rgba,
     pub accent_border: Rgba,
+    pub is_light: bool,
 }
 
 impl ThemeChrome {
-    pub fn from_theme(t: &TerminalTheme) -> Self {
-        Self {
-            app_bg: themes::rgb_to_rgba(t.chrome_bg),
-            sidebar_bg: themes::rgb_to_rgba(t.sidebar_bg),
-            topbar_bg: themes::rgb_to_rgba(t.chrome_bg),
-            surface: themes::rgb_to_rgba(t.surface),
-            border: themes::rgb_to_rgba(t.border),
-            accent: themes::rgb_to_rgba(t.accent),
-            accent_soft: themes::rgb_with_alpha(t.accent, 0.14),
-            accent_border: themes::rgb_with_alpha(t.accent, 0.45),
+    pub fn from_skin(skin: AppSkin, _t: &TerminalTheme) -> Self {
+        match skin {
+            // Default: Precision Hardware Carbon + Breso Emerald (echoes the `>_` logo)
+            AppSkin::Carbon => Self {
+                rail_bg: rgba(0x090b0fff),
+                app_bg: rgba(0x0c0e13ff),
+                sidebar_bg: rgba(0x101319ff),
+                topbar_bg: rgba(0x0d1016ff),
+                surface: rgba(0x171b24ff),
+                surface_raised: rgba(0x1d232eff),
+                surface_hover: rgba(0x222936ff),
+                surface_active: rgba(0x222c38ff),
+                border: rgba(0xffffff14),
+                border_strong: rgba(0xffffff26),
+                text_primary: rgba(0xedf2f7ff),
+                text_secondary: rgba(0x9aa7b8ff),
+                text_muted: rgba(0x667487ff),
+                accent: rgba(0x22c55eff),
+                accent_fg: rgba(0x08130cff),
+                accent_soft: rgba(0x22c55e22),
+                accent_border: rgba(0x22c55e66),
+                is_light: false,
+            },
+            // OpenBot-inspired Warm Tactile Charcoal + Amber
+            AppSkin::WarmObsidian => Self {
+                rail_bg: rgba(0x11100fff),
+                app_bg: rgba(0x161412ff),
+                sidebar_bg: rgba(0x1a1816ff),
+                topbar_bg: rgba(0x171513ff),
+                surface: rgba(0x23201dff),
+                surface_raised: rgba(0x2b2723ff),
+                surface_hover: rgba(0x322d28ff),
+                surface_active: rgba(0x383129ff),
+                border: rgba(0xfff4e616),
+                border_strong: rgba(0xfff4e629),
+                text_primary: rgba(0xf5efe6ff),
+                text_secondary: rgba(0xb4a89aff),
+                text_muted: rgba(0x7c7267ff),
+                accent: rgba(0xf59e0bff),
+                accent_fg: rgba(0x1c1304ff),
+                accent_soft: rgba(0xf59e0b24),
+                accent_border: rgba(0xf59e0b66),
+                is_light: false,
+            },
+            // Deep Indigo Studio + Electric Violet
+            AppSkin::VibrantStudio => Self {
+                rail_bg: rgba(0x0c0e17ff),
+                app_bg: rgba(0x10131fff),
+                sidebar_bg: rgba(0x141827ff),
+                topbar_bg: rgba(0x111422ff),
+                surface: rgba(0x1b2034ff),
+                surface_raised: rgba(0x222842ff),
+                surface_hover: rgba(0x28304eff),
+                surface_active: rgba(0x2e3659ff),
+                border: rgba(0xc4d0ff18),
+                border_strong: rgba(0xc4d0ff2e),
+                text_primary: rgba(0xeef1ffff),
+                text_secondary: rgba(0xa1accbff),
+                text_muted: rgba(0x6b7699ff),
+                accent: rgba(0xa78bfaff),
+                accent_fg: rgba(0x110b22ff),
+                accent_soft: rgba(0xa78bfa28),
+                accent_border: rgba(0xa78bfa70),
+                is_light: false,
+            },
+            // Crisp Swiss Daylight Ivory + Deep Ink
+            AppSkin::SwissPaper => Self {
+                rail_bg: rgba(0xe9e6deff),
+                app_bg: rgba(0xf7f6f2ff),
+                sidebar_bg: rgba(0xf1efe9ff),
+                topbar_bg: rgba(0xf4f2ecff),
+                surface: rgba(0xffffffff),
+                surface_raised: rgba(0xfaf9f6ff),
+                surface_hover: rgba(0xe6e3daff),
+                surface_active: rgba(0xdfdaceff),
+                border: rgba(0x14171c1c),
+                border_strong: rgba(0x14171c36),
+                text_primary: rgba(0x14171cff),
+                text_secondary: rgba(0x4b5563ff),
+                text_muted: rgba(0x76808eff),
+                accent: rgba(0x0f766eff),
+                accent_fg: rgba(0xffffffff),
+                accent_soft: rgba(0x0f766e1a),
+                accent_border: rgba(0x0f766e59),
+                is_light: true,
+            },
         }
     }
+}
+
+/// Renders Breso's signature **Living Agent Glyph**:
+/// a tactile rounded-square hardware badge with a crisp GPU geometric totem,
+/// kinetic 3-bar pulse equalizer when `Running`, and vivid corner indicator when `Attention`.
+pub fn living_agent_glyph(
+    agent_id: &str,
+    accent_hex: Option<&str>,
+    status: SessionStatus,
+    pulse_tick: u8,
+    size_px: f32,
+    is_active: bool,
+) -> impl IntoElement {
+    let (fg, soft_bg) = agent_badge_colors_with_accent(agent_id, accent_hex);
+    let is_running = status == SessionStatus::Running;
+    let is_attention = status == SessionStatus::Attention;
+    let is_starting = status == SessionStatus::Starting;
+
+    let border_col = if is_attention {
+        palette::diff_amber()
+    } else if is_running {
+        fg
+    } else if is_active {
+        rgba(
+            ((fg.r * 255.0) as u32) << 24
+                | ((fg.g * 255.0) as u32) << 16
+                | ((fg.b * 255.0) as u32) << 8
+                | 0x88,
+        )
+    } else {
+        rgba(0xffffff16)
+    };
+
+    let totem_size = (size_px * 0.56).clamp(11.0, 18.0);
+    let radius = (size_px * 0.28).clamp(5.0, 9.0);
+
+    // 3-bar kinetic equalizer heights driven by `pulse_tick` (only animates when Running!)
+    let phase = (pulse_tick % 6) as usize;
+    let bar_heights: [f32; 3] = match phase {
+        0 => [3.0, 6.5, 4.0],
+        1 => [5.5, 4.0, 7.0],
+        2 => [7.0, 5.5, 3.0],
+        3 => [4.0, 7.0, 5.5],
+        4 => [3.0, 4.5, 6.5],
+        _ => [6.0, 3.0, 4.5],
+    };
+
+    div()
+        .relative()
+        .flex_shrink_0()
+        .w(px(size_px))
+        .h(px(size_px))
+        .rounded(px(radius))
+        .bg(soft_bg)
+        .border_1()
+        .border_color(border_col)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(icons::agent_totem(agent_id, totem_size, fg))
+        // Running: live 3-bar kinetic pulse strip at bottom-right
+        .when(is_running, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .right(px(-2.0))
+                    .bottom(px(-2.0))
+                    .px(px(2.0))
+                    .py(px(1.5))
+                    .rounded(px(4.0))
+                    .bg(rgba(0x0b0e13ee))
+                    .border_1()
+                    .border_color(palette::status_running())
+                    .flex()
+                    .items_end()
+                    .gap(px(1.0))
+                    .child(
+                        div()
+                            .w(px(1.6))
+                            .h(px(bar_heights[0]))
+                            .rounded(px(1.0))
+                            .bg(palette::status_running()),
+                    )
+                    .child(
+                        div()
+                            .w(px(1.6))
+                            .h(px(bar_heights[1]))
+                            .rounded(px(1.0))
+                            .bg(palette::status_running()),
+                    )
+                    .child(
+                        div()
+                            .w(px(1.6))
+                            .h(px(bar_heights[2]))
+                            .rounded(px(1.0))
+                            .bg(palette::status_running()),
+                    ),
+            )
+        })
+        // Attention: vivid amber corner pill (`!`) for instant visual pop
+        .when(is_attention, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .right(px(-3.0))
+                    .bottom(px(-3.0))
+                    .w(px(11.0))
+                    .h(px(11.0))
+                    .rounded(px(99.0))
+                    .bg(palette::diff_amber())
+                    .border_1()
+                    .border_color(rgba(0x0b0e13ff))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(7.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgba(0x140d03ff))
+                    .child("!"),
+            )
+        })
+        // Starting: warm pulsing amber dot
+        .when(is_starting, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .right(px(-2.0))
+                    .bottom(px(-2.0))
+                    .w(px(7.0))
+                    .h(px(7.0))
+                    .rounded(px(99.0))
+                    .bg(palette::status_warn())
+                    .border_1()
+                    .border_color(rgba(0x0b0e13ff)),
+            )
+        })
 }
 
 /// Shared neutral/status tokens for Breso's native GPUI chrome.
@@ -43,52 +270,52 @@ pub mod palette {
     use super::*;
 
     pub fn app_bg() -> Rgba {
-        rgba(0x0c0e12ff)
+        rgba(0x0c0e13ff)
     }
     pub fn surface() -> Rgba {
-        rgba(0x1b2029ff)
+        rgba(0x171b24ff)
     }
     pub fn surface_hover() -> Rgba {
-        rgba(0x252c39ff)
+        rgba(0x222936ff)
     }
     pub fn surface_active() -> Rgba {
-        rgba(0x2a3548ff)
+        rgba(0x253042ff)
     }
     pub fn modal_bg() -> Rgba {
-        rgba(0x161a22ff)
+        rgba(0x151922ff)
     }
     pub fn modal_backdrop() -> Rgba {
         rgba(0x05070bcc)
     }
     pub fn border() -> Rgba {
-        rgba(0x262d3aff)
+        rgba(0xffffff16)
     }
     pub fn border_strong() -> Rgba {
-        rgba(0x364257ff)
+        rgba(0xffffff2a)
     }
     pub fn text_primary() -> Rgba {
-        rgba(0xe8edf4ff)
+        rgba(0xedf2f7ff)
     }
     pub fn text_secondary() -> Rgba {
-        rgba(0x9aa8baff)
+        rgba(0x9aa7b8ff)
     }
     pub fn text_muted() -> Rgba {
-        rgba(0x667488ff)
+        rgba(0x667487ff)
     }
     pub fn accent() -> Rgba {
-        rgba(0x3b82f6ff)
+        rgba(0x22c55eff)
     }
     pub fn accent_soft() -> Rgba {
-        rgba(0x3b82f624)
+        rgba(0x22c55e24)
     }
     pub fn accent_border() -> Rgba {
-        rgba(0x3b82f678)
+        rgba(0x22c55e6e)
     }
     pub fn status_running() -> Rgba {
         rgba(0x22c55eff)
     }
     pub fn status_attention() -> Rgba {
-        rgba(0x3b82f6ff)
+        rgba(0xf59e0bff)
     }
     pub fn status_idle() -> Rgba {
         rgba(0x5c6778ff)
@@ -131,13 +358,14 @@ pub mod palette {
 /// Distinct semantic brand colors for each CLI coding agent `(fg, soft_bg)`.
 pub fn agent_badge_colors(agent_id: &str) -> (Rgba, Rgba) {
     match agent_id {
-        "claude" => (rgba(0xfb923cff), rgba(0xf9731624)),
-        "codex" => (rgba(0x34d399ff), rgba(0x10b98124)),
-        "agy" => (rgba(0x60a5faff), rgba(0x3b82f626)),
-        "gemini" => (rgba(0xa78bfaff), rgba(0x8b5cf626)),
-        "opencode" => (rgba(0x22d3eeff), rgba(0x06b6d424)),
-        "aider" => (rgba(0xfb7185ff), rgba(0xf43f5e24)),
-        _ => (rgba(0x94a3b8ff), rgba(0x64748b26)),
+        "claude" => (rgba(0xfb923cff), rgba(0xf9731626)),
+        "codex" => (rgba(0x34d399ff), rgba(0x10b98126)),
+        "agy" => (rgba(0x60a5faff), rgba(0x3b82f628)),
+        "gemini" => (rgba(0xa78bfaff), rgba(0x8b5cf628)),
+        "opencode" => (rgba(0x22d3eeff), rgba(0x06b6d426)),
+        "aider" => (rgba(0xfb7185ff), rgba(0xf43f5e26)),
+        "shell" => (rgba(0x4ade80ff), rgba(0x22c55e20)),
+        _ => (rgba(0x94a3b8ff), rgba(0x64748b28)),
     }
 }
 
@@ -160,9 +388,6 @@ fn parse_hex_rgb(input: &str) -> Option<u32> {
 }
 
 /// Native-style Minimize / Maximize / Close caption controls for Windows & Linux CSD titlebars.
-///
-/// Each button registers GPUI's `WindowControlArea` (enabling Windows 11 Snap Layouts on hover
-/// over Maximize) AND invokes the corresponding `Window` method on left-click.
 pub fn render_windows_caption_buttons() -> impl IntoElement {
     div()
         .flex()

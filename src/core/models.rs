@@ -85,6 +85,7 @@ pub struct AgentPreset {
 }
 
 impl AgentPreset {
+    #[allow(dead_code)]
     pub fn display_badge(&self) -> String {
         if let Some(ref b) = self.badge {
             let trimmed = b.trim();
@@ -297,6 +298,55 @@ impl UiLanguage {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum AppSkin {
+    /// Precision dark hardware carbon + Breso emerald accent (Default)
+    #[default]
+    Carbon,
+    /// Warm tactile charcoal + amber accent (OpenBot-inspired cozy dark)
+    WarmObsidian,
+    /// Deep studio indigo-slate + electric violet accent
+    VibrantStudio,
+    /// Crisp Swiss daylight light chrome
+    SwissPaper,
+}
+
+impl AppSkin {
+    pub const ALL: &'static [AppSkin] = &[
+        AppSkin::Carbon,
+        AppSkin::WarmObsidian,
+        AppSkin::VibrantStudio,
+        AppSkin::SwissPaper,
+    ];
+
+    pub fn display_name(self, is_zh: bool) -> &'static str {
+        match (self, is_zh) {
+            (AppSkin::Carbon, false) => "Breso Carbon",
+            (AppSkin::Carbon, true) => "Breso 精密碳黑",
+            (AppSkin::WarmObsidian, false) => "Warm Obsidian",
+            (AppSkin::WarmObsidian, true) => "温润曜石",
+            (AppSkin::VibrantStudio, false) => "Vibrant Studio",
+            (AppSkin::VibrantStudio, true) => "霓虹工作室",
+            (AppSkin::SwissPaper, false) => "Swiss Paper",
+            (AppSkin::SwissPaper, true) => "瑞士白昼",
+        }
+    }
+
+    pub fn tagline(self, is_zh: bool) -> &'static str {
+        match (self, is_zh) {
+            (AppSkin::Carbon, false) => "Obsidian + Emerald",
+            (AppSkin::Carbon, true) => "碳黑 · 翡翠绿",
+            (AppSkin::WarmObsidian, false) => "Cozy Charcoal + Amber",
+            (AppSkin::WarmObsidian, true) => "暖灰 · 琥珀金",
+            (AppSkin::VibrantStudio, false) => "Indigo + Violet",
+            (AppSkin::VibrantStudio, true) => "深靛 · 紫罗兰",
+            (AppSkin::SwissPaper, false) => "Daylight Ivory",
+            (AppSkin::SwissPaper, true) => "浅色 · 纸白",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default = "default_schema_version")]
@@ -320,6 +370,9 @@ pub struct AppConfig {
     /// Optional shell override (e.g. `pwsh.exe`, `powershell.exe`, `cmd.exe`, `wsl:Ubuntu`, `/bin/zsh`)
     #[serde(default)]
     pub default_shell_override: Option<String>,
+    /// Overall desktop UI skin (Carbon / WarmObsidian / VibrantStudio / SwissPaper)
+    #[serde(default)]
+    pub app_skin: AppSkin,
     #[serde(default = "default_terminal_theme")]
     pub terminal_theme: String,
     #[serde(default)]
@@ -372,6 +425,7 @@ impl Default for AppConfig {
             no_proxy_rules: default_no_proxy_rules(),
             terminal_config: TerminalConfig::default(),
             default_shell_override: None,
+            app_skin: AppSkin::Carbon,
             terminal_theme: default_terminal_theme(),
             terminal_font_family: None,
             terminal_font_size: None,

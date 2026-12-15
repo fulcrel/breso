@@ -3,7 +3,7 @@ use crate::platform;
 use crate::ui::icons::{icon, IconKind};
 use crate::ui::workspace::{external_kind_label, ActiveModal, BresoWorkspace, SettingsTab};
 use crate::ui::{
-    agent_badge_colors_with_accent, palette, render_windows_caption_buttons, ThemeChrome,
+    agent_badge_colors_with_accent, living_agent_glyph, palette, render_windows_caption_buttons,
 };
 use gpui::{
     deferred, div, prelude::*, px, Context, FontWeight, IntoElement, MouseButton, MouseDownEvent,
@@ -19,8 +19,7 @@ impl BresoWorkspace {
         let lang = self.config.language;
         let vp_h = f32::from(window.viewport_size().height);
         let active = self.active_session_info();
-        let theme = self.resolved_theme();
-        let chrome = ThemeChrome::from_theme(&theme);
+        let chrome = self.chrome();
         let session_fs_count = self.workspace_activity.session_fs_files.len();
         let artifact_count = self
             .active_session_id
@@ -48,7 +47,7 @@ impl BresoWorkspace {
         if !self.sidebar_open {
             left = left
                 .pl(if platform::IS_MACOS {
-                    px(72.0)
+                    px(30.0)
                 } else {
                     px(2.0)
                 })
@@ -75,12 +74,6 @@ impl BresoWorkspace {
         }
 
         if let Some(ref info) = active {
-            let dot_color = match info.status {
-                SessionStatus::Running => palette::status_running(),
-                SessionStatus::Attention => palette::status_attention(),
-                SessionStatus::Starting => palette::status_warn(),
-                _ => palette::status_idle(),
-            };
             let proj_label =
                 active_project_name.unwrap_or_else(|| lang.t("Workspace", "工作区").to_string());
             let agent_accent = self
@@ -92,14 +85,14 @@ impl BresoWorkspace {
             let (agent_fg, agent_bg) = agent_badge_colors_with_accent(&info.agent_id, agent_accent);
             let is_ssh = info.target.is_ssh();
             left = left
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .w(px(7.0))
-                        .h(px(7.0))
-                        .rounded(px(99.0))
-                        .bg(dot_color),
-                )
+                .child(living_agent_glyph(
+                    &info.agent_id,
+                    agent_accent,
+                    info.status.clone(),
+                    self.pulse_tick,
+                    20.0,
+                    true,
+                ))
                 .child(div().flex_shrink_0().child(if is_ssh {
                     icon(IconKind::RemoteHost, 13.5, gpui::rgba(0x22d3eeff)).into_any_element()
                 } else {
@@ -109,7 +102,7 @@ impl BresoWorkspace {
                     div()
                         .text_size(px(12.5))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette::text_primary())
+                        .text_color(chrome.text_primary)
                         .truncate()
                         .child(proj_label.clone()),
                 );
@@ -160,13 +153,13 @@ impl BresoWorkspace {
                     div()
                         .flex_shrink_0()
                         .text_size(px(12.0))
-                        .text_color(palette::text_muted())
+                        .text_color(chrome.text_muted)
                         .child("/"),
                 )
                 .child(
                     div()
                         .text_size(px(12.0))
-                        .text_color(palette::text_secondary())
+                        .text_color(chrome.text_secondary)
                         .max_w(px(220.0))
                         .truncate()
                         .child(info.title.clone()),

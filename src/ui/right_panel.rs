@@ -99,8 +99,7 @@ impl BresoWorkspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let lang = self.config.language;
-        let theme = self.resolved_theme();
-        let chrome = ThemeChrome::from_theme(&theme);
+        let chrome = self.chrome();
         let active_info = self.active_session_info();
         let active_cwd = active_info
             .as_ref()

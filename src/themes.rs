@@ -14,9 +14,12 @@ pub struct TerminalTheme {
     pub selection_rgba: u32,
     pub ansi: [Rgb; 16],
     // Harmonized app chrome colors
+    #[allow(dead_code)]
     pub chrome_bg: Rgb,
+    #[allow(dead_code)]
     pub sidebar_bg: Rgb,
     pub surface: Rgb,
+    #[allow(dead_code)]
     pub border: Rgb,
     pub accent: Rgb,
 }

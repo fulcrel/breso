@@ -2,19 +2,21 @@ use crate::artifacts::{
     open_path_in_system, reveal_in_finder, ChangeKind, DiffLineKind, FileDiffPreview, FilePreview,
 };
 use crate::models::{
-    AgentHookKind, ExternalTerminalKind, LaunchMode, ProxyMode, SessionStatus, UiLanguage,
+    AgentHookKind, AppSkin, ExternalTerminalKind, LaunchMode, ProxyMode, SessionStatus, UiLanguage,
 };
 use crate::platform;
+use crate::pty_shell::FolderHistoryState;
 use crate::themes;
 use crate::ui::workspace::{
     external_kind_label, ActiveModal, BresoWorkspace, QuickSwitchItem, RemoteAgentProbeState,
     SettingsTab,
 };
-use crate::ui::{agent_badge_colors_with_accent, palette};
+use crate::ui::{agent_badge_colors_with_accent, palette, ThemeChrome};
 use gpui::{
     div, prelude::*, px, AnyElement, ClipboardItem, Context, Focusable, FontWeight, IntoElement,
     MouseButton, Pixels, Window,
 };
+use std::collections::HashMap;
 
 impl BresoWorkspace {
     pub(crate) fn render_modal(
@@ -31,14 +33,14 @@ impl BresoWorkspace {
             ActiveModal::NewTask {
                 project_id,
                 launch_mode,
-                agy_has_folder_history,
+                folder_history,
                 is_git_repo,
                 use_worktree,
             } => self
                 .render_new_task_modal(
                     &project_id,
                     launch_mode,
-                    agy_has_folder_history,
+                    &folder_history,
                     is_git_repo,
                     use_worktree,
                     max_w,
@@ -123,7 +125,7 @@ impl BresoWorkspace {
         &self,
         project_id: &str,
         launch_mode: LaunchMode,
-        agy_has_folder_history: bool,
+        folder_history: &HashMap<String, FolderHistoryState>,
         is_git_repo: bool,
         use_worktree: bool,
         max_w: Pixels,
@@ -180,6 +182,10 @@ impl BresoWorkspace {
         let pid_m3 = project_id.to_string();
         let pid_wt = project_id.to_string();
         let mode_wt = launch_mode.clone();
+        let fh_m1 = folder_history.clone();
+        let fh_m2 = folder_history.clone();
+        let fh_m3 = folder_history.clone();
+        let fh_wt = folder_history.clone();
 
         let mut card = div()
             .w(px(460.0))
@@ -265,7 +271,7 @@ impl BresoWorkspace {
                             this.modal = ActiveModal::NewTask {
                                 project_id: pid_m1.clone(),
                                 launch_mode: LaunchMode::ContinueLast,
-                                agy_has_folder_history,
+                                folder_history: fh_m1.clone(),
                                 is_git_repo,
                                 use_worktree,
                             };
@@ -280,7 +286,7 @@ impl BresoWorkspace {
                             this.modal = ActiveModal::NewTask {
                                 project_id: pid_m2.clone(),
                                 launch_mode: LaunchMode::PickHistory,
-                                agy_has_folder_history,
+                                folder_history: fh_m2.clone(),
                                 is_git_repo,
                                 use_worktree,
                             };
@@ -295,7 +301,7 @@ impl BresoWorkspace {
                             this.modal = ActiveModal::NewTask {
                                 project_id: pid_m3.clone(),
                                 launch_mode: LaunchMode::Fresh,
-                                agy_has_folder_history,
+                                folder_history: fh_m3.clone(),
                                 is_git_repo,
                                 use_worktree,
                             };
@@ -315,7 +321,7 @@ impl BresoWorkspace {
                                 this.modal = ActiveModal::NewTask {
                                     project_id: pid_wt.clone(),
                                     launch_mode: mode_wt.clone(),
-                                    agy_has_folder_history,
+                                    folder_history: fh_wt.clone(),
                                     is_git_repo,
                                     use_worktree: !use_worktree,
                                 };
@@ -414,24 +420,34 @@ impl BresoWorkspace {
                     format!("Interactive {}", platform::default_shell_short_label())
                 }
             } else if launch_mode == LaunchMode::ContinueLast && !agent.resume_args.is_empty() {
-                if agent.id == "agy" && !is_ssh_project {
-                    if agy_has_folder_history {
-                        lang.t(
-                            "agy --continue (resume folder)",
-                            "agy --continue（恢复当前目录会话）",
-                        )
-                        .to_string()
-                    } else {
-                        lang.t(
-                            "agy (no folder history · new)",
-                            "agy（当前目录无历史 · 新建）",
-                        )
-                        .to_string()
+                match (!is_ssh_project).then(|| {
+                    folder_history
+                        .get(&agent.id)
+                        .copied()
+                        .unwrap_or(FolderHistoryState::Unknown)
+                }) {
+                    Some(FolderHistoryState::HasHistory) => {
+                        let args_str = agent.resume_args.join(" ");
+                        if lang.is_zh() {
+                            format!("{} {}（恢复当前目录会话）", agent.command, args_str)
+                        } else {
+                            format!("{} {} (resume folder)", agent.command, args_str)
+                        }
                     }
-                } else if lang.is_zh() {
-                    format!("{}（继续或新建）", agent.command)
-                } else {
-                    format!("{} (continue or new)", agent.command)
+                    Some(FolderHistoryState::NoHistory) => {
+                        if lang.is_zh() {
+                            format!("{}（当前目录无历史 · 新建）", agent.command)
+                        } else {
+                            format!("{} (no folder history · new)", agent.command)
+                        }
+                    }
+                    _ => {
+                        if lang.is_zh() {
+                            format!("{}（继续或新建）", agent.command)
+                        } else {
+                            format!("{} (continue or new)", agent.command)
+                        }
+                    }
                 }
             } else if launch_mode == LaunchMode::PickHistory && !agent.pick_args.is_empty() {
                 format!("{} {}", agent.command, agent.pick_args.join(" "))
@@ -1524,6 +1540,104 @@ impl BresoWorkspace {
             )
         };
 
+        let mut skins_grid = div().flex().flex_wrap().gap_2();
+        let resolved_term = self.resolved_theme();
+        for &skin in AppSkin::ALL {
+            let active = self.config.app_skin == skin;
+            let preview = ThemeChrome::from_skin(skin, &resolved_term);
+            skins_grid = skins_grid.child(
+                div()
+                    .w(px(162.0))
+                    .p_2()
+                    .rounded(px(9.0))
+                    .bg(palette::surface())
+                    .border_1()
+                    .border_color(if active {
+                        palette::accent()
+                    } else {
+                        palette::border()
+                    })
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(palette::accent_border()))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _w, cx| {
+                            this.set_app_skin(skin, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        // Mini chrome swatch: Rail + Sidebar + Canvas + Accent pill
+                        div()
+                            .h(px(26.0))
+                            .w_full()
+                            .rounded(px(5.0))
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(preview.border_strong)
+                            .flex()
+                            .flex_row()
+                            .child(div().w(px(12.0)).h_full().bg(preview.rail_bg))
+                            .child(div().w(px(36.0)).h_full().bg(preview.sidebar_bg))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .h_full()
+                                    .bg(preview.app_bg)
+                                    .px_1p5()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .w(px(28.0))
+                                            .h(px(6.0))
+                                            .rounded(px(3.0))
+                                            .bg(preview.surface),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(12.0))
+                                            .h(px(12.0))
+                                            .rounded(px(99.0))
+                                            .bg(preview.accent),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette::text_primary())
+                                    .child(skin.display_name(lang.is_zh())),
+                            )
+                            .when(active, |d| {
+                                d.child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(palette::accent())
+                                        .child("✓"),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(palette::text_muted())
+                            .child(skin.tagline(lang.is_zh())),
+                    ),
+            );
+        }
+
         let mut col = div()
             .flex()
             .flex_col()
@@ -1535,7 +1649,15 @@ impl BresoWorkspace {
                     .text_color(palette::text_muted())
                     .child("LANGUAGE / 界面语言"),
             )
-            .child(language_row);
+            .child(language_row)
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette::text_muted())
+                    .child(lang.t("WORKSPACE SKIN", "窗口视觉皮肤")),
+            )
+            .child(skins_grid);
         if platform::IS_MACOS {
             col = col.child(
                 div()

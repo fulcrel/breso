@@ -205,6 +205,154 @@ fn effective_hook_kind(agent: &AgentPreset) -> AgentHookKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FolderHistoryState {
+    /// Verified this exact folder has a resumable conversation for this agent.
+    HasHistory,
+    /// Verified this exact folder has NO resumable conversation -> launch fresh directly.
+    NoHistory,
+    /// Agent handles empty folders natively (e.g. Codex / OpenCode) or is a custom/remote CLI.
+    Unknown,
+}
+
+/// Unified folder-history probe across built-in agents so opening a folder without prior history
+/// never fails with "No conversation found to continue" or "No previous sessions found".
+/// Never reads any auth/oauth/token/settings file or transcript body.
+pub fn probe_agent_folder_history(agent_id: &str, cwd: &str) -> FolderHistoryState {
+    match agent_id {
+        "claude" => {
+            if has_claude_cached_conversation(cwd) {
+                FolderHistoryState::HasHistory
+            } else {
+                FolderHistoryState::NoHistory
+            }
+        }
+        "agy" => {
+            if has_agy_cached_conversation(cwd) {
+                FolderHistoryState::HasHistory
+            } else {
+                FolderHistoryState::NoHistory
+            }
+        }
+        "gemini" => {
+            if has_gemini_cached_conversation(cwd) {
+                FolderHistoryState::HasHistory
+            } else {
+                FolderHistoryState::NoHistory
+            }
+        }
+        _ => FolderHistoryState::Unknown,
+    }
+}
+
+/// Checks whether Gemini CLI has at least one non-empty chat session file for `cwd`
+/// under `~/.gemini/tmp/<project>/{.project_root, chats/*}`.
+pub fn has_gemini_cached_conversation(cwd: &str) -> bool {
+    let Some(home) = dirs::home_dir() else {
+        return false;
+    };
+    has_gemini_cached_conversation_in(&home.join(".gemini").join("tmp"), cwd)
+}
+
+pub(crate) fn has_gemini_cached_conversation_in(tmp_root: &Path, cwd: &str) -> bool {
+    let case_insensitive = cfg!(windows);
+    let mut target_keys = Vec::new();
+    let k1 = platform::normalize_path_key(cwd, case_insensitive);
+    if !k1.is_empty() {
+        target_keys.push(k1);
+    }
+    if let Ok(canon) = platform::canonicalize_clean(Path::new(cwd)) {
+        let k2 = platform::normalize_path_key(&canon.to_string_lossy(), case_insensitive);
+        if !k2.is_empty() && !target_keys.contains(&k2) {
+            target_keys.push(k2);
+        }
+    }
+    if target_keys.is_empty() {
+        return false;
+    }
+
+    let Ok(entries) = fs::read_dir(tmp_root) else {
+        return false;
+    };
+    for entry in entries.flatten().take(256) {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let Ok(root_raw) = fs::read_to_string(dir.join(".project_root")) else {
+            continue;
+        };
+        let root_trimmed = root_raw.trim();
+        let root_key = platform::normalize_path_key(root_trimmed, case_insensitive);
+        let root_canon = platform::canonicalize_clean(Path::new(root_trimmed))
+            .ok()
+            .map(|p| platform::normalize_path_key(&p.to_string_lossy(), case_insensitive));
+        let matches = target_keys
+            .iter()
+            .any(|t| t == &root_key || root_canon.as_deref() == Some(t.as_str()));
+        if !matches {
+            continue;
+        }
+        let Ok(chats) = fs::read_dir(dir.join("chats")) else {
+            continue;
+        };
+        for chat in chats.flatten() {
+            if chat.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Encodes a local directory path into Claude Code's `~/.claude/projects/<slug>` directory name
+/// (all non-ASCII-alphanumeric characters are replaced with `-`, matching Claude Code's sanitizer).
+pub fn claude_project_dir_slug(cwd: &str) -> String {
+    let trimmed = cwd.trim_end_matches(['/', '\\']);
+    trimmed
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
+/// Checks whether Claude Code has at least one non-empty `.jsonl` session transcript for `cwd`
+/// under `~/.claude/projects/<slug>/`. Never reads auth/settings or transcript contents.
+pub fn has_claude_cached_conversation(cwd: &str) -> bool {
+    let Some(home) = dirs::home_dir() else {
+        return false;
+    };
+    has_claude_cached_conversation_in(&home.join(".claude").join("projects"), cwd)
+}
+
+pub(crate) fn has_claude_cached_conversation_in(projects_root: &Path, cwd: &str) -> bool {
+    let mut candidates = Vec::new();
+    let s1 = claude_project_dir_slug(cwd);
+    if !s1.is_empty() {
+        candidates.push(s1);
+    }
+    if let Ok(canon) = platform::canonicalize_clean(Path::new(cwd)) {
+        let s2 = claude_project_dir_slug(&canon.to_string_lossy());
+        if !s2.is_empty() && !candidates.contains(&s2) {
+            candidates.push(s2);
+        }
+    }
+    for slug in candidates {
+        let dir = projects_root.join(slug);
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("jsonl")
+                && entry.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Checks `agy`'s non-auth per-directory last-conversation cache (`~/.gemini/antigravity-cli/cache/last_conversations.json`)
 /// so Breso can implement a unified "resume this folder if it has history, otherwise start fresh" policy
 /// without triggering `agy --continue`'s global fallback to another folder's idle conversation.
@@ -551,7 +699,7 @@ add-zsh-hook precmd _breso_report_cwd 2>/dev/null
             let resume_cmd = build_cmd(&merged_resume);
             let fresh_cmd = build_cmd(&p.agent.args);
             zshrc.push_str(&format!(
-                "_breso_t0=$SECONDS\n{resume_cmd}\n_breso_rc=$?\nif [ $_breso_rc -ne 0 ] && [ $((SECONDS - _breso_t0)) -lt 5 ]; then\n  {fresh_cmd}\nfi\n"
+                "_breso_t0=$SECONDS\n{resume_cmd}\n_breso_rc=$?\nif [ $_breso_rc -ne 0 ] && [ $_breso_rc -ne 130 ] && [ $_breso_rc -ne 143 ] && [ $((SECONDS - _breso_t0)) -lt 25 ]; then\n  {fresh_cmd}\nfi\n"
             ));
         } else {
             let fresh_cmd = build_cmd(&p.agent.args);
@@ -619,7 +767,7 @@ fn build_fish_command(
             let resume = build_cmd(&merged);
             let fresh = build_cmd(&p.agent.args);
             script.push_str(&format!(
-                "set _t0 (date +%s); {resume}; set _rc $status; if test $_rc -ne 0 -a (math (date +%s) - $_t0) -lt 5; {fresh}; end; "
+                "set _t0 (date +%s); {resume}; set _rc $status; if test $_rc -ne 0 -a $_rc -ne 130 -a $_rc -ne 143 -a (math (date +%s) - $_t0) -lt 25; {fresh}; end; "
             ));
         } else {
             script.push_str(&format!("{}; ", build_cmd(&p.agent.args)));
@@ -765,7 +913,7 @@ pub fn build_powershell_bootstrap_script(
             let resume_call = build_call(&merged);
             let fresh_call = build_call(&p.agent.args);
             ps.push_str(&format!(
-                "$_bresoT0 = Get-Date\r\n{resume_call}\r\n$_bresoRc = $LASTEXITCODE\r\nif ($_bresoRc -ne 0 -and ((Get-Date) - $_bresoT0).TotalSeconds -lt 5) {{\r\n  {fresh_call}\r\n}}\r\n"
+                "$_bresoT0 = Get-Date\r\n{resume_call}\r\n$_bresoRc = $LASTEXITCODE\r\nif ($_bresoRc -ne 0 -and ((Get-Date) - $_bresoT0).TotalSeconds -lt 25) {{\r\n  {fresh_call}\r\n}}\r\n"
             ));
         } else {
             ps.push_str(&format!("{}\r\n", build_call(&p.agent.args)));
@@ -1004,7 +1152,7 @@ pub fn build_non_zsh_launch_snippet(
         merged_resume.extend_from_slice(resume_args);
         let resume = build_cmd(&merged_resume);
         Some(format!(
-            "_breso_t0=$(date +%s); {resume}; _breso_rc=$?; if [ $_breso_rc -ne 0 ] && [ $(($(date +%s) - _breso_t0)) -lt 5 ]; then {fresh}; fi; exec {shell_expr} -l"
+            "_breso_t0=$(date +%s); {resume}; _breso_rc=$?; if [ $_breso_rc -ne 0 ] && [ $_breso_rc -ne 130 ] && [ $_breso_rc -ne 143 ] && [ $(($(date +%s) - _breso_t0)) -lt 25 ]; then {fresh}; fi; exec {shell_expr} -l"
         ))
     } else {
         Some(format!("{fresh}; exec {shell_expr} -l"))
@@ -1688,5 +1836,79 @@ mod tests {
         let prepared = prepare_shell_launch(&p).expect("ssh launch prepared");
         assert!(prepared.router_wired);
         assert!(prepared.runtime_dir.is_none());
+    }
+
+    #[test]
+    fn detects_claude_code_folder_conversation_history_accurately() {
+        let root = std::env::temp_dir().join(format!("breso-claude-hist-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+
+        assert_eq!(
+            claude_project_dir_slug("/Users/alice/my_app/.sub/"),
+            "-Users-alice-my-app--sub"
+        );
+        assert!(!has_claude_cached_conversation_in(
+            &root,
+            "/Users/alice/brand_new_repo"
+        ));
+
+        // Directory exists with only an empty file or memory dir -> still false
+        let slug_dir = root.join(claude_project_dir_slug("/Users/alice/brand_new_repo"));
+        fs::create_dir_all(slug_dir.join("memory")).unwrap();
+        fs::write(slug_dir.join("empty.jsonl"), "").unwrap();
+        assert!(!has_claude_cached_conversation_in(
+            &root,
+            "/Users/alice/brand_new_repo"
+        ));
+
+        // Non-empty .jsonl session file -> true
+        fs::write(slug_dir.join("abc-123.jsonl"), "{\"type\":\"user\"}\n").unwrap();
+        assert!(has_claude_cached_conversation_in(
+            &root,
+            "/Users/alice/brand_new_repo"
+        ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detects_gemini_cli_folder_conversation_history_accurately() {
+        let root = std::env::temp_dir().join(format!("breso-gemini-hist-{}", uuid::Uuid::new_v4()));
+        let proj = root.join("demo-proj");
+        fs::create_dir_all(proj.join("chats")).unwrap();
+        fs::write(proj.join(".project_root"), "/Users/alice/demo-proj\n").unwrap();
+
+        // Project dir + empty chats dir -> false
+        assert!(!has_gemini_cached_conversation_in(
+            &root,
+            "/Users/alice/demo-proj"
+        ));
+        assert!(!has_gemini_cached_conversation_in(
+            &root,
+            "/Users/alice/other-proj"
+        ));
+
+        // Non-empty chat file -> true only for matching folder
+        fs::write(
+            proj.join("chats").join("session-1.json"),
+            "{\"messages\":[]}\n",
+        )
+        .unwrap();
+        assert!(has_gemini_cached_conversation_in(
+            &root,
+            "/Users/alice/demo-proj"
+        ));
+        assert!(!has_gemini_cached_conversation_in(
+            &root,
+            "/Users/alice/other-proj"
+        ));
+
+        // Codex / unknown agents return Unknown (handled natively or via shell fallback)
+        assert_eq!(
+            probe_agent_folder_history("codex", "/Users/alice/demo-proj"),
+            FolderHistoryState::Unknown
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
