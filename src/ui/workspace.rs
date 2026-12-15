@@ -6,7 +6,7 @@ use crate::config_store;
 use crate::env_probe;
 use crate::external_terminal::{open_in_external_terminal, ExternalLaunchParams};
 use crate::git_info::read_git_branch;
-use crate::git_ops::{self, GitCmdOutput};
+use crate::git_ops::{self, GitCmdOutput, GitRepoStatus};
 use crate::git_worktree;
 use crate::hook_server::HookServer;
 use crate::ipc_server::{
@@ -31,8 +31,8 @@ use crate::ui::text_input::TextInput;
 use crate::ui::{palette, ThemeChrome};
 use gpui::{
     actions, deferred, div, prelude::*, px, App, Context, Entity, FocusHandle, Focusable,
-    FontWeight, IntoElement, KeyDownEvent, MouseButton, PathPromptOptions, Pixels, Point, Render,
-    Window,
+    FontWeight, IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent,
+    PathPromptOptions, Pixels, Point, Render, Window,
 };
 
 actions!(breso, [OpenSettings]);
@@ -67,9 +67,36 @@ pub enum RightPanelTab {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LinkSortMode {
-    Recent,
-    Host,
+pub enum ChangesViewMode {
+    Tree,
+    Flat,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangesStatusFilter {
+    All,
+    Modified,
+    Added,
+    Deleted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinksCategoryFilter {
+    All,
+    Output,
+    Reference,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinksViewMode {
+    ByDomain,
+    Timeline,
+}
+
+#[derive(Clone, Debug)]
+pub struct DiscardConfirmTarget {
+    pub label: String,
+    pub items: Vec<(String, ChangeKind)>,
 }
 
 #[derive(Clone, Debug)]
@@ -160,7 +187,7 @@ pub struct BresoWorkspace {
     pub terminal_view: Entity<TerminalView>,
     pub companion_terminal_view: Entity<TerminalView>,
     pub companion_sessions: HashMap<String, Arc<LiveTerminalSession>>,
-    pub companion_open: bool,
+    pub companion_open_sessions: HashSet<String>,
     pub companion_height: f32,
     pub root_focus: FocusHandle,
     pub window_is_active: bool,
@@ -184,10 +211,19 @@ pub struct BresoWorkspace {
 
     // Right-hand orthogonal Changes / Links / Files panel
     pub right_panel_open: bool,
+    pub right_panel_width: f32,
+    pub right_panel_resizing: bool,
     pub right_panel_tab: RightPanelTab,
     pub right_filter_input: Entity<TextInput>,
     pub right_filter: String,
-    pub link_sort: LinkSortMode,
+    pub changes_view_mode: ChangesViewMode,
+    pub changes_status_filter: ChangesStatusFilter,
+    pub collapsed_change_dirs: HashSet<String>,
+    pub links_category_filter: LinksCategoryFilter,
+    pub links_view_mode: LinksViewMode,
+    pub expanded_link_domains: HashSet<String>,
+    pub collapsed_link_domains: HashSet<String>,
+    pub pinned_links: HashSet<String>,
     pub collapsed_right_sections: HashSet<&'static str>,
     pub expanded_dirs: HashSet<String>,
     pub dir_cache: HashMap<String, Vec<DirEntryInfo>>,
@@ -195,12 +231,18 @@ pub struct BresoWorkspace {
     pub workspace_activity_cwd: String,
     pub activity_in_flight: bool,
     pub remote_activity_notice: Option<String>,
+    pub git_repo_status: GitRepoStatus,
     pub commit_msg_input: Entity<TextInput>,
+    pub commit_amend: bool,
     pub selected_commit_paths: HashSet<String>,
     pub commit_selection_cwd: String,
     pub git_op_running: bool,
     pub last_git_op: Option<GitCmdOutput>,
     pub git_log_expanded: bool,
+    pub git_branch_menu_open: bool,
+    pub git_more_menu_open: bool,
+    pub new_branch_input: Entity<TextInput>,
+    pub pending_discard: Option<DiscardConfirmTarget>,
 
     // Modals & form inputs
     pub modal: ActiveModal,
@@ -620,7 +662,7 @@ impl BresoWorkspace {
                 let mut dirty = false;
                 if current_ver != this.last_ui_version {
                     this.last_ui_version = current_ver;
-                    this.check_and_send_attention_notifications();
+                    this.check_and_send_attention_notifications(cx);
                     dirty = true;
                 }
                 if !exited_ids.is_empty() {
@@ -669,16 +711,27 @@ impl BresoWorkspace {
             };
             if let Some((cwd, since)) = maybe_target {
                 let cwd_bg = cwd.clone();
-                let fresh = cx
+                let (fresh, repo_status) = cx
                     .background_executor()
-                    .spawn(async move { read_workspace_file_activity(&cwd_bg, since) })
+                    .spawn(async move {
+                        let act = read_workspace_file_activity(&cwd_bg, since);
+                        let st = if act.is_git_repo {
+                            git_ops::read_git_repo_status(&cwd_bg)
+                        } else {
+                            GitRepoStatus::default()
+                        };
+                        (act, st)
+                    })
                     .await;
                 let _ = weak.update(cx, |this, cx| {
                     this.activity_in_flight = false;
                     if this.active_session_info().map(|s| s.cwd).as_deref() == Some(cwd.as_str())
-                        && (this.workspace_activity != fresh || this.workspace_activity_cwd != cwd)
+                        && (this.workspace_activity != fresh
+                            || this.git_repo_status != repo_status
+                            || this.workspace_activity_cwd != cwd)
                     {
                         this.workspace_activity = fresh;
+                        this.git_repo_status = repo_status;
                         this.workspace_activity_cwd = cwd.clone();
                         this.sync_commit_selection_for_cwd(&cwd);
                         cx.notify();
@@ -773,6 +826,49 @@ impl BresoWorkspace {
                 .detach();
         }
 
+        // Keep window focus state strictly in sync with the OS so:
+        // 1) Switching away from Breso never emits a belated ghost notification for a session
+        //    the user was already looking at.
+        // 2) Returning to Breso immediately clears the active task's notification banner.
+        cx.observe_window_activation(window, |this, window, cx| {
+            let active = window.is_window_active();
+            if !active && this.window_is_active {
+                if let Some(sid) = this.active_session_id.clone() {
+                    if this
+                        .sessions
+                        .get(&sid)
+                        .is_some_and(|s| s.info_snapshot().status == SessionStatus::Attention)
+                    {
+                        this.notified_attention_sessions.insert(sid);
+                    }
+                }
+            }
+            this.window_is_active = active;
+            if active {
+                if let Some(sid) = this.active_session_id.clone() {
+                    this.sessions.clear_attention(&sid);
+                    this.notified_attention_sessions.remove(&sid);
+                    cx.dismiss_system_notification(&sid).detach();
+                }
+            }
+            cx.notify();
+        })
+        .detach();
+
+        // Clicking a native OS Breso notification brings Breso to front and opens that exact task
+        let weak_notif = cx.weak_entity();
+        let notif_win_handle = window.window_handle();
+        cx.on_system_notification_response(move |response, app| {
+            let sid = response.tag.to_string();
+            let _ = notif_win_handle.update(app, |_, window, cx| {
+                cx.activate(true);
+                window.activate_window();
+                let _ = weak_notif.update(cx, |this, cx| {
+                    this.select_session(&sid, window, cx);
+                });
+            });
+        });
+
         let weak_rfilter = cx.weak_entity();
         let weak_rfilter_esc = cx.weak_entity();
         let right_filter_input = cx.new(|cx| {
@@ -806,6 +902,23 @@ impl BresoWorkspace {
                     });
                 })
         });
+        let weak_branch_sub = cx.weak_entity();
+        let weak_branch_esc = cx.weak_entity();
+        let new_branch_input = cx.new(|cx| {
+            TextInput::new("New branch name...", cx)
+                .with_font_size(11.0)
+                .on_submit(move |_, _w, cx| {
+                    let _ = weak_branch_sub.update(cx, |this, cx| {
+                        this.run_git_create_branch(cx);
+                    });
+                })
+                .on_escape(move |_, cx| {
+                    let _ = weak_branch_esc.update(cx, |this, cx| {
+                        this.git_branch_menu_open = false;
+                        cx.notify();
+                    });
+                })
+        });
 
         let first_session_id = tasks.first().map(|t| t.id.clone());
         let mut ws = Self {
@@ -821,7 +934,7 @@ impl BresoWorkspace {
             terminal_view,
             companion_terminal_view,
             companion_sessions: HashMap::new(),
-            companion_open: false,
+            companion_open_sessions: HashSet::new(),
             companion_height: 220.0,
             root_focus: cx.focus_handle(),
             window_is_active: true,
@@ -839,24 +952,39 @@ impl BresoWorkspace {
             proxy_menu_open: false,
             external_menu_open: false,
             right_panel_open: true,
+            right_panel_width: 320.0,
+            right_panel_resizing: false,
             right_panel_tab: RightPanelTab::Changes,
             right_filter_input,
             right_filter: String::new(),
-            link_sort: LinkSortMode::Recent,
-            // Keep pre-existing Git changes / older folder files collapsed by default so This Session stays noise-free
-            collapsed_right_sections: HashSet::from(["other_changes"]),
+            changes_view_mode: ChangesViewMode::Tree,
+            changes_status_filter: ChangesStatusFilter::All,
+            collapsed_change_dirs: HashSet::new(),
+            links_category_filter: LinksCategoryFilter::All,
+            links_view_mode: LinksViewMode::ByDomain,
+            expanded_link_domains: HashSet::new(),
+            collapsed_link_domains: HashSet::new(),
+            pinned_links: HashSet::new(),
+            // Keep pre-existing Git changes & mentioned-only REF files collapsed by default
+            collapsed_right_sections: HashSet::from(["other_changes", "ref_files"]),
             expanded_dirs: HashSet::new(),
             dir_cache: HashMap::new(),
             workspace_activity: WorkspaceFileActivity::default(),
             workspace_activity_cwd: String::new(),
             activity_in_flight: false,
             remote_activity_notice: None,
+            git_repo_status: GitRepoStatus::default(),
             commit_msg_input,
+            commit_amend: false,
             selected_commit_paths: HashSet::new(),
             commit_selection_cwd: String::new(),
             git_op_running: false,
             last_git_op: None,
             git_log_expanded: false,
+            git_branch_menu_open: false,
+            git_more_menu_open: false,
+            new_branch_input,
+            pending_discard: None,
             modal: ActiveModal::None,
             new_task_title_input,
             quick_switcher_input,
@@ -981,7 +1109,8 @@ impl BresoWorkspace {
             )
         };
         let p_right_filter = lang.t("Filter changes, links, files...", "筛选变更、链接或文件…");
-        let p_commit_msg = lang.t("Commit message...", "输入提交信息…");
+        let p_commit_msg = lang.t("Commit message... (Enter)", "输入提交信息…（回车提交）");
+        let p_new_branch = lang.t("New branch name...", "新建分支名称…");
 
         self.sidebar_filter_input
             .update(cx, |i, cx| i.set_placeholder(p_filter, cx));
@@ -1023,6 +1152,8 @@ impl BresoWorkspace {
             .update(cx, |i, cx| i.set_placeholder(p_right_filter, cx));
         self.commit_msg_input
             .update(cx, |i, cx| i.set_placeholder(p_commit_msg, cx));
+        self.new_branch_input
+            .update(cx, |i, cx| i.set_placeholder(p_new_branch, cx));
     }
 
     pub fn set_toast(&mut self, msg: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
@@ -1121,6 +1252,7 @@ impl BresoWorkspace {
         self.active_session_id = Some(session_id.to_string());
         self.sessions.clear_attention(session_id);
         self.notified_attention_sessions.remove(session_id);
+        cx.dismiss_system_notification(session_id).detach();
 
         let sess = self.sessions.get(session_id).or_else(|| {
             self.tasks
@@ -2108,10 +2240,12 @@ impl BresoWorkspace {
         };
 
         // Always terminate any companion split shell bound to this task
+        self.companion_open_sessions.remove(session_id);
         if let Some(comp) = self.companion_sessions.remove(session_id) {
             comp.terminate_process_async();
         }
         self.notified_attention_sessions.remove(session_id);
+        cx.dismiss_system_notification(session_id).detach();
 
         self.sessions.close_session(session_id);
         let pm = Arc::clone(&self.proxy_manager);
@@ -2620,11 +2754,19 @@ impl BresoWorkspace {
 
     pub fn set_desktop_notifications(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.config.desktop_notifications = enabled;
+        if enabled {
+            // Suppress backfilling banners for sessions that were already waiting before enabling
+            for (sid, info) in self.sessions.list_infos() {
+                if info.status == SessionStatus::Attention {
+                    self.notified_attention_sessions.insert(sid);
+                }
+            }
+        }
         self.save_config_now(cx);
         cx.notify();
     }
 
-    fn check_and_send_attention_notifications(&mut self) {
+    fn check_and_send_attention_notifications(&mut self, cx: &mut Context<Self>) {
         let infos = self.sessions.list_infos();
         // Prune sessions that are no longer Attention so future turns trigger a fresh notification
         self.notified_attention_sessions.retain(|sid| {
@@ -2632,21 +2774,26 @@ impl BresoWorkspace {
                 .get(sid)
                 .is_some_and(|i| i.status == SessionStatus::Attention)
         });
-        if !self.config.desktop_notifications {
-            return;
-        }
         let lang = self.config.language;
         for (sid, info) in infos {
-            if info.status != SessionStatus::Attention {
-                continue;
-            }
             let is_currently_viewed =
                 self.window_is_active && self.active_session_id.as_deref() == Some(sid.as_str());
-            if is_currently_viewed {
-                continue;
-            }
-            if !self.notified_attention_sessions.insert(sid.clone()) {
-                continue;
+            let already_notified = self.notified_attention_sessions.contains(&sid);
+            match notifications::evaluate_attention_notification(
+                self.config.desktop_notifications,
+                info.status,
+                &info.agent_id,
+                is_currently_viewed,
+                already_notified,
+            ) {
+                notifications::AttentionNotifyDecision::Skip => continue,
+                notifications::AttentionNotifyDecision::MarkSeenOnly => {
+                    self.notified_attention_sessions.insert(sid);
+                    continue;
+                }
+                notifications::AttentionNotifyDecision::Notify => {
+                    self.notified_attention_sessions.insert(sid.clone());
+                }
             }
             let proj_name = self
                 .config
@@ -2655,32 +2802,38 @@ impl BresoWorkspace {
                 .find(|p| p.id == info.project_id)
                 .map(|p| p.name.clone())
                 .unwrap_or_else(|| "Breso".to_string());
-            let body = if lang.is_zh() {
-                format!("{} · {} 等待你的输入或审批", info.agent_name, info.title)
-            } else {
-                format!(
-                    "{} · {} is waiting for your input",
-                    info.agent_name, info.title
-                )
-            };
-            notifications::send_desktop_notification("Breso", &proj_name, &body, Some(&sid));
+            let notif = notifications::build_attention_notification(
+                &sid,
+                &proj_name,
+                &info.agent_name,
+                &info.title,
+                lang.is_zh(),
+            );
+            cx.show_system_notification(notif);
         }
     }
 
-    // ─── Feature 4: In-Task Collapsible Companion Shell ─────────────────────────────────
+    // ─── Feature 4: In-Task Collapsible Companion Shell (strictly per-Task) ──────────────
+
+    pub fn is_active_companion_open(&self) -> bool {
+        self.active_session_id
+            .as_deref()
+            .is_some_and(|sid| self.companion_open_sessions.contains(sid))
+    }
 
     pub fn toggle_companion_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.companion_open {
-            self.companion_open = false;
+        let Some(info) = self.active_session_info() else {
+            return;
+        };
+        if self.companion_open_sessions.remove(&info.id) {
+            self.companion_terminal_view
+                .update(cx, |tv, cx| tv.set_session(None, cx));
             let fh = self.terminal_view.read(cx).focus_handle(cx);
             fh.focus(window, cx);
             cx.notify();
             return;
         }
-        let Some(info) = self.active_session_info() else {
-            return;
-        };
-        self.companion_open = true;
+        self.companion_open_sessions.insert(info.id.clone());
         if !self.companion_sessions.contains_key(&info.id) {
             self.spawn_companion_for_session(&info, cx);
         }
@@ -2692,11 +2845,11 @@ impl BresoWorkspace {
 
     pub fn close_companion_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(sid) = self.active_session_id.clone() {
+            self.companion_open_sessions.remove(&sid);
             if let Some(comp) = self.companion_sessions.remove(&sid) {
                 comp.terminate_process_async();
             }
         }
-        self.companion_open = false;
         self.companion_terminal_view
             .update(cx, |tv, cx| tv.set_session(None, cx));
         let fh = self.terminal_view.read(cx).focus_handle(cx);
@@ -2764,14 +2917,16 @@ impl BresoWorkspace {
     }
 
     fn sync_companion_to_active(&mut self, cx: &mut Context<Self>) {
-        if !self.companion_open {
-            return;
-        }
         let Some(info) = self.active_session_info() else {
             self.companion_terminal_view
                 .update(cx, |tv, cx| tv.set_session(None, cx));
             return;
         };
+        if !self.companion_open_sessions.contains(&info.id) {
+            self.companion_terminal_view
+                .update(cx, |tv, cx| tv.set_session(None, cx));
+            return;
+        }
         if !self.companion_sessions.contains_key(&info.id) {
             self.spawn_companion_for_session(&info, cx);
         }
@@ -2780,17 +2935,94 @@ impl BresoWorkspace {
             .update(cx, |tv, cx| tv.set_session(sess, cx));
     }
 
-    // ─── Feature 3: Right Panel Git Commit / Push / PR ──────────────────────────────────
+    pub fn open_companion_shell_with_command(
+        &mut self,
+        cmd_opt: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(info) = self.active_session_info() else {
+            return;
+        };
+        let was_spawned = !self.companion_sessions.contains_key(&info.id);
+        self.companion_open_sessions.insert(info.id.clone());
+        if was_spawned {
+            self.spawn_companion_for_session(&info, cx);
+        }
+        self.sync_companion_to_active(cx);
+        let fh = self.companion_terminal_view.read(cx).focus_handle(cx);
+        fh.focus(window, cx);
+        if let Some(cmd) = cmd_opt {
+            let sid = info.id.clone();
+            if was_spawned {
+                // Brief grace period so newly spawned zsh finishes prompt setup before receiving command
+                cx.spawn(async move |weak, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(240))
+                        .await;
+                    let _ = weak.update(cx, |this, _cx| {
+                        if let Some(sess) = this.companion_sessions.get(&sid) {
+                            sess.write_bytes(format!("{cmd}\r").as_bytes());
+                        }
+                    });
+                })
+                .detach();
+            } else if let Some(sess) = self.companion_sessions.get(&sid) {
+                sess.write_bytes(format!("{cmd}\r").as_bytes());
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn clear_active_session_links(&mut self, cx: &mut Context<Self>) {
+        if let Some(sid) = self.active_session_id.clone() {
+            if let Some(sess) = self.sessions.get(&sid) {
+                sess.clear_captured_links();
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn toggle_pin_link(&mut self, url: &str, cx: &mut Context<Self>) {
+        if self.pinned_links.contains(url) {
+            self.pinned_links.remove(url);
+        } else {
+            self.pinned_links.insert(url.to_string());
+        }
+        cx.notify();
+    }
+
+    // ─── Feature 3: Right Panel Git Workflow (Commit / Pull / Push / PR / Discard / Stash / Branch / Worktree) ──
 
     pub fn sync_commit_selection_for_cwd(&mut self, cwd: &str) {
+        let live_rels: HashSet<&str> = self
+            .workspace_activity
+            .git_changes
+            .iter()
+            .map(|c| c.rel_path.as_str())
+            .collect();
+
         if self.commit_selection_cwd != cwd {
             self.commit_selection_cwd = cwd.to_string();
             self.selected_commit_paths.clear();
             self.last_git_op = None;
             self.git_log_expanded = false;
-            // Default-select files modified in THIS session (never blind `git add -A`)
+            self.pending_discard = None;
+            self.git_branch_menu_open = false;
+            self.git_more_menu_open = false;
+            self.commit_amend = false;
+
+            // Mirror any files already staged in Git index
+            for p in &self.git_repo_status.staged_paths {
+                if live_rels.contains(p.as_str()) {
+                    self.selected_commit_paths.insert(p.clone());
+                }
+            }
+            // Also default-select files modified in THIS session (never blind `git add -A`)
             for f in &self.workspace_activity.session_fs_files {
-                self.selected_commit_paths.insert(f.rel_path.clone());
+                if live_rels.contains(f.rel_path.as_str()) {
+                    self.selected_commit_paths.insert(f.rel_path.clone());
+                }
             }
             if self.selected_commit_paths.is_empty() {
                 for f in &self.workspace_activity.git_changes {
@@ -2799,14 +3031,14 @@ impl BresoWorkspace {
             }
         } else {
             // Keep selection aligned with currently existing git changes
-            let live_rels: HashSet<&str> = self
-                .workspace_activity
-                .git_changes
-                .iter()
-                .map(|c| c.rel_path.as_str())
-                .collect();
             self.selected_commit_paths
                 .retain(|p| live_rels.contains(p.as_str()));
+            // Sync newly externally-staged files from terminal `git add`
+            for p in &self.git_repo_status.staged_paths {
+                if live_rels.contains(p.as_str()) {
+                    self.selected_commit_paths.insert(p.clone());
+                }
+            }
             if self.selected_commit_paths.is_empty()
                 && !self.workspace_activity.session_fs_files.is_empty()
             {
@@ -2828,6 +3060,22 @@ impl BresoWorkspace {
         cx.notify();
     }
 
+    pub fn set_commit_paths_selected(
+        &mut self,
+        rel_paths: &[String],
+        selected: bool,
+        cx: &mut Context<Self>,
+    ) {
+        for p in rel_paths {
+            if selected {
+                self.selected_commit_paths.insert(p.clone());
+            } else {
+                self.selected_commit_paths.remove(p);
+            }
+        }
+        cx.notify();
+    }
+
     pub fn run_git_commit(&mut self, cx: &mut Context<Self>) {
         if self.git_op_running {
             return;
@@ -2839,9 +3087,10 @@ impl BresoWorkspace {
             return;
         }
         let message = self.commit_msg_input.read(cx).text().trim().to_string();
+        let amend = self.commit_amend;
         let mut paths: Vec<String> = self.selected_commit_paths.iter().cloned().collect();
         paths.sort();
-        if paths.is_empty() {
+        if !amend && paths.is_empty() {
             let msg = self
                 .t(
                     "Select at least one file to commit",
@@ -2851,7 +3100,7 @@ impl BresoWorkspace {
             self.set_toast(msg, true, cx);
             return;
         }
-        if message.is_empty() {
+        if !amend && message.is_empty() {
             let msg = self
                 .t("Enter a commit message first", "请先填写提交信息")
                 .to_string();
@@ -2861,12 +3110,13 @@ impl BresoWorkspace {
 
         let cwd = info.cwd.clone();
         self.git_op_running = true;
+        self.pending_discard = None;
         cx.notify();
 
         cx.spawn(async move |weak, cx| {
             let out = cx
                 .background_executor()
-                .spawn(async move { git_ops::git_commit_selected(&cwd, &paths, &message) })
+                .spawn(async move { git_ops::git_commit_selected(&cwd, &paths, &message, amend) })
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 this.git_op_running = false;
@@ -2875,9 +3125,42 @@ impl BresoWorkspace {
                 this.last_git_op = Some(out);
                 if ok {
                     this.commit_msg_input.update(cx, |i, cx| i.clear(cx));
+                    this.commit_amend = false;
                     this.selected_commit_paths.clear();
                     this.refresh_git_changes_now(cx);
                 }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn run_git_pull(&mut self, cx: &mut Context<Self>) {
+        if self.git_op_running {
+            return;
+        }
+        let Some(info) = self.active_session_info() else {
+            return;
+        };
+        if info.target.is_ssh() || !self.workspace_activity.is_git_repo {
+            return;
+        }
+        let cwd = info.cwd.clone();
+        self.git_op_running = true;
+        self.git_more_menu_open = false;
+        self.git_branch_menu_open = false;
+        cx.notify();
+
+        cx.spawn(async move |weak, cx| {
+            let out = cx
+                .background_executor()
+                .spawn(async move { git_ops::git_pull_rebase(&cwd) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.git_op_running = false;
+                this.git_log_expanded = !out.success;
+                this.last_git_op = Some(out);
+                this.refresh_git_changes_now(cx);
                 cx.notify();
             });
         })
@@ -2907,6 +3190,239 @@ impl BresoWorkspace {
                 this.git_op_running = false;
                 this.git_log_expanded = !out.success;
                 this.last_git_op = Some(out);
+                this.refresh_git_changes_now(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn run_git_stash_push(&mut self, cx: &mut Context<Self>) {
+        if self.git_op_running {
+            return;
+        }
+        let Some(info) = self.active_session_info() else {
+            return;
+        };
+        if info.target.is_ssh() || !self.workspace_activity.is_git_repo {
+            return;
+        }
+        let cwd = info.cwd.clone();
+        let msg = self.commit_msg_input.read(cx).text().trim().to_string();
+        let msg_opt = (!msg.is_empty()).then_some(msg);
+        self.git_op_running = true;
+        self.git_more_menu_open = false;
+        cx.notify();
+
+        cx.spawn(async move |weak, cx| {
+            let out = cx
+                .background_executor()
+                .spawn(async move { git_ops::git_stash_push(&cwd, msg_opt.as_deref()) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.git_op_running = false;
+                this.git_log_expanded = !out.success;
+                this.last_git_op = Some(out);
+                this.refresh_git_changes_now(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn run_git_stash_pop(&mut self, cx: &mut Context<Self>) {
+        if self.git_op_running {
+            return;
+        }
+        let Some(info) = self.active_session_info() else {
+            return;
+        };
+        if info.target.is_ssh() || !self.workspace_activity.is_git_repo {
+            return;
+        }
+        let cwd = info.cwd.clone();
+        self.git_op_running = true;
+        self.git_more_menu_open = false;
+        cx.notify();
+
+        cx.spawn(async move |weak, cx| {
+            let out = cx
+                .background_executor()
+                .spawn(async move { git_ops::git_stash_pop(&cwd) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.git_op_running = false;
+                this.git_log_expanded = !out.success;
+                this.last_git_op = Some(out);
+                this.refresh_git_changes_now(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn request_git_discard(
+        &mut self,
+        label: String,
+        items: Vec<(String, ChangeKind)>,
+        cx: &mut Context<Self>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        self.git_more_menu_open = false;
+        self.git_branch_menu_open = false;
+        self.pending_discard = Some(DiscardConfirmTarget { label, items });
+        cx.notify();
+    }
+
+    pub fn confirm_git_discard(&mut self, cx: &mut Context<Self>) {
+        if self.git_op_running {
+            return;
+        }
+        let Some(target) = self.pending_discard.take() else {
+            return;
+        };
+        let Some(info) = self.active_session_info() else {
+            return;
+        };
+        if info.target.is_ssh() || !self.workspace_activity.is_git_repo {
+            return;
+        }
+        let cwd = info.cwd.clone();
+        self.git_op_running = true;
+        cx.notify();
+
+        cx.spawn(async move |weak, cx| {
+            let out = cx
+                .background_executor()
+                .spawn(async move { git_ops::git_discard_paths(&cwd, &target.items) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.git_op_running = false;
+                this.git_log_expanded = !out.success;
+                this.last_git_op = Some(out);
+                this.refresh_git_changes_now(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn run_git_switch_branch(&mut self, branch: &str, cx: &mut Context<Self>) {
+        if self.git_op_running {
+            return;
+        }
+        let Some(info) = self.active_session_info() else {
+            return;
+        };
+        if info.target.is_ssh() || !self.workspace_activity.is_git_repo {
+            return;
+        }
+        let cwd = info.cwd.clone();
+        let sid = info.id.clone();
+        let branch_owned = branch.to_string();
+        self.git_op_running = true;
+        self.git_branch_menu_open = false;
+        cx.notify();
+
+        cx.spawn(async move |weak, cx| {
+            let b_bg = branch_owned.clone();
+            let out = cx
+                .background_executor()
+                .spawn(async move { git_ops::git_switch_branch(&cwd, &b_bg) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.git_op_running = false;
+                let ok = out.success;
+                this.git_log_expanded = !ok;
+                this.last_git_op = Some(out);
+                if ok {
+                    this.sessions
+                        .update_git_branch(&sid, Some(branch_owned.clone()));
+                    this.refresh_git_changes_now(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn run_git_create_branch(&mut self, cx: &mut Context<Self>) {
+        if self.git_op_running {
+            return;
+        }
+        let branch = self.new_branch_input.read(cx).text().trim().to_string();
+        if branch.is_empty() {
+            return;
+        }
+        let Some(info) = self.active_session_info() else {
+            return;
+        };
+        if info.target.is_ssh() || !self.workspace_activity.is_git_repo {
+            return;
+        }
+        let cwd = info.cwd.clone();
+        let sid = info.id.clone();
+        self.git_op_running = true;
+        self.git_branch_menu_open = false;
+        cx.notify();
+
+        cx.spawn(async move |weak, cx| {
+            let b_bg = branch.clone();
+            let out = cx
+                .background_executor()
+                .spawn(async move { git_ops::git_create_branch(&cwd, &b_bg) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.git_op_running = false;
+                let ok = out.success;
+                this.git_log_expanded = !ok;
+                this.last_git_op = Some(out);
+                if ok {
+                    this.new_branch_input.update(cx, |i, cx| i.clear(cx));
+                    this.sessions.update_git_branch(&sid, Some(branch.clone()));
+                    this.refresh_git_changes_now(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn run_git_merge_worktree(&mut self, cx: &mut Context<Self>) {
+        if self.git_op_running {
+            return;
+        }
+        let Some(info) = self.active_session_info() else {
+            return;
+        };
+        let Some(wt_branch) = info.worktree_branch.clone() else {
+            return;
+        };
+        let Some(repo_root) = self
+            .config
+            .projects
+            .iter()
+            .find(|p| p.id == info.project_id)
+            .map(|p| p.path.clone())
+        else {
+            return;
+        };
+        self.git_op_running = true;
+        self.git_more_menu_open = false;
+        cx.notify();
+
+        cx.spawn(async move |weak, cx| {
+            let out = cx
+                .background_executor()
+                .spawn(async move { git_ops::git_merge_worktree_to_main(&repo_root, &wt_branch) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.git_op_running = false;
+                this.git_log_expanded = !out.success;
+                this.last_git_op = Some(out);
+                this.refresh_git_changes_now(cx);
                 cx.notify();
             });
         })
@@ -3431,14 +3947,27 @@ impl BresoWorkspace {
         let since = self.active_session_started_at();
         let cwd_bg = cwd.clone();
         cx.spawn(async move |weak, cx| {
-            let fresh = cx
+            let (fresh, repo_status) = cx
                 .background_executor()
-                .spawn(async move { read_workspace_file_activity(&cwd_bg, since) })
+                .spawn(async move {
+                    let act = read_workspace_file_activity(&cwd_bg, since);
+                    let st = if act.is_git_repo {
+                        git_ops::read_git_repo_status(&cwd_bg)
+                    } else {
+                        GitRepoStatus::default()
+                    };
+                    (act, st)
+                })
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 if this.active_session_info().map(|s| s.cwd).as_deref() == Some(cwd.as_str()) {
                     this.remote_activity_notice = None;
                     this.workspace_activity = fresh;
+                    if !repo_status.branch.is_empty() {
+                        this.sessions
+                            .update_git_branch(&sid, Some(repo_status.branch.clone()));
+                    }
+                    this.git_repo_status = repo_status;
                     this.workspace_activity_cwd = activity_key;
                     this.sync_commit_selection_for_cwd(&cwd);
                     cx.notify();
@@ -4165,10 +4694,34 @@ impl Render for BresoWorkspace {
                     if this.open_context_menu.is_some()
                         || this.proxy_menu_open
                         || this.external_menu_open
+                        || this.git_branch_menu_open
+                        || this.git_more_menu_open
                     {
                         this.open_context_menu = None;
                         this.proxy_menu_open = false;
                         this.external_menu_open = false;
+                        this.git_branch_menu_open = false;
+                        this.git_more_menu_open = false;
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                if this.right_panel_resizing {
+                    let win_w: f32 = window.viewport_size().width.into();
+                    let cur_x: f32 = ev.position.x.into();
+                    let next_w = (win_w - cur_x).clamp(260.0, 560.0);
+                    if (this.right_panel_width - next_w).abs() >= 1.0 {
+                        this.right_panel_width = next_w;
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _w, cx| {
+                    if this.right_panel_resizing {
+                        this.right_panel_resizing = false;
                         cx.notify();
                     }
                 }),
@@ -4179,10 +4732,14 @@ impl Render for BresoWorkspace {
                     if this.open_context_menu.is_some()
                         || this.proxy_menu_open
                         || this.external_menu_open
+                        || this.git_branch_menu_open
+                        || this.git_more_menu_open
                     {
                         this.open_context_menu = None;
                         this.proxy_menu_open = false;
                         this.external_menu_open = false;
+                        this.git_branch_menu_open = false;
+                        this.git_more_menu_open = false;
                         cx.notify();
                     }
                 }),
@@ -4211,7 +4768,7 @@ impl Render for BresoWorkspace {
                     .child(self.terminal_view.clone()),
             );
 
-        if self.companion_open && self.active_session_id.is_some() {
+        if self.is_active_companion_open() {
             let active_info = self.active_session_info();
             let comp_loc = active_info
                 .as_ref()

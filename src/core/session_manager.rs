@@ -162,6 +162,13 @@ impl LiveTerminalSession {
             .snapshot()
     }
 
+    pub fn clear_captured_links(&self) {
+        self.artifacts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_links();
+    }
+
     pub fn artifacts_count(&self) -> usize {
         self.artifacts
             .lock()
@@ -213,7 +220,10 @@ impl LiveTerminalSession {
                 .unwrap_or_else(|e| e.into_inner())
                 .note_input(s, Instant::now());
             let should_auto_title = {
-                let info = self.info.lock().unwrap_or_else(|e| e.into_inner());
+                let mut info = self.info.lock().unwrap_or_else(|e| e.into_inner());
+                if info.status == SessionStatus::Attention {
+                    info.status = SessionStatus::Idle;
+                }
                 !info.custom_title
             };
             if should_auto_title {
@@ -731,14 +741,20 @@ impl SessionManager {
                         let mut act = sess.activity.lock().unwrap_or_else(|e| e.into_inner());
                         let quiet_for = now.saturating_duration_since(act.last_substantive_output);
                         if quiet_for >= Duration::from_millis(2400) {
-                            let ran_for = act.clear_running().unwrap_or_default();
+                            let (ran_for, user_initiated) = act.clear_running_with_origin();
                             drop(act);
-                            let next = if ran_for >= Duration::from_secs(4) {
+                            let mut info = sess.info.lock().unwrap_or_else(|e| e.into_inner());
+                            let is_agent = info.agent_id != "shell";
+                            let next = if is_agent
+                                && user_initiated
+                                && ran_for.unwrap_or_default() >= Duration::from_secs(4)
+                            {
                                 SessionStatus::Attention
                             } else {
                                 SessionStatus::Idle
                             };
-                            sess.info.lock().unwrap_or_else(|e| e.into_inner()).status = next;
+                            info.status = next;
+                            drop(info);
                             ui_ver_w.fetch_add(1, Ordering::Release);
                         }
                     }
@@ -1224,11 +1240,19 @@ impl SessionManager {
                                 }
                             }
                             if saw_real_bel {
+                                let user_initiated = session_for_reader
+                                    .activity
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .running_was_user_initiated();
                                 let mut info = session_for_reader
                                     .info
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner());
-                                if info.status == SessionStatus::Running {
+                                if info.status == SessionStatus::Running
+                                    && info.agent_id != "shell"
+                                    && user_initiated
+                                {
                                     info.status = SessionStatus::Attention;
                                     ui_ver_reader.fetch_add(1, Ordering::Release);
                                 }
@@ -1431,6 +1455,11 @@ fn apply_deterministic_status(
     ui_version: &Arc<AtomicU64>,
     signal: DeterministicStatus,
 ) {
+    let uses_done_hook = sess.has_done_hook.load(Ordering::Acquire);
+    let (prev_status, is_agent) = {
+        let info = sess.info.lock().unwrap_or_else(|e| e.into_inner());
+        (info.status.clone(), info.agent_id != "shell")
+    };
     let next = match signal {
         DeterministicStatus::Working => {
             sess.activity
@@ -1439,12 +1468,33 @@ fn apply_deterministic_status(
                 .note_running_external(Instant::now());
             SessionStatus::Running
         }
-        DeterministicStatus::Attention | DeterministicStatus::Done => {
+        DeterministicStatus::Attention => {
             sess.activity
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clear_running();
-            SessionStatus::Attention
+            if is_agent {
+                SessionStatus::Attention
+            } else {
+                SessionStatus::Idle
+            }
+        }
+        DeterministicStatus::Done => {
+            let (_, user_initiated) = sess
+                .activity
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear_running_with_origin();
+            // Prevent stray `OSC 9;4;0` (clear progress bar) emitted at startup, on idle prompts,
+            // or in bare shells from falsely promoting a session to `Attention`.
+            if is_agent
+                && prev_status == SessionStatus::Running
+                && (uses_done_hook || user_initiated)
+            {
+                SessionStatus::Attention
+            } else {
+                SessionStatus::Idle
+            }
         }
         DeterministicStatus::Idle => {
             sess.activity
@@ -1546,5 +1596,115 @@ mod tests {
         };
         // Must return immediately even when receiver is stalled and channel is full
         proxy.send_event(TermEvent::PtyWrite("\x1b[6n".to_string()));
+    }
+
+    fn make_test_session(
+        agent_id: &str,
+        status: SessionStatus,
+        has_done_hook: bool,
+    ) -> LiveTerminalSession {
+        let pty_tx = Arc::new(Mutex::new(None));
+        let dirty = Arc::new(AtomicU64::new(1));
+        let notify = Arc::new(Notify::new());
+        let proxy = TermEventProxy {
+            pty_tx: Arc::clone(&pty_tx),
+            dirty_gen: Arc::clone(&dirty),
+            dirty_notify: Arc::clone(&notify),
+        };
+        let term = Term::new(
+            TermConfig::default(),
+            &GridSize { cols: 40, rows: 10 },
+            proxy,
+        );
+        let mut info = PersistedTask {
+            id: "t-1".into(),
+            project_id: "p-1".into(),
+            agent_id: agent_id.into(),
+            agent_name: agent_id.into(),
+            title: "Test".into(),
+            custom_title: false,
+            cwd: "/tmp".into(),
+            target: WorkspaceTarget::Local,
+            worktree_path: None,
+            worktree_branch: None,
+            proxy_mode: ProxyMode::InheritShell,
+            created_at: 0,
+            last_active_at: 0,
+        }
+        .to_stopped_session_info();
+        info.status = status;
+        info.is_live = true;
+        LiveTerminalSession {
+            info: Mutex::new(info),
+            term: Arc::new(FairMutex::new(term)),
+            dirty_gen: dirty,
+            dirty_notify: notify,
+            pty_tx,
+            master: Mutex::new(None),
+            child: Mutex::new(None),
+            process_guard: Mutex::new(None),
+            run_id: AtomicU64::new(1),
+            closed: AtomicBool::new(false),
+            has_working_hook: AtomicBool::new(false),
+            has_done_hook: AtomicBool::new(has_done_hook),
+            primary_agent_id: Mutex::new(agent_id.into()),
+            primary_agent_name: Mutex::new(agent_id.into()),
+            known_agents: Mutex::new(Vec::new()),
+            input_capture: Mutex::new(PromptInputCapture::default()),
+            activity: Mutex::new(OutputActivityTracker::new(Instant::now())),
+            last_cols: Mutex::new(40),
+            last_rows: Mutex::new(10),
+            runtime_dir: Mutex::new(None),
+            child_pid: Mutex::new(None),
+            session_started_at: AtomicU64::new(0),
+            last_saved_snapshot_gen: AtomicU64::new(0),
+            artifacts: Mutex::new(SessionArtifactTracker::default()),
+        }
+    }
+
+    #[test]
+    fn osc_progress_clear_on_idle_or_unprompted_session_never_triggers_attention() {
+        let ui_ver = Arc::new(AtomicU64::new(0));
+
+        // Idle agent receiving OSC 9;4;0 (Done) on startup/prompt stays Idle
+        let idle_agent = make_test_session("agy", SessionStatus::Idle, false);
+        apply_deterministic_status(&idle_agent, &ui_ver, DeterministicStatus::Done);
+        assert_eq!(idle_agent.info_snapshot().status, SessionStatus::Idle);
+
+        // Unprompted Running agent (e.g. startup progress bar) receiving Done stays Idle
+        let replay_agent = make_test_session("agy", SessionStatus::Idle, false);
+        apply_deterministic_status(&replay_agent, &ui_ver, DeterministicStatus::Working);
+        assert_eq!(replay_agent.info_snapshot().status, SessionStatus::Running);
+        apply_deterministic_status(&replay_agent, &ui_ver, DeterministicStatus::Done);
+        assert_eq!(replay_agent.info_snapshot().status, SessionStatus::Idle);
+
+        // Bare shell receiving Working -> Done or Attention stays Idle
+        let shell = make_test_session("shell", SessionStatus::Idle, false);
+        shell
+            .activity
+            .lock()
+            .unwrap()
+            .note_input("\r", Instant::now());
+        apply_deterministic_status(&shell, &ui_ver, DeterministicStatus::Working);
+        apply_deterministic_status(&shell, &ui_ver, DeterministicStatus::Done);
+        assert_eq!(shell.info_snapshot().status, SessionStatus::Idle);
+
+        // User-prompted agent receiving Working -> Done transitions to Attention
+        let active_agent = make_test_session("agy", SessionStatus::Idle, false);
+        active_agent
+            .activity
+            .lock()
+            .unwrap()
+            .note_input("\r", Instant::now());
+        apply_deterministic_status(&active_agent, &ui_ver, DeterministicStatus::Working);
+        apply_deterministic_status(&active_agent, &ui_ver, DeterministicStatus::Done);
+        assert_eq!(
+            active_agent.info_snapshot().status,
+            SessionStatus::Attention
+        );
+
+        // Typing into an Attention session immediately clears Attention -> Idle
+        active_agent.write_bytes(b"y");
+        assert_eq!(active_agent.info_snapshot().status, SessionStatus::Idle);
     }
 }

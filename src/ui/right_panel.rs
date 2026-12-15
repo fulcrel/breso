@@ -1,17 +1,96 @@
 use crate::artifacts::{
-    format_relative_age, open_path_in_system, open_url_in_browser, reveal_in_finder, CapturedFile,
-    CapturedLink, ChangeKind, GitFileChange, LinkCategory, SessionArtifactsSnapshot,
+    open_path_in_system, open_url_in_browser, reveal_in_finder, CapturedFile, CapturedLink,
+    ChangeKind, GitFileChange, LinkCategory, SessionArtifactsSnapshot,
 };
 use crate::git_ops;
 use crate::platform;
 use crate::ui::icons::{icon, IconKind};
-use crate::ui::workspace::{BresoWorkspace, LinkSortMode, RightPanelTab};
+use crate::ui::workspace::{
+    BresoWorkspace, ChangesStatusFilter, ChangesViewMode, LinksCategoryFilter, LinksViewMode,
+    RightPanelTab,
+};
 use crate::ui::{file_type_color, palette, render_windows_caption_buttons, ThemeChrome};
 use gpui::{
     div, prelude::*, px, AnyElement, ClipboardItem, Context, FontWeight, IntoElement, MouseButton,
     MouseDownEvent, Rgba, Window, WindowControlArea,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+#[derive(Debug, Clone)]
+pub(crate) struct DomainLinkGroup {
+    pub host: String,
+    pub has_output: bool,
+    pub max_seq: u64,
+    pub links: Vec<CapturedLink>,
+}
+
+impl DomainLinkGroup {
+    pub fn default_collapsed(&self) -> bool {
+        !self.has_output && self.links.len() > 3
+    }
+}
+
+pub(crate) fn matches_status_filter(kind: ChangeKind, filter: ChangesStatusFilter) -> bool {
+    match filter {
+        ChangesStatusFilter::All => true,
+        ChangesStatusFilter::Modified => {
+            matches!(kind, ChangeKind::Modified | ChangeKind::Renamed)
+        }
+        ChangesStatusFilter::Added => kind == ChangeKind::Added,
+        ChangesStatusFilter::Deleted => kind == ChangeKind::Deleted,
+    }
+}
+
+/// Groups file changes by their relative parent directory (`""` = repo root) for scalable Tree View.
+pub(crate) fn group_changes_by_dir(changes: &[GitFileChange]) -> Vec<(String, Vec<GitFileChange>)> {
+    let mut map: BTreeMap<String, Vec<GitFileChange>> = BTreeMap::new();
+    for ch in changes {
+        map.entry(ch.dir_part.clone()).or_default().push(ch.clone());
+    }
+    let mut out: Vec<(String, Vec<GitFileChange>)> = map.into_iter().collect();
+    for (_, files) in &mut out {
+        files.sort_by(|a, b| {
+            a.filename
+                .to_lowercase()
+                .cmp(&b.filename.to_lowercase())
+                .then_with(|| a.rel_path.cmp(&b.rel_path))
+        });
+    }
+    out
+}
+
+/// Aggregates links by lowercase domain, pinning output-bearing domains (localhost / PR / docs)
+/// at the top and sorting by latest activity so 50–200 links stay scannable in seconds.
+pub(crate) fn group_links_by_domain(links: &[CapturedLink]) -> Vec<DomainLinkGroup> {
+    let mut by_host: HashMap<String, DomainLinkGroup> = HashMap::new();
+    for link in links {
+        let key = link.host.to_ascii_lowercase();
+        let entry = by_host.entry(key).or_insert_with(|| DomainLinkGroup {
+            host: link.host.clone(),
+            has_output: false,
+            max_seq: 0,
+            links: Vec::new(),
+        });
+        if link.category == LinkCategory::Output {
+            entry.has_output = true;
+        }
+        if link.last_seen_seq > entry.max_seq {
+            entry.max_seq = link.last_seen_seq;
+        }
+        entry.links.push(link.clone());
+    }
+    let mut groups: Vec<DomainLinkGroup> = by_host.into_values().collect();
+    for g in &mut groups {
+        g.links.sort_by_key(|l| std::cmp::Reverse(l.last_seen_seq));
+    }
+    groups.sort_by(|a, b| {
+        b.has_output
+            .cmp(&a.has_output)
+            .then_with(|| b.max_seq.cmp(&a.max_seq))
+            .then_with(|| a.host.cmp(&b.host))
+    });
+    groups
+}
 
 impl BresoWorkspace {
     pub(crate) fn render_right_panel(
@@ -27,6 +106,8 @@ impl BresoWorkspace {
             .as_ref()
             .map(|s| s.cwd.clone())
             .or_else(|| self.config.projects.first().map(|p| p.path.clone()));
+        let is_active_ssh = active_info.as_ref().is_some_and(|s| s.target.is_ssh());
+        let is_local_git = self.workspace_activity.is_git_repo && !is_active_ssh;
 
         let artifacts: SessionArtifactsSnapshot = self
             .active_session_id
@@ -35,19 +116,13 @@ impl BresoWorkspace {
             .map(|s| s.artifacts_snapshot())
             .unwrap_or_default();
 
-        // Deduplicated count of files touched or linked in THIS session
-        let session_fs_set: HashSet<&str> = self
-            .workspace_activity
-            .session_fs_files
-            .iter()
-            .map(|f| f.abs_path.as_str())
-            .collect();
-        let extra_ref_files = artifacts
-            .mentioned_files
-            .iter()
-            .filter(|f| !session_fs_set.contains(f.path.as_str()))
-            .count();
-        let session_files_total = self.workspace_activity.session_fs_files.len() + extra_ref_files;
+        // Tab badge count: in Git repos show total Git changes so user immediately sees shippable work;
+        // in non-Git folders show session files touched.
+        let changes_badge_count = if self.workspace_activity.is_git_repo {
+            self.workspace_activity.git_changes.len()
+        } else {
+            self.workspace_activity.session_fs_files.len()
+        };
 
         let links_total = artifacts.links.len();
         let has_output_links = artifacts
@@ -56,8 +131,7 @@ impl BresoWorkspace {
             .any(|l| l.category == LinkCategory::Output);
         let filter_q = self.right_filter.trim().to_lowercase();
 
-        // Fixed orthogonal 3-Tab Header (never shifts between Git and non-Git folders, zero duplication):
-        // Changes (This Session + collapsed Other Git / Recent) | Links (Output + Referenced) | Files (Tree)
+        // 1) Fixed Header
         let mut header_actions = div()
             .flex_shrink_0()
             .flex()
@@ -134,8 +208,8 @@ impl BresoWorkspace {
                     .gap(px(3.0))
                     .child(tab_btn(
                         lang.t("Changes", "变更"),
-                        if session_files_total > 0 {
-                            Some(session_files_total)
+                        if changes_badge_count > 0 {
+                            Some(changes_badge_count)
                         } else {
                             None
                         },
@@ -184,65 +258,17 @@ impl BresoWorkspace {
             )
             .child(header_actions);
 
-        // Single-row Filter + Context Control + Finder toolbar
-        let mut toolbar = div()
-            .flex_shrink_0()
-            .px_2()
-            .py(px(6.0))
-            .border_b_1()
-            .border_color(chrome.border)
-            .flex()
-            .items_center()
-            .gap_1()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(self.right_filter_input.clone()),
-            );
+        // 2) Fixed Search + Context Filter Toolbar
+        let mut search_row = div().flex().items_center().gap_1().child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(self.right_filter_input.clone()),
+        );
 
-        if self.right_panel_tab == RightPanelTab::Links {
-            let lbl = match self.link_sort {
-                LinkSortMode::Recent => lang.t("Recent", "最近"),
-                LinkSortMode::Host => lang.t("Domain", "域名"),
-            };
-            toolbar = toolbar.child(
-                div()
-                    .h(px(24.0))
-                    .px_1p5()
-                    .rounded(px(5.0))
-                    .bg(chrome.surface)
-                    .border_1()
-                    .border_color(chrome.border)
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .text_size(px(10.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(palette::text_secondary())
-                    .hover(|s| {
-                        s.bg(palette::surface_hover())
-                            .text_color(palette::text_primary())
-                    })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _w, cx| {
-                            this.link_sort = match this.link_sort {
-                                LinkSortMode::Recent => LinkSortMode::Host,
-                                LinkSortMode::Host => LinkSortMode::Recent,
-                            };
-                            cx.notify();
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .child(format!("⇅ {lbl}")),
-            );
-        }
-
-        let is_active_ssh = active_info.as_ref().is_some_and(|s| s.target.is_ssh());
         if !is_active_ssh {
             if let Some(cwd) = active_cwd.clone() {
-                toolbar = toolbar.child(
+                search_row = search_row.child(
                     div()
                         .w(px(24.0))
                         .h(px(24.0))
@@ -264,6 +290,28 @@ impl BresoWorkspace {
             }
         }
 
+        let mut toolbar = div()
+            .flex_shrink_0()
+            .px_2()
+            .py(px(5.5))
+            .border_b_1()
+            .border_color(chrome.border)
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(search_row);
+
+        match self.right_panel_tab {
+            RightPanelTab::Changes => {
+                toolbar = toolbar.child(self.render_changes_filter_bar(chrome, cx));
+            }
+            RightPanelTab::Links => {
+                toolbar = toolbar.child(self.render_links_filter_bar(links_total, chrome, cx));
+            }
+            RightPanelTab::Files => {}
+        }
+
+        // 3) Scrollable Middle Body
         let body: AnyElement = match self.right_panel_tab {
             RightPanelTab::Changes => self
                 .render_changes_tab(&artifacts, &filter_q, chrome, cx)
@@ -276,35 +324,756 @@ impl BresoWorkspace {
                 .into_any_element(),
         };
 
-        div()
-            .flex_shrink_0()
-            .w(px(310.0))
+        // 4) Assemble 3-zone fixed panel column
+        let mut panel_col = div()
+            .flex_1()
+            .min_w_0()
             .h_full()
             .flex()
             .flex_col()
             .min_h_0()
             .bg(chrome.sidebar_bg)
-            .border_l_1()
+            .child(header);
+
+        // Fixed Git Repo Status Bar + optional Branch / More inline menus (Changes tab, local Git only)
+        if self.right_panel_tab == RightPanelTab::Changes && is_local_git {
+            panel_col =
+                panel_col.child(self.render_git_status_bar(active_info.as_ref(), chrome, cx));
+        }
+
+        panel_col = panel_col.child(toolbar).child(
+            div()
+                .id("breso-right-panel-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .px_1p5()
+                .py_1p5()
+                .child(body),
+        );
+
+        // Fixed Bottom Sticky Git Dock (NEVER scrolled out of view regardless of file count!)
+        if self.right_panel_tab == RightPanelTab::Changes && is_local_git {
+            let show_dock = !self.workspace_activity.git_changes.is_empty()
+                || self.git_repo_status.ahead > 0
+                || self.commit_amend
+                || self.last_git_op.is_some()
+                || self.pending_discard.is_some()
+                || active_info
+                    .as_ref()
+                    .is_some_and(|s| s.worktree_branch.is_some());
+            if show_dock {
+                panel_col =
+                    panel_col.child(self.render_sticky_git_dock(active_info.as_ref(), chrome, cx));
+            }
+        }
+
+        // Left 4px drag-resize border handle
+        let resize_handle = div()
+            .flex_shrink_0()
+            .w(px(4.0))
+            .h_full()
+            .cursor_col_resize()
+            .bg(if self.right_panel_resizing {
+                palette::accent()
+            } else {
+                chrome.border
+            })
+            .hover(|s| s.bg(palette::accent()))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _w, cx| {
+                    this.right_panel_resizing = true;
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            );
+
+        div()
+            .flex_shrink_0()
+            .w(px(self.right_panel_width))
+            .h_full()
+            .flex()
+            .flex_row()
+            .min_h_0()
+            .child(resize_handle)
+            .child(panel_col)
+    }
+
+    // ─── Fixed Top Git Status Bar + Inline Branch & More Drawers ─────────────────────────
+
+    fn render_git_status_bar(
+        &self,
+        active_info: Option<&crate::models::SessionInfo>,
+        chrome: ThemeChrome,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let lang = self.config.language;
+        let st = &self.git_repo_status;
+        let is_worktree = active_info.is_some_and(|s| s.worktree_branch.is_some());
+        let branch_name = if !st.branch.is_empty() {
+            st.branch.clone()
+        } else {
+            active_info
+                .and_then(|s| s.git_branch.clone())
+                .unwrap_or_else(|| "HEAD".to_string())
+        };
+        let running = self.git_op_running;
+
+        let mut wrapper = div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .border_b_1()
             .border_color(chrome.border)
-            .child(header)
-            .child(toolbar)
+            .bg(chrome.topbar_bg);
+
+        let mut row = div()
+            .px_2()
+            .py(px(5.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_1();
+
+        // Left: Clickable branch pill + Worktree badge + Ahead/Behind
+        let mut left = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .min_w_0()
+            .flex_1()
             .child(
                 div()
-                    .id("breso-right-panel-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
                     .px_1p5()
-                    .py_1p5()
-                    .child(body),
+                    .py(px(2.0))
+                    .rounded(px(4.5))
+                    .bg(if self.git_branch_menu_open {
+                        palette::accent_soft()
+                    } else {
+                        chrome.surface
+                    })
+                    .border_1()
+                    .border_color(if self.git_branch_menu_open {
+                        palette::accent_border()
+                    } else {
+                        chrome.border
+                    })
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .min_w_0()
+                    .hover(|s| s.bg(palette::surface_hover()))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _w, cx| {
+                            this.git_branch_menu_open = !this.git_branch_menu_open;
+                            this.git_more_menu_open = false;
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(10.0))
+                            .text_color(palette::accent())
+                            .child("⎇"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette::text_primary())
+                            .truncate()
+                            .child(branch_name),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(8.5))
+                            .text_color(palette::text_muted())
+                            .child("▾"),
+                    ),
+            );
+
+        if is_worktree {
+            left = left.child(
+                div()
+                    .flex_shrink_0()
+                    .px_1()
+                    .py(px(1.0))
+                    .rounded(px(3.5))
+                    .bg(palette::ref_purple_soft())
+                    .text_size(px(9.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette::ref_purple())
+                    .child("wt"),
+            );
+        }
+
+        if st.ahead > 0 || st.behind > 0 {
+            let mut sync_txt = String::new();
+            if st.ahead > 0 {
+                sync_txt.push_str(&format!("↑{}", st.ahead));
+            }
+            if st.behind > 0 {
+                if !sync_txt.is_empty() {
+                    sync_txt.push(' ');
+                }
+                sync_txt.push_str(&format!("↓{}", st.behind));
+            }
+            left = left.child(
+                div()
+                    .flex_shrink_0()
+                    .px_1()
+                    .py(px(1.0))
+                    .rounded(px(3.5))
+                    .bg(chrome.surface)
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if st.behind > 0 {
+                        palette::diff_amber()
+                    } else {
+                        palette::status_running()
+                    })
+                    .child(sync_txt),
+            );
+        }
+
+        // Right: Sync (Pull) button + More (`⋯`) menu button
+        let right = div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .px_1p5()
+                    .py(px(2.0))
+                    .rounded(px(4.5))
+                    .bg(chrome.surface)
+                    .border_1()
+                    .border_color(chrome.border)
+                    .cursor_pointer()
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if running {
+                        palette::text_muted()
+                    } else {
+                        palette::text_secondary()
+                    })
+                    .hover(|s| {
+                        s.bg(palette::surface_hover())
+                            .text_color(palette::text_primary())
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _w, cx| {
+                            this.run_git_pull(cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(if st.behind > 0 {
+                        format!("↓ {}", lang.t("Pull", "拉取"))
+                    } else {
+                        lang.t("Sync", "同步").to_string()
+                    }),
+            )
+            .child(
+                div()
+                    .w(px(22.0))
+                    .h(px(20.0))
+                    .rounded(px(4.5))
+                    .bg(if self.git_more_menu_open {
+                        palette::accent_soft()
+                    } else {
+                        chrome.surface
+                    })
+                    .border_1()
+                    .border_color(if self.git_more_menu_open {
+                        palette::accent_border()
+                    } else {
+                        chrome.border
+                    })
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(palette::text_secondary())
+                    .hover(|s| s.bg(palette::surface_hover()))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _w, cx| {
+                            this.git_more_menu_open = !this.git_more_menu_open;
+                            this.git_branch_menu_open = false;
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child("⋯"),
+            );
+
+        row = row.child(left).child(right);
+        wrapper = wrapper.child(row);
+
+        // Inline Branch Switcher Drawer (never clipped by scroll container)
+        if self.git_branch_menu_open {
+            let mut br_box = div()
+                .mx_2()
+                .mb_1p5()
+                .p_1p5()
+                .rounded(px(6.0))
+                .bg(chrome.surface)
+                .border_1()
+                .border_color(chrome.border)
+                .flex()
+                .flex_col()
+                .gap_1()
+                .on_mouse_down(MouseButton::Left, |_, _w, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(self.new_branch_input.clone()),
+                        )
+                        .child(
+                            div()
+                                .px_1p5()
+                                .py(px(3.0))
+                                .rounded(px(4.5))
+                                .bg(palette::accent_soft())
+                                .border_1()
+                                .border_color(palette::accent_border())
+                                .cursor_pointer()
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette::accent())
+                                .hover(|s| s.bg(palette::surface_hover()))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _w, cx| {
+                                        this.run_git_create_branch(cx);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child(lang.t("+ New", "+ 新建")),
+                        ),
+                );
+
+            let mut list = div()
+                .id("git-branch-switcher-list")
+                .max_h(px(150.0))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(1.0));
+            for br in &st.branches {
+                let is_cur = *br == st.branch;
+                let br_target = br.clone();
+                list = list.child(
+                    div()
+                        .h(px(23.0))
+                        .px_1p5()
+                        .rounded(px(4.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .cursor_pointer()
+                        .bg(if is_cur {
+                            palette::accent_soft()
+                        } else {
+                            gpui::rgba(0x00000000)
+                        })
+                        .hover(|s| s.bg(palette::surface_hover()))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _w, cx| {
+                                if !is_cur {
+                                    this.run_git_switch_branch(&br_target, cx);
+                                } else {
+                                    this.git_branch_menu_open = false;
+                                    cx.notify();
+                                }
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(if is_cur {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if is_cur {
+                                    palette::accent()
+                                } else {
+                                    palette::text_primary()
+                                })
+                                .truncate()
+                                .child(br.clone()),
+                        )
+                        .when(is_cur, |d| {
+                            d.child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(palette::accent())
+                                    .child("✓"),
+                            )
+                        }),
+                );
+            }
+            br_box = br_box.child(list);
+            wrapper = wrapper.child(br_box);
+        }
+
+        // Inline More Git Actions Drawer (`⋯`)
+        if self.git_more_menu_open {
+            let sel_items: Vec<(String, ChangeKind)> = self
+                .workspace_activity
+                .git_changes
+                .iter()
+                .filter(|c| self.selected_commit_paths.contains(&c.rel_path))
+                .map(|c| (c.rel_path.clone(), c.kind))
+                .collect();
+            let sel_n = sel_items.len();
+            let has_changes = !self.workspace_activity.git_changes.is_empty();
+            let stash_n = st.stash_count;
+
+            let mut menu = div()
+                .mx_2()
+                .mb_1p5()
+                .p_1()
+                .rounded(px(6.0))
+                .bg(chrome.surface)
+                .border_1()
+                .border_color(chrome.border)
+                .flex()
+                .flex_col()
+                .gap(px(1.5))
+                .on_mouse_down(MouseButton::Left, |_, _w, cx| cx.stop_propagation());
+
+            if has_changes {
+                menu = menu.child(more_menu_item(
+                    lang.t("Stash Changes (git stash -u)", "暂存当前更改 (Stash)"),
+                    palette::text_primary(),
+                    cx.listener(|this, _, _w, cx| {
+                        this.run_git_stash_push(cx);
+                        cx.stop_propagation();
+                    }),
+                ));
+            }
+            if stash_n > 0 {
+                let pop_lbl = if lang.is_zh() {
+                    format!("恢复暂存 (Stash Pop · {stash_n})")
+                } else {
+                    format!("Pop Latest Stash ({stash_n})")
+                };
+                menu = menu.child(more_menu_item_owned(
+                    pop_lbl,
+                    palette::text_primary(),
+                    cx.listener(|this, _, _w, cx| {
+                        this.run_git_stash_pop(cx);
+                        cx.stop_propagation();
+                    }),
+                ));
+            }
+            if sel_n > 0 {
+                let disc_lbl = if lang.is_zh() {
+                    format!("撤回已勾选的 {sel_n} 个文件 (Discard)…")
+                } else {
+                    format!("Discard {sel_n} Selected File(s)…")
+                };
+                let confirm_label = if lang.is_zh() {
+                    format!("已勾选的 {sel_n} 个文件")
+                } else {
+                    format!("{sel_n} selected file(s)")
+                };
+                menu = menu.child(more_menu_item_owned(
+                    disc_lbl,
+                    palette::status_danger(),
+                    cx.listener(move |this, _, _w, cx| {
+                        this.request_git_discard(confirm_label.clone(), sel_items.clone(), cx);
+                        cx.stop_propagation();
+                    }),
+                ));
+            }
+            if is_worktree {
+                menu = menu.child(div().my_0p5().h(px(1.0)).w_full().bg(chrome.border));
+                menu = menu.child(more_menu_item(
+                    lang.t("Merge Worktree into Main Repo", "将 Worktree 合并回主分支"),
+                    palette::accent(),
+                    cx.listener(|this, _, _w, cx| {
+                        this.run_git_merge_worktree(cx);
+                        cx.stop_propagation();
+                    }),
+                ));
+            }
+
+            menu = menu
+                .child(div().my_0p5().h(px(1.0)).w_full().bg(chrome.border))
+                .child(more_menu_item(
+                    lang.t("Open in Companion Shell (⌘⇧\\)", "在伴随终端中打开 (⌘⇧\\)"),
+                    palette::text_secondary(),
+                    cx.listener(|this, _, window, cx| {
+                        this.git_more_menu_open = false;
+                        this.open_companion_shell_with_command(None, window, cx);
+                        cx.stop_propagation();
+                    }),
+                ))
+                .child(more_menu_item(
+                    lang.t(
+                        "Launch lazygit in Companion Shell",
+                        "在伴随终端启动 lazygit",
+                    ),
+                    palette::text_secondary(),
+                    cx.listener(|this, _, window, cx| {
+                        this.git_more_menu_open = false;
+                        this.open_companion_shell_with_command(
+                            Some("lazygit".to_string()),
+                            window,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    }),
+                ));
+
+            wrapper = wrapper.child(menu);
+        }
+
+        wrapper
+    }
+
+    // ─── Filter & View Control Bars ──────────────────────────────────────────────────────
+
+    fn render_changes_filter_bar(
+        &self,
+        chrome: ThemeChrome,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let lang = self.config.language;
+        let cur = self.changes_status_filter;
+        let is_tree = self.changes_view_mode == ChangesViewMode::Tree;
+
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.5))
+                    .child(mini_filter_pill(
+                        lang.t("All", "全部"),
+                        cur == ChangesStatusFilter::All,
+                        palette::accent(),
+                        palette::accent_soft(),
+                        cx.listener(|this, _, _w, cx| {
+                            this.changes_status_filter = ChangesStatusFilter::All;
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    ))
+                    .child(mini_filter_pill(
+                        "M",
+                        cur == ChangesStatusFilter::Modified,
+                        palette::diff_amber(),
+                        palette::diff_amber_soft(),
+                        cx.listener(|this, _, _w, cx| {
+                            this.changes_status_filter = ChangesStatusFilter::Modified;
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    ))
+                    .child(mini_filter_pill(
+                        "A",
+                        cur == ChangesStatusFilter::Added,
+                        palette::status_running(),
+                        gpui::rgba(0x22c55e24),
+                        cx.listener(|this, _, _w, cx| {
+                            this.changes_status_filter = ChangesStatusFilter::Added;
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    ))
+                    .child(mini_filter_pill(
+                        "D",
+                        cur == ChangesStatusFilter::Deleted,
+                        palette::status_danger(),
+                        gpui::rgba(0xef444424),
+                        cx.listener(|this, _, _w, cx| {
+                            this.changes_status_filter = ChangesStatusFilter::Deleted;
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .px_1p5()
+                    .py(px(1.5))
+                    .rounded(px(4.0))
+                    .bg(chrome.surface)
+                    .border_1()
+                    .border_color(chrome.border)
+                    .cursor_pointer()
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette::text_secondary())
+                    .hover(|s| {
+                        s.bg(palette::surface_hover())
+                            .text_color(palette::text_primary())
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _w, cx| {
+                            this.changes_view_mode = match this.changes_view_mode {
+                                ChangesViewMode::Tree => ChangesViewMode::Flat,
+                                ChangesViewMode::Flat => ChangesViewMode::Tree,
+                            };
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(if is_tree {
+                        lang.t("⊞ Tree", "⊞ 树形")
+                    } else {
+                        lang.t("≡ Flat", "≡ 平铺")
+                    }),
             )
     }
 
-    /// Tab 1: Changes — unified, zero-duplication file changes workspace:
-    /// 1) `This Session` (default expanded): files written during this session (Git, gitignored, or non-Git)
-    ///    + agent-emitted `file://` / project artifacts. Git files click straight into Red/Green Diff!
-    /// 2) `Other Git Changes` (Git repo) or `Recent in Folder` (non-Git) — collapsed by default so
-    ///    pre-existing repo debt never floods the session view, yet 1 click away for full Review.
+    fn render_links_filter_bar(
+        &self,
+        links_total: usize,
+        chrome: ThemeChrome,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let lang = self.config.language;
+        let cat = self.links_category_filter;
+        let by_domain = self.links_view_mode == LinksViewMode::ByDomain;
+
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.5))
+                    .child(mini_filter_pill(
+                        lang.t("All", "全部"),
+                        cat == LinksCategoryFilter::All,
+                        palette::accent(),
+                        palette::accent_soft(),
+                        cx.listener(|this, _, _w, cx| {
+                            this.links_category_filter = LinksCategoryFilter::All;
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    ))
+                    .child(mini_filter_pill(
+                        lang.t("Output", "产出"),
+                        cat == LinksCategoryFilter::Output,
+                        palette::link_blue(),
+                        palette::link_blue_soft(),
+                        cx.listener(|this, _, _w, cx| {
+                            this.links_category_filter = LinksCategoryFilter::Output;
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    ))
+                    .child(mini_filter_pill(
+                        lang.t("Ref", "引用"),
+                        cat == LinksCategoryFilter::Reference,
+                        palette::ref_purple(),
+                        palette::ref_purple_soft(),
+                        cx.listener(|this, _, _w, cx| {
+                            this.links_category_filter = LinksCategoryFilter::Reference;
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .px_1p5()
+                            .py(px(1.5))
+                            .rounded(px(4.0))
+                            .bg(chrome.surface)
+                            .border_1()
+                            .border_color(chrome.border)
+                            .cursor_pointer()
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette::text_secondary())
+                            .hover(|s| {
+                                s.bg(palette::surface_hover())
+                                    .text_color(palette::text_primary())
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _w, cx| {
+                                    this.links_view_mode = match this.links_view_mode {
+                                        LinksViewMode::ByDomain => LinksViewMode::Timeline,
+                                        LinksViewMode::Timeline => LinksViewMode::ByDomain,
+                                    };
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(if by_domain {
+                                lang.t("⊞ Domain", "⊞ 域名")
+                            } else {
+                                lang.t("⇅ Recent", "⇅ 时间")
+                            }),
+                    )
+                    .when(links_total > 0, |d| {
+                        d.child(
+                            div()
+                                .px_1()
+                                .py(px(1.5))
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .text_size(px(9.5))
+                                .text_color(palette::text_muted())
+                                .hover(|s| {
+                                    s.bg(palette::surface_hover())
+                                        .text_color(palette::status_danger())
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _w, cx| {
+                                        this.clear_active_session_links(cx);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child(lang.t("Clear", "清空")),
+                        )
+                    }),
+            )
+    }
+
+    // ─── Tab 1: Changes (Tree / Flat + Bulk Select + Separate REF Section) ───────────────
+
     fn render_changes_tab(
         &self,
         artifacts: &SessionArtifactsSnapshot,
@@ -313,10 +1082,15 @@ impl BresoWorkspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let lang = self.config.language;
-        let mut col = div().flex().flex_col().gap_2();
+        let mut col = div().flex().flex_col().gap_1p5();
         let is_git = self.workspace_activity.is_git_repo;
+        let is_ssh = self
+            .active_session_info()
+            .is_some_and(|s| s.target.is_ssh());
+        let is_local_git = is_git && !is_ssh;
+        let status_filter = self.changes_status_filter;
+        let is_tree = self.changes_view_mode == ChangesViewMode::Tree;
 
-        // Lookup table so any file in `This Session` that belongs to Git opens Red/Green Diff seamlessly
         let git_lookup: HashMap<&str, (&str, ChangeKind)> = self
             .workspace_activity
             .git_changes
@@ -329,9 +1103,10 @@ impl BresoWorkspace {
             .session_fs_files
             .iter()
             .filter(|c| {
-                filter_q.is_empty()
-                    || c.rel_path.to_lowercase().contains(filter_q)
-                    || c.status.to_lowercase().contains(filter_q)
+                matches_status_filter(c.kind, status_filter)
+                    && (filter_q.is_empty()
+                        || c.rel_path.to_lowercase().contains(filter_q)
+                        || c.status.to_lowercase().contains(filter_q))
             })
             .cloned()
             .collect();
@@ -343,85 +1118,13 @@ impl BresoWorkspace {
             .map(|c| c.abs_path.clone())
             .collect();
 
-        let ref_files: Vec<CapturedFile> = artifacts
-            .mentioned_files
-            .iter()
-            .filter(|f| {
-                !session_abs.contains(&f.path)
-                    && (filter_q.is_empty() || f.display.to_lowercase().contains(filter_q))
-            })
-            .cloned()
-            .collect();
-
-        let all_session_abs: HashSet<&str> = session_abs
-            .iter()
-            .map(String::as_str)
-            .chain(artifacts.mentioned_files.iter().map(|f| f.path.as_str()))
-            .collect();
-
-        // 1) This Session (expanded by default)
-        let session_count = session_fs.len() + ref_files.len();
-        let sess_collapsed = self.collapsed_right_sections.contains("session_changes");
-        col = col.child(self.collapsible_section_header(
-            "session_changes",
-            lang.t("This Session", "本次会话"),
-            if is_git {
-                IconKind::GitDiff
-            } else {
-                IconKind::FileDoc
-            },
-            session_count,
-            palette::diff_amber(),
-            palette::diff_amber_soft(),
-            sess_collapsed,
-            cx,
-        ));
-
-        if !sess_collapsed {
-            let is_ssh = self
-                .active_session_info()
-                .is_some_and(|s| s.target.is_ssh());
-            if session_count == 0 {
-                let msg = if is_ssh {
-                    self.remote_activity_notice.as_deref().unwrap_or(lang.t(
-                        "Remote SSH · Clean working tree, or connect terminal & click ↻ to refresh.",
-                        "远程 SSH · 工作区暂无变更，或连接终端后点击 ↻ 刷新。",
-                    ))
-                } else if is_git {
-                    lang.t(
-                        "Files created, edited, or linked in this session appear here.",
-                        "本次会话中新建、修改或提及的文件将显示在这里。",
-                    )
-                } else {
-                    lang.t(
-                        "Not a Git repo · Files created or linked in this session appear here.",
-                        "非 Git 仓库 · 本次会话中新建或提及的文件将显示在这里。",
-                    )
-                };
-                col = col.child(empty_hint_owned(msg.to_string()));
-            } else {
-                let mut list = div().flex().flex_col().gap(px(1.0));
-                for ch in &session_fs {
-                    let is_git_file = is_git && git_lookup.contains_key(ch.abs_path.as_str());
-                    list = list.child(self.render_compact_file_row(ch, is_git_file, cx));
-                }
-                for f in &ref_files {
-                    let git_entry = git_lookup.get(f.path.as_str()).copied();
-                    list = list.child(self.render_compact_ref_file_row(f, git_entry, cx));
-                }
-                col = col.child(list);
-            }
-        }
-
-        // 2) Secondary section (strictly deduplicated against Section 1, collapsed by default):
-        //    - Git repo: `Other Git Changes` (click opens Red/Green Diff)
-        //    - Non-Git folder: `Recent in Folder` (click opens File Preview)
         let other_files: Vec<GitFileChange> = if is_git {
             self.workspace_activity
                 .git_changes
                 .iter()
                 .filter(|c| {
-                    !all_session_abs.contains(c.abs_path.as_str())
+                    !session_abs.contains(&c.abs_path)
+                        && matches_status_filter(c.kind, status_filter)
                         && (filter_q.is_empty()
                             || c.rel_path.to_lowercase().contains(filter_q)
                             || c.status.to_lowercase().contains(filter_q))
@@ -433,17 +1136,101 @@ impl BresoWorkspace {
                 .recent_folder_files
                 .iter()
                 .filter(|c| {
-                    !all_session_abs.contains(c.abs_path.as_str())
+                    !session_abs.contains(&c.abs_path)
                         && (filter_q.is_empty() || c.rel_path.to_lowercase().contains(filter_q))
                 })
                 .cloned()
                 .collect()
         };
 
+        let ref_files: Vec<CapturedFile> = artifacts
+            .mentioned_files
+            .iter()
+            .filter(|f| {
+                !session_abs.contains(&f.path)
+                    && !git_lookup.contains_key(f.path.as_str())
+                    && (filter_q.is_empty() || f.display.to_lowercase().contains(filter_q))
+            })
+            .cloned()
+            .collect();
+
+        // 1) This Session (expanded by default)
+        let sess_selectable: Vec<String> = if is_local_git {
+            session_fs
+                .iter()
+                .filter(|c| git_lookup.contains_key(c.abs_path.as_str()))
+                .map(|c| c.rel_path.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let sess_collapsed = self.collapsed_right_sections.contains("session_changes");
+        col = col.child(self.collapsible_section_header_with_bulk(
+            "session_changes",
+            lang.t("This Session", "本次会话"),
+            if is_git {
+                IconKind::GitDiff
+            } else {
+                IconKind::FileDoc
+            },
+            session_fs.len(),
+            palette::diff_amber(),
+            palette::diff_amber_soft(),
+            sess_collapsed,
+            sess_selectable,
+            cx,
+        ));
+
+        if !sess_collapsed {
+            if session_fs.is_empty() {
+                let msg = if is_ssh {
+                    self.remote_activity_notice.as_deref().unwrap_or(lang.t(
+                        "Remote SSH · Clean working tree, or connect terminal & click ↻.",
+                        "远程 SSH · 工作区暂无变更，或连接终端后点击 ↻ 刷新。",
+                    ))
+                } else if is_git {
+                    if !other_files.is_empty() {
+                        lang.t(
+                            "No edits in this session yet (see Other Git Changes below).",
+                            "本次会话尚无新修改（下方有其他未提交变更）。",
+                        )
+                    } else {
+                        lang.t(
+                            "Working tree is clean. Edits in this session appear here.",
+                            "工作区干净。本次会话中的代码修改将显示在这里。",
+                        )
+                    }
+                } else {
+                    lang.t(
+                        "Not a Git repo · Files modified in this session appear here.",
+                        "非 Git 仓库 · 本次会话中修改的文件将显示在这里。",
+                    )
+                };
+                col = col.child(empty_hint_owned(msg.to_string()));
+            } else {
+                col = col.child(self.render_change_file_collection(
+                    "sess",
+                    &session_fs,
+                    is_tree,
+                    is_git,
+                    &git_lookup,
+                    cx,
+                ));
+            }
+        }
+
+        // 2) Other Git Changes (or Recent in Folder for non-Git)
         if !other_files.is_empty() {
-            let other_collapsed = self.collapsed_right_sections.contains("other_changes");
+            let other_selectable: Vec<String> = if is_local_git {
+                other_files.iter().map(|c| c.rel_path.clone()).collect()
+            } else {
+                Vec::new()
+            };
+            // Auto-expand Other Git Changes when This Session is empty so user never wonders where their edits are
+            let other_collapsed =
+                self.collapsed_right_sections.contains("other_changes") && !session_fs.is_empty();
             col = col.child(div().mt_0p5().h(px(1.0)).w_full().bg(chrome.border));
-            col = col.child(self.collapsible_section_header(
+            col = col.child(self.collapsible_section_header_with_bulk(
                 "other_changes",
                 if is_git {
                     lang.t("Other Git Changes", "其他 Git 变更")
@@ -459,66 +1246,394 @@ impl BresoWorkspace {
                 palette::text_muted(),
                 palette::surface(),
                 other_collapsed,
+                other_selectable,
                 cx,
             ));
 
             if !other_collapsed {
+                col = col.child(self.render_change_file_collection(
+                    "other",
+                    &other_files,
+                    is_tree,
+                    is_git,
+                    &git_lookup,
+                    cx,
+                ));
+            }
+        }
+
+        // 3) Mentioned Only (REF) — strictly separated & collapsed by default so reading 40 files never floods Git changes
+        if !ref_files.is_empty() {
+            let ref_collapsed = self.collapsed_right_sections.contains("ref_files");
+            col = col.child(div().mt_0p5().h(px(1.0)).w_full().bg(chrome.border));
+            col = col.child(self.collapsible_section_header(
+                "ref_files",
+                lang.t("Mentioned Only (REF)", "仅提及未修改 (REF)"),
+                IconKind::FileDoc,
+                ref_files.len(),
+                palette::ref_purple(),
+                palette::ref_purple_soft(),
+                ref_collapsed,
+                cx,
+            ));
+            if !ref_collapsed {
                 let mut list = div().flex().flex_col().gap(px(1.0));
-                for ch in &other_files {
-                    list = list.child(self.render_compact_file_row(ch, is_git, cx));
+                for f in &ref_files {
+                    list = list.child(self.render_compact_ref_file_row(f, None, cx));
                 }
                 col = col.child(list);
             }
         }
 
-        // 3) Transparent 3-state Quick Commit / Push / PR card (local Git repos only)
-        let is_ssh = self
-            .active_session_info()
-            .is_some_and(|s| s.target.is_ssh());
-        if is_git
-            && !is_ssh
-            && (!self.workspace_activity.git_changes.is_empty() || self.last_git_op.is_some())
-        {
-            col = col.child(self.render_git_actions_box(chrome, cx));
-        }
-
         col
     }
 
-    fn render_git_actions_box(
+    fn render_change_file_collection(
         &self,
+        scope: &str,
+        files: &[GitFileChange],
+        is_tree: bool,
+        is_git: bool,
+        git_lookup: &HashMap<&str, (&str, ChangeKind)>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let is_ssh = self
+            .active_session_info()
+            .is_some_and(|s| s.target.is_ssh());
+        let mut list = div().flex().flex_col().gap(px(1.0));
+
+        if !is_tree {
+            for ch in files {
+                let is_git_file = is_git && git_lookup.contains_key(ch.abs_path.as_str());
+                list = list.child(self.render_compact_file_row(ch, is_git_file, false, cx));
+            }
+            return list;
+        }
+
+        let groups = group_changes_by_dir(files);
+        for (dir_part, dir_files) in groups {
+            if dir_part.is_empty() {
+                for ch in &dir_files {
+                    let is_git_file = is_git && git_lookup.contains_key(ch.abs_path.as_str());
+                    list = list.child(self.render_compact_file_row(ch, is_git_file, false, cx));
+                }
+                continue;
+            }
+
+            let dir_key = format!("{scope}:{dir_part}");
+            let collapsed = self.collapsed_change_dirs.contains(&dir_key);
+            let dir_git_paths: Vec<String> = if is_git && !is_ssh {
+                dir_files
+                    .iter()
+                    .filter(|c| git_lookup.contains_key(c.abs_path.as_str()))
+                    .map(|c| c.rel_path.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let checked_in_dir = dir_git_paths
+                .iter()
+                .filter(|p| self.selected_commit_paths.contains(p.as_str()))
+                .count();
+            let all_checked = !dir_git_paths.is_empty() && checked_in_dir == dir_git_paths.len();
+            let some_checked = checked_in_dir > 0 && checked_in_dir < dir_git_paths.len();
+            let dir_key_toggle = dir_key.clone();
+            let paths_toggle = dir_git_paths.clone();
+
+            let dir_row = div()
+                .h(px(23.0))
+                .px_1p5()
+                .rounded(px(4.5))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_1()
+                .cursor_pointer()
+                .hover(|s| s.bg(palette::surface_hover()))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _w, cx| {
+                        if !this.collapsed_change_dirs.remove(&dir_key_toggle) {
+                            this.collapsed_change_dirs.insert(dir_key_toggle.clone());
+                        }
+                        cx.notify();
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .min_w_0()
+                        .flex_1()
+                        .when(!dir_git_paths.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .w(px(12.5))
+                                    .h(px(12.5))
+                                    .rounded(px(3.0))
+                                    .border_1()
+                                    .border_color(if all_checked || some_checked {
+                                        palette::accent()
+                                    } else {
+                                        palette::border_strong()
+                                    })
+                                    .bg(if all_checked || some_checked {
+                                        palette::accent_soft()
+                                    } else {
+                                        gpui::rgba(0x00000000)
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(8.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(palette::accent())
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _w, cx| {
+                                            this.set_commit_paths_selected(
+                                                &paths_toggle,
+                                                !all_checked,
+                                                cx,
+                                            );
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(if all_checked {
+                                        "✓"
+                                    } else if some_checked {
+                                        "−"
+                                    } else {
+                                        ""
+                                    }),
+                            )
+                        })
+                        .child(
+                            div()
+                                .w(px(8.0))
+                                .text_size(px(9.0))
+                                .text_color(palette::text_muted())
+                                .child(if collapsed { "▸" } else { "▾" }),
+                        )
+                        .child(icon(
+                            if collapsed {
+                                IconKind::Folder
+                            } else {
+                                IconKind::FolderOpen
+                            },
+                            11.5,
+                            palette::folder_amber(),
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette::text_secondary())
+                                .truncate()
+                                .child(format!("{dir_part}/")),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(9.5))
+                        .text_color(palette::text_muted())
+                        .child(format!("{}", dir_files.len())),
+                );
+
+            list = list.child(dir_row);
+
+            if !collapsed {
+                for ch in &dir_files {
+                    let is_git_file = is_git && git_lookup.contains_key(ch.abs_path.as_str());
+                    list = list.child(self.render_compact_file_row(ch, is_git_file, true, cx));
+                }
+            }
+        }
+
+        list
+    }
+
+    // ─── Fixed Bottom Sticky Git Dock (NEVER scrolled away!) ─────────────────────────────
+
+    fn render_sticky_git_dock(
+        &self,
+        active_info: Option<&crate::models::SessionInfo>,
         chrome: ThemeChrome,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let lang = self.config.language;
         let sel_count = self.selected_commit_paths.len();
         let total_git = self.workspace_activity.git_changes.len();
+        let ahead = self.git_repo_status.ahead;
+        let is_worktree = active_info.is_some_and(|s| s.worktree_branch.is_some());
         let draft_msg = self.commit_msg_input.read(cx).text().to_string();
-        let cmd_preview = git_ops::preview_commit_command(sel_count, &draft_msg);
+        let amend = self.commit_amend;
+        let cmd_preview = git_ops::preview_commit_command(sel_count, &draft_msg, amend);
         let running = self.git_op_running;
 
-        let mut box_el = div()
-            .mt_1()
-            .p_2()
-            .rounded(px(7.0))
-            .bg(chrome.surface)
-            .border_1()
+        let mut dock = div()
+            .flex_shrink_0()
+            .px_2()
+            .py(px(7.0))
+            .bg(chrome.topbar_bg)
+            .border_t_1()
             .border_color(chrome.border)
             .flex()
             .flex_col()
             .gap_1p5();
 
-        if total_git > 0 {
+        // Inline Discard Confirmation Bar (safety guard for destructive discard)
+        if let Some(ref pending) = self.pending_discard {
+            let prompt = if lang.is_zh() {
+                format!("确认永久丢弃 {} 的本地修改？", pending.label)
+            } else {
+                format!("Permanently discard changes in {}?", pending.label)
+            };
+            dock = dock.child(
+                div()
+                    .p_1p5()
+                    .rounded(px(5.5))
+                    .bg(gpui::rgba(0xef444418))
+                    .border_1()
+                    .border_color(palette::status_danger())
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette::status_danger())
+                            .child(prompt),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py(px(2.5))
+                                    .rounded(px(4.0))
+                                    .bg(palette::status_danger())
+                                    .cursor_pointer()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette::app_bg())
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _w, cx| {
+                                            this.confirm_git_discard(cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(lang.t("Discard", "确认丢弃")),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py(px(2.5))
+                                    .rounded(px(4.0))
+                                    .bg(chrome.surface)
+                                    .border_1()
+                                    .border_color(chrome.border)
+                                    .cursor_pointer()
+                                    .text_size(px(10.0))
+                                    .text_color(palette::text_secondary())
+                                    .hover(|s| s.bg(palette::surface_hover()))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _w, cx| {
+                                            this.pending_discard = None;
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(lang.t("Cancel", "取消")),
+                            ),
+                    ),
+            );
+        }
+
+        if total_git > 0 || amend {
+            let can_commit = !running && (sel_count > 0 || amend);
             let commit_lbl = if running {
                 lang.t("Running…", "执行中…").to_string()
+            } else if amend {
+                if lang.is_zh() {
+                    format!("修改提交 ({sel_count})")
+                } else {
+                    format!("Amend ({sel_count})")
+                }
             } else if lang.is_zh() {
                 format!("提交 ({sel_count})")
             } else {
                 format!("Commit ({sel_count})")
             };
+            let push_lbl = if ahead > 0 {
+                format!("{} ↑{ahead}", lang.t("Push", "推送"))
+            } else {
+                lang.t("Push", "推送").to_string()
+            };
 
-            box_el = box_el
-                .child(self.commit_msg_input.clone())
+            dock = dock
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(self.commit_msg_input.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px_1p5()
+                                .py(px(3.0))
+                                .rounded(px(4.5))
+                                .bg(if amend {
+                                    palette::accent_soft()
+                                } else {
+                                    chrome.surface
+                                })
+                                .border_1()
+                                .border_color(if amend {
+                                    palette::accent_border()
+                                } else {
+                                    chrome.border
+                                })
+                                .cursor_pointer()
+                                .text_size(px(9.5))
+                                .font_weight(if amend {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if amend {
+                                    palette::accent()
+                                } else {
+                                    palette::text_muted()
+                                })
+                                .hover(|s| s.bg(palette::surface_hover()))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _w, cx| {
+                                        this.commit_amend = !this.commit_amend;
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child("Amend"),
+                        ),
+                )
                 .child(
                     div()
                         .font_family(self.font_family.clone())
@@ -538,7 +1653,7 @@ impl BresoWorkspace {
                                 .py_1()
                                 .px_2()
                                 .rounded(px(5.0))
-                                .bg(if sel_count > 0 && !running {
+                                .bg(if can_commit {
                                     palette::accent()
                                 } else {
                                     palette::surface_hover()
@@ -548,7 +1663,7 @@ impl BresoWorkspace {
                                 .justify_center()
                                 .text_size(px(11.0))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if sel_count > 0 && !running {
+                                .text_color(if can_commit {
                                     palette::app_bg()
                                 } else {
                                     palette::text_muted()
@@ -567,12 +1682,25 @@ impl BresoWorkspace {
                                 .px_2()
                                 .py_1()
                                 .rounded(px(5.0))
-                                .bg(palette::app_bg())
+                                .bg(chrome.surface)
                                 .border_1()
-                                .border_color(chrome.border)
+                                .border_color(if ahead > 0 {
+                                    palette::accent_border()
+                                } else {
+                                    chrome.border
+                                })
                                 .cursor_pointer()
                                 .text_size(px(10.5))
-                                .text_color(palette::text_secondary())
+                                .font_weight(if ahead > 0 {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if ahead > 0 {
+                                    palette::accent()
+                                } else {
+                                    palette::text_secondary()
+                                })
                                 .hover(|s| {
                                     s.bg(palette::surface_hover())
                                         .text_color(palette::text_primary())
@@ -584,14 +1712,14 @@ impl BresoWorkspace {
                                         cx.stop_propagation();
                                     }),
                                 )
-                                .child(lang.t("Push", "推送")),
+                                .child(push_lbl),
                         )
                         .child(
                             div()
                                 .px_2()
                                 .py_1()
                                 .rounded(px(5.0))
-                                .bg(palette::app_bg())
+                                .bg(chrome.surface)
                                 .border_1()
                                 .border_color(chrome.border)
                                 .cursor_pointer()
@@ -612,63 +1740,111 @@ impl BresoWorkspace {
                         ),
                 );
         } else {
-            // Working tree is clean — keep Push / PR handy after a commit
-            box_el = box_el.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        div()
-                            .flex_1()
-                            .px_2()
-                            .py_1()
-                            .rounded(px(5.0))
-                            .bg(palette::app_bg())
-                            .border_1()
-                            .border_color(chrome.border)
-                            .cursor_pointer()
-                            .flex()
-                            .justify_center()
-                            .text_size(px(10.5))
-                            .text_color(palette::text_secondary())
-                            .hover(|s| s.bg(palette::surface_hover()))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _w, cx| {
-                                    this.run_git_push(cx);
-                                    cx.stop_propagation();
-                                }),
-                            )
-                            .child(lang.t("Push Branch", "推送分支")),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .px_2()
-                            .py_1()
-                            .rounded(px(5.0))
-                            .bg(palette::app_bg())
-                            .border_1()
-                            .border_color(chrome.border)
-                            .cursor_pointer()
-                            .flex()
-                            .justify_center()
-                            .text_size(px(10.5))
-                            .text_color(palette::text_secondary())
-                            .hover(|s| s.bg(palette::surface_hover()))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _w, cx| {
-                                    this.run_gh_pr(cx);
-                                    cx.stop_propagation();
-                                }),
-                            )
-                            .child(lang.t("Create PR", "创建 PR")),
-                    ),
-            );
+            // Working tree is clean — compact 1-row Ship bar (Push / PR / Merge Worktree)
+            let push_lbl = if ahead > 0 {
+                format!("{} ↑{ahead}", lang.t("Push", "推送"))
+            } else {
+                lang.t("Push", "推送").to_string()
+            };
+            let mut ship_row = div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .flex_1()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(5.0))
+                        .bg(if ahead > 0 {
+                            palette::accent()
+                        } else {
+                            chrome.surface
+                        })
+                        .border_1()
+                        .border_color(if ahead > 0 {
+                            palette::accent()
+                        } else {
+                            chrome.border
+                        })
+                        .cursor_pointer()
+                        .flex()
+                        .justify_center()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if ahead > 0 {
+                            palette::app_bg()
+                        } else {
+                            palette::text_secondary()
+                        })
+                        .hover(|s| s.opacity(0.9))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _w, cx| {
+                                this.run_git_push(cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(push_lbl),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(5.0))
+                        .bg(chrome.surface)
+                        .border_1()
+                        .border_color(chrome.border)
+                        .cursor_pointer()
+                        .flex()
+                        .justify_center()
+                        .text_size(px(10.5))
+                        .text_color(palette::text_secondary())
+                        .hover(|s| {
+                            s.bg(palette::surface_hover())
+                                .text_color(palette::text_primary())
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _w, cx| {
+                                this.run_gh_pr(cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(lang.t("Create PR", "创建 PR")),
+                );
+            if is_worktree {
+                ship_row = ship_row.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(5.0))
+                        .bg(palette::ref_purple_soft())
+                        .border_1()
+                        .border_color(chrome.border)
+                        .cursor_pointer()
+                        .flex()
+                        .justify_center()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette::ref_purple())
+                        .hover(|s| s.bg(palette::surface_hover()))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _w, cx| {
+                                this.run_git_merge_worktree(cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(lang.t("Merge", "合并")),
+                );
+            }
+            dock = dock.child(ship_row);
         }
 
+        // 3-State Inline Transparent Result Strip (never auto-opens Companion Shell;
+        // on failure offers 1-click Fix in Agent OR Continue in Companion Shell)
         if let Some(ref op) = self.last_git_op {
             let status_color = if op.success {
                 palette::status_running()
@@ -697,21 +1873,6 @@ impl BresoWorkspace {
             let log_text = op.combined_log();
             let err_copy = format!("$ {}\n{}", op.command_display, log_text);
             let pr_url_opt = op.pr_url.clone();
-
-            let mut status_row = div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_1()
-                .pt_0p5()
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(status_color)
-                        .truncate()
-                        .child(summary),
-                );
 
             let mut right_btns = div().flex_shrink_0().flex().items_center().gap_1();
             if let Some(url) = pr_url_opt {
@@ -754,8 +1915,23 @@ impl BresoWorkspace {
                         lang.t("Output", "输出")
                     }),
             );
-            status_row = status_row.child(right_btns);
-            box_el = box_el.child(status_row);
+
+            dock = dock.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(status_color)
+                            .truncate()
+                            .child(summary),
+                    )
+                    .child(right_btns),
+            );
 
             if self.git_log_expanded {
                 let mut log_panel = div()
@@ -783,7 +1959,7 @@ impl BresoWorkspace {
                     log_panel = log_panel.child(
                         div()
                             .id("right-git-log-scroll")
-                            .max_h(px(120.0))
+                            .max_h(px(110.0))
                             .overflow_y_scroll()
                             .font_family(self.font_family.clone())
                             .text_size(px(10.0))
@@ -801,34 +1977,9 @@ impl BresoWorkspace {
                         div()
                             .flex()
                             .items_center()
+                            .flex_wrap()
                             .gap_1()
                             .pt_0p5()
-                            .child(
-                                div()
-                                    .px_1p5()
-                                    .py(px(2.0))
-                                    .rounded(px(4.0))
-                                    .bg(palette::surface())
-                                    .border_1()
-                                    .border_color(chrome.border)
-                                    .cursor_pointer()
-                                    .text_size(px(9.5))
-                                    .text_color(palette::text_secondary())
-                                    .hover(|s| s.bg(palette::surface_hover()))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _w, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                err_copy.clone(),
-                                            ));
-                                            let msg =
-                                                this.t("Error copied", "已复制报错").to_string();
-                                            this.set_toast(msg, false, cx);
-                                            cx.stop_propagation();
-                                        }),
-                                    )
-                                    .child(lang.t("Copy Error", "复制报错")),
-                            )
                             .child(
                                 div()
                                     .px_1p5()
@@ -850,19 +2001,67 @@ impl BresoWorkspace {
                                         }),
                                     )
                                     .child(lang.t("Fix in Agent →", "发给 Agent 修复 →")),
+                            )
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(chrome.surface)
+                                    .border_1()
+                                    .border_color(chrome.border)
+                                    .cursor_pointer()
+                                    .text_size(px(9.5))
+                                    .text_color(palette::text_primary())
+                                    .hover(|s| s.bg(palette::surface_hover()))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.open_companion_shell_with_command(
+                                                None, window, cx,
+                                            );
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(lang.t("In Shell ⌘⇧\\", "在副终端处理")),
+                            )
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(chrome.surface)
+                                    .border_1()
+                                    .border_color(chrome.border)
+                                    .cursor_pointer()
+                                    .text_size(px(9.5))
+                                    .text_color(palette::text_muted())
+                                    .hover(|s| s.bg(palette::surface_hover()))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _w, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                err_copy.clone(),
+                                            ));
+                                            let msg =
+                                                this.t("Error copied", "已复制报错").to_string();
+                                            this.set_toast(msg, false, cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(lang.t("Copy", "复制")),
                             ),
                     );
                 }
-                box_el = box_el.child(log_panel);
+                dock = dock.child(log_panel);
             }
         }
 
-        box_el
+        dock
     }
 
-    /// Tab 2: Links — full-viewport link organizer built to scan 30–200 URLs effortlessly:
-    /// Output & Preview links (Feishu/Lark, PR/MR, localhost, previews) pinned on top,
-    /// followed by Referenced URLs.
+    // ─── Tab 2: Links (Pinned + Domain-Grouped Folding + 2-Line Cards) ───────────────────
+
     fn render_links_tab(
         &self,
         artifacts: &SessionArtifactsSnapshot,
@@ -871,91 +2070,189 @@ impl BresoWorkspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let lang = self.config.language;
-        let mut links: Vec<CapturedLink> = artifacts
+        let cat_filter = self.links_category_filter;
+        let links: Vec<CapturedLink> = artifacts
             .links
             .iter()
             .filter(|l| {
-                filter_q.is_empty()
-                    || l.host.to_lowercase().contains(filter_q)
-                    || l.url.to_lowercase().contains(filter_q)
+                let cat_ok = match cat_filter {
+                    LinksCategoryFilter::All => true,
+                    LinksCategoryFilter::Output => l.category == LinkCategory::Output,
+                    LinksCategoryFilter::Reference => l.category == LinkCategory::Reference,
+                };
+                cat_ok
+                    && (filter_q.is_empty()
+                        || l.host.to_lowercase().contains(filter_q)
+                        || l.url.to_lowercase().contains(filter_q))
             })
             .cloned()
-            .collect();
-
-        match self.link_sort {
-            LinkSortMode::Recent => {
-                links.sort_by_key(|a| std::cmp::Reverse(a.last_seen_seq));
-            }
-            LinkSortMode::Host => {
-                links.sort_by(|a, b| {
-                    a.host
-                        .to_lowercase()
-                        .cmp(&b.host.to_lowercase())
-                        .then_with(|| b.last_seen_seq.cmp(&a.last_seen_seq))
-                });
-            }
-        }
-
-        let output_links: Vec<&CapturedLink> = links
-            .iter()
-            .filter(|l| l.category == LinkCategory::Output)
-            .collect();
-        let ref_links: Vec<&CapturedLink> = links
-            .iter()
-            .filter(|l| l.category == LinkCategory::Reference)
             .collect();
 
         let mut col = div().flex().flex_col().gap_1p5();
 
         if links.is_empty() {
             return col.child(empty_hint(lang.t(
-                "No URLs captured in this session yet (supports up to 200 links).",
-                "本次会话暂未捕获到链接（最多保留 200 条）。",
+                "No matching URLs captured in this session yet.",
+                "本次会话暂未捕获到匹配的链接。",
             )));
         }
 
-        if !output_links.is_empty() {
-            let collapsed = self.collapsed_right_sections.contains("links_out");
-            col = col.child(self.collapsible_section_header(
-                "links_out",
-                lang.t("Output & Preview", "产出与预览"),
-                IconKind::Link,
-                output_links.len(),
-                palette::link_blue(),
-                palette::link_blue_soft(),
-                collapsed,
-                cx,
-            ));
-            if !collapsed {
-                let mut list = div().flex().flex_col().gap(px(1.0));
-                for link in output_links {
-                    list = list.child(self.render_compact_link_row(link, true, cx));
-                }
-                col = col.child(list);
+        // 1) Pinned Links (always at top)
+        let pinned: Vec<&CapturedLink> = links
+            .iter()
+            .filter(|l| self.pinned_links.contains(&l.url))
+            .collect();
+        if !pinned.is_empty() {
+            col = col.child(
+                div()
+                    .px_1p5()
+                    .py(px(2.5))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette::diff_amber())
+                            .child(lang.t("★ Pinned", "★ 已置顶")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(palette::text_muted())
+                            .child(format!("{}", pinned.len())),
+                    ),
+            );
+            let mut pin_list = div().flex().flex_col().gap(px(2.0));
+            for link in &pinned {
+                pin_list = pin_list.child(self.render_link_card(link, true, chrome, cx));
             }
+            col = col.child(pin_list);
             col = col.child(div().my_0p5().h(px(1.0)).w_full().bg(chrome.border));
         }
 
-        let ref_collapsed = self.collapsed_right_sections.contains("links_ref");
-        col = col.child(self.collapsible_section_header(
-            "links_ref",
-            lang.t("Referenced URLs", "引用链接"),
-            IconKind::ExternalLink,
-            ref_links.len(),
-            palette::ref_purple(),
-            palette::ref_purple_soft(),
-            ref_collapsed,
-            cx,
-        ));
-        if !ref_collapsed {
-            if ref_links.is_empty() {
-                col = col.child(empty_hint(
-                    lang.t("No general reference URLs.", "暂无一般引用链接。"),
-                ));
-            } else {
-                let mut list = div().flex().flex_col().gap(px(1.0));
-                for link in ref_links {
-                    list = list.child(self.render_compact_link_row(link, false, cx));
+        let remaining: Vec<CapturedLink> = links
+            .into_iter()
+            .filter(|l| !self.pinned_links.contains(&l.url))
+            .collect();
+        if remaining.is_empty() {
+            return col;
+        }
+
+        match self.links_view_mode {
+            LinksViewMode::ByDomain => {
+                let groups = group_links_by_domain(&remaining);
+                for g in groups {
+                    let host_key = g.host.to_ascii_lowercase();
+                    // Determine collapse state: explicit user override beats smart default
+                    let is_collapsed = if self.expanded_link_domains.contains(&host_key) {
+                        false
+                    } else if self.collapsed_link_domains.contains(&host_key) {
+                        true
+                    } else if !filter_q.is_empty() {
+                        false
+                    } else {
+                        g.default_collapsed()
+                    };
+
+                    let host_toggle = host_key.clone();
+                    let was_collapsed = is_collapsed;
+                    let accent_fg = if g.has_output {
+                        palette::link_blue()
+                    } else {
+                        palette::text_secondary()
+                    };
+                    let accent_bg = if g.has_output {
+                        palette::link_blue_soft()
+                    } else {
+                        palette::surface()
+                    };
+
+                    let header = div()
+                        .h(px(24.0))
+                        .px_1p5()
+                        .rounded(px(4.5))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_1()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(palette::surface_hover()))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _w, cx| {
+                                if was_collapsed {
+                                    this.collapsed_link_domains.remove(&host_toggle);
+                                    this.expanded_link_domains.insert(host_toggle.clone());
+                                } else {
+                                    this.expanded_link_domains.remove(&host_toggle);
+                                    this.collapsed_link_domains.insert(host_toggle.clone());
+                                }
+                                cx.notify();
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .min_w_0()
+                                .flex_1()
+                                .child(
+                                    div()
+                                        .w(px(8.0))
+                                        .text_size(px(9.0))
+                                        .text_color(palette::text_muted())
+                                        .child(if is_collapsed { "▸" } else { "▾" }),
+                                )
+                                .child(icon(
+                                    if g.has_output {
+                                        IconKind::Link
+                                    } else {
+                                        IconKind::ExternalLink
+                                    },
+                                    11.0,
+                                    accent_fg,
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(accent_fg)
+                                        .truncate()
+                                        .child(g.host.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .px_1p5()
+                                .py(px(0.5))
+                                .rounded(px(99.0))
+                                .bg(accent_bg)
+                                .text_size(px(9.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(accent_fg)
+                                .child(format!("{}", g.links.len())),
+                        );
+
+                    col = col.child(header);
+                    if !is_collapsed {
+                        let mut list = div().pl_2().flex().flex_col().gap(px(2.0));
+                        for link in &g.links {
+                            list = list.child(self.render_link_card(link, false, chrome, cx));
+                        }
+                        col = col.child(list);
+                    }
+                }
+            }
+            LinksViewMode::Timeline => {
+                let mut sorted = remaining;
+                sorted.sort_by_key(|a| std::cmp::Reverse(a.last_seen_seq));
+                let mut list = div().flex().flex_col().gap(px(2.0));
+                for link in &sorted {
+                    list = list.child(self.render_link_card(link, false, chrome, cx));
                 }
                 col = col.child(list);
             }
@@ -1018,39 +2315,44 @@ impl BresoWorkspace {
         list
     }
 
+    // ─── Compact Row Renderers ───────────────────────────────────────────────────────────
+
     fn render_compact_file_row(
         &self,
         ch: &GitFileChange,
         open_as_diff: bool,
+        indented_in_tree: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let (badge_txt, st_fg, st_bg) = match ch.kind {
-            ChangeKind::Added => ("NEW", palette::status_running(), gpui::rgba(0x22c55e24)),
-            ChangeKind::Deleted => ("DEL", palette::status_danger(), gpui::rgba(0xef444424)),
-            ChangeKind::Renamed => ("REN", palette::ref_purple(), palette::ref_purple_soft()),
-            ChangeKind::Modified => ("MOD", palette::diff_amber(), palette::diff_amber_soft()),
+            ChangeKind::Added => ("A", palette::status_running(), gpui::rgba(0x22c55e24)),
+            ChangeKind::Deleted => ("D", palette::status_danger(), gpui::rgba(0xef444424)),
+            ChangeKind::Renamed => ("R", palette::ref_purple(), palette::ref_purple_soft()),
+            ChangeKind::Modified => ("M", palette::diff_amber(), palette::diff_amber_soft()),
         };
         let ft_color = file_type_color(&ch.filename);
-        let age = format_relative_age(ch.mtime_secs);
         let rel_click = ch.rel_path.clone();
         let rel_chk = ch.rel_path.clone();
+        let rel_discard = ch.rel_path.clone();
+        let fname_discard = ch.filename.clone();
         let abs_click = ch.abs_path.clone();
         let abs_open = ch.abs_path.clone();
         let kind = ch.kind;
         let is_ssh = self
             .active_session_info()
             .is_some_and(|s| s.target.is_ssh());
-        let show_checkbox = open_as_diff && !is_ssh;
-        let checked = show_checkbox && self.selected_commit_paths.contains(&ch.rel_path);
+        let show_git_controls = open_as_diff && !is_ssh;
+        let checked = show_git_controls && self.selected_commit_paths.contains(&ch.rel_path);
 
         div()
-            .h(px(26.0))
+            .h(px(25.0))
             .flex()
             .items_center()
             .justify_between()
             .gap_1()
-            .px_1p5()
-            .rounded(px(5.0))
+            .pl(if indented_in_tree { px(18.0) } else { px(6.0) })
+            .pr_1p5()
+            .rounded(px(4.5))
             .cursor_pointer()
             .hover(|s| s.bg(palette::surface_hover()))
             .on_mouse_down(
@@ -1068,15 +2370,15 @@ impl BresoWorkspace {
                 div()
                     .flex()
                     .items_center()
-                    .gap_1p5()
+                    .gap_1()
                     .min_w_0()
                     .flex_1()
-                    .when(show_checkbox, |d| {
+                    .when(show_git_controls, |d| {
                         d.child(
                             div()
                                 .flex_shrink_0()
-                                .w(px(13.0))
-                                .h(px(13.0))
+                                .w(px(12.5))
+                                .h(px(12.5))
                                 .rounded(px(3.0))
                                 .border_1()
                                 .border_color(if checked {
@@ -1092,7 +2394,7 @@ impl BresoWorkspace {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .text_size(px(9.0))
+                                .text_size(px(8.5))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(palette::accent())
                                 .on_mouse_down(
@@ -1108,8 +2410,8 @@ impl BresoWorkspace {
                     .child(
                         div()
                             .flex_shrink_0()
-                            .w(px(28.0))
-                            .py(px(1.0))
+                            .w(px(16.0))
+                            .py(px(0.5))
                             .rounded(px(3.5))
                             .bg(st_bg)
                             .flex()
@@ -1122,8 +2424,8 @@ impl BresoWorkspace {
                     .child(
                         div()
                             .flex_shrink_0()
-                            .w(px(5.5))
-                            .h(px(5.5))
+                            .w(px(5.0))
+                            .h(px(5.0))
                             .rounded(px(99.0))
                             .bg(ft_color),
                     )
@@ -1135,7 +2437,7 @@ impl BresoWorkspace {
                             .truncate()
                             .child(ch.filename.clone()),
                     )
-                    .when(!ch.dir_part.is_empty(), |d| {
+                    .when(!indented_in_tree && !ch.dir_part.is_empty(), |d| {
                         d.child(
                             div()
                                 .text_size(px(10.0))
@@ -1150,13 +2452,34 @@ impl BresoWorkspace {
                     .flex()
                     .flex_shrink_0()
                     .items_center()
-                    .gap_1()
-                    .when(!age.is_empty(), |d| {
+                    .gap(px(2.0))
+                    .when(show_git_controls, |d| {
                         d.child(
                             div()
-                                .text_size(px(9.5))
+                                .w(px(18.0))
+                                .h(px(18.0))
+                                .rounded(px(4.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(10.5))
                                 .text_color(palette::text_muted())
-                                .child(age),
+                                .hover(|s| {
+                                    s.bg(gpui::rgba(0xef444422))
+                                        .text_color(palette::status_danger())
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _w, cx| {
+                                        this.request_git_discard(
+                                            fname_discard.clone(),
+                                            vec![(rel_discard.clone(), kind)],
+                                            cx,
+                                        );
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child("↺"),
                         )
                     })
                     .when(kind != ChangeKind::Deleted, |d| {
@@ -1173,7 +2496,7 @@ impl BresoWorkspace {
                                     open_path_in_system(&abs_open);
                                     cx.stop_propagation();
                                 })
-                                .child(icon(IconKind::ExternalLink, 10.5, palette::text_muted())),
+                                .child(icon(IconKind::ExternalLink, 10.0, palette::text_muted())),
                         )
                     }),
             )
@@ -1191,13 +2514,13 @@ impl BresoWorkspace {
         let git_diff_target = git_entry.map(|(rel, k)| (rel.to_string(), k));
 
         div()
-            .h(px(25.0))
+            .h(px(24.0))
             .flex()
             .items_center()
             .justify_between()
             .gap_1()
             .px_1p5()
-            .rounded(px(5.0))
+            .rounded(px(4.5))
             .cursor_pointer()
             .hover(|s| s.bg(palette::surface_hover()))
             .on_mouse_down(
@@ -1215,35 +2538,21 @@ impl BresoWorkspace {
                 div()
                     .flex()
                     .items_center()
-                    .gap_1p5()
+                    .gap_1()
                     .min_w_0()
                     .flex_1()
                     .child(
                         div()
                             .flex_shrink_0()
-                            .w(px(28.0))
-                            .py(px(1.0))
-                            .rounded(px(3.5))
-                            .bg(palette::ref_purple_soft())
-                            .flex()
-                            .justify_center()
-                            .text_size(px(8.5))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(palette::ref_purple())
-                            .child("REF"),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .w(px(5.5))
-                            .h(px(5.5))
+                            .w(px(5.0))
+                            .h(px(5.0))
                             .rounded(px(99.0))
                             .bg(ft_color),
                     )
                     .child(
                         div()
-                            .text_size(px(11.5))
-                            .text_color(palette::text_primary())
+                            .text_size(px(11.0))
+                            .text_color(palette::text_secondary())
                             .truncate()
                             .child(f.filename.clone()),
                     )
@@ -1271,58 +2580,63 @@ impl BresoWorkspace {
                         open_path_in_system(&p_open);
                         cx.stop_propagation();
                     })
-                    .child(icon(IconKind::ExternalLink, 10.5, palette::text_muted())),
+                    .child(icon(IconKind::ExternalLink, 10.0, palette::text_muted())),
             )
     }
 
-    fn render_compact_link_row(
+    fn render_link_card(
         &self,
         link: &CapturedLink,
-        is_output: bool,
+        is_pinned: bool,
+        chrome: ThemeChrome,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let is_output = link.category == LinkCategory::Output;
         let url_open = link.url.clone();
         let url_copy = link.url.clone();
-        let accent = if is_output {
-            palette::link_blue()
+        let url_pin = link.url.clone();
+        let headline = if link.path_summary.is_empty() || link.path_summary == "/" {
+            link.host.clone()
         } else {
-            palette::text_secondary()
+            link.path_summary.clone()
         };
 
         div()
-            .h(px(26.0))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_1()
             .px_1p5()
+            .py(px(4.5))
             .rounded(px(5.0))
+            .bg(if is_output {
+                chrome.surface
+            } else {
+                gpui::rgba(0x00000000)
+            })
+            .border_1()
+            .border_color(if is_output {
+                chrome.border
+            } else {
+                gpui::rgba(0x00000000)
+            })
             .cursor_pointer()
             .hover(|s| s.bg(palette::surface_hover()))
             .on_mouse_down(MouseButton::Left, move |_, _w, cx| {
                 open_url_in_browser(&url_open);
                 cx.stop_propagation();
             })
+            .flex()
+            .flex_col()
+            .gap(px(1.5))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_1p5()
-                    .min_w_0()
-                    .flex_1()
-                    .child(icon(
-                        if is_output {
-                            IconKind::Link
-                        } else {
-                            IconKind::ExternalLink
-                        },
-                        11.5,
-                        accent,
-                    ))
+                    .justify_between()
+                    .gap_1()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .text_size(px(11.0))
-                            .font_weight(if is_output {
+                            .font_weight(if is_output || is_pinned {
                                 FontWeight::MEDIUM
                             } else {
                                 FontWeight::NORMAL
@@ -1333,64 +2647,86 @@ impl BresoWorkspace {
                                 palette::text_primary()
                             })
                             .truncate()
-                            .child(link.host.clone()),
+                            .child(headline),
                     )
-                    .when(!link.path_summary.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .text_size(px(10.0))
-                                .text_color(palette::text_muted())
-                                .truncate()
-                                .child(link.path_summary.clone()),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .px_1()
+                                    .rounded(px(3.5))
+                                    .text_size(px(10.0))
+                                    .text_color(if is_pinned {
+                                        palette::diff_amber()
+                                    } else {
+                                        palette::text_muted()
+                                    })
+                                    .hover(|s| s.bg(palette::surface_active()))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _w, cx| {
+                                            this.toggle_pin_link(&url_pin, cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(if is_pinned { "★" } else { "☆" }),
+                            )
+                            .child(
+                                div()
+                                    .px_1()
+                                    .rounded(px(3.5))
+                                    .text_size(px(9.5))
+                                    .text_color(palette::text_muted())
+                                    .hover(|s| {
+                                        s.bg(palette::surface_active())
+                                            .text_color(palette::text_primary())
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _w, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                url_copy.clone(),
+                                            ));
+                                            let msg = this.t("Link copied", "已复制链接");
+                                            this.set_toast(msg, false, cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(self.config.language.t("Copy", "复制")),
+                            ),
+                    ),
             )
             .child(
                 div()
                     .flex()
-                    .flex_shrink_0()
                     .items_center()
+                    .justify_between()
                     .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(palette::text_muted())
+                            .truncate()
+                            .child(link.host.clone()),
+                    )
                     .when(link.seen_count > 1, |d| {
                         d.child(
                             div()
-                                .px_1()
-                                .rounded(px(99.0))
-                                .bg(palette::surface())
+                                .flex_shrink_0()
                                 .text_size(px(9.0))
                                 .text_color(palette::text_muted())
                                 .child(format!("×{}", link.seen_count)),
                         )
-                    })
-                    .child(
-                        div()
-                            .px_1()
-                            .py(px(1.0))
-                            .rounded(px(3.5))
-                            .text_size(px(9.5))
-                            .text_color(palette::text_muted())
-                            .hover(|s| {
-                                s.bg(palette::surface_active())
-                                    .text_color(palette::text_primary())
-                            })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _w, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        url_copy.clone(),
-                                    ));
-                                    let msg = this.t("Link copied", "已复制链接");
-                                    this.set_toast(msg, false, cx);
-                                    cx.stop_propagation();
-                                }),
-                            )
-                            .child(self.config.language.t("Copy", "复制")),
-                    ),
+                    }),
             )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn collapsible_section_header(
+    fn collapsible_section_header_with_bulk(
         &self,
         section_key: &'static str,
         title: &'static str,
@@ -1399,15 +2735,25 @@ impl BresoWorkspace {
         accent_fg: Rgba,
         accent_bg: Rgba,
         collapsed: bool,
+        selectable_paths: Vec<String>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let lang = self.config.language;
+        let has_bulk = !selectable_paths.is_empty();
+        let selected_in_sec = selectable_paths
+            .iter()
+            .filter(|p| self.selected_commit_paths.contains(p.as_str()))
+            .count();
+        let all_selected = has_bulk && selected_in_sec == selectable_paths.len();
+
         div()
             .px_1p5()
-            .py(px(4.0))
+            .py(px(3.5))
             .rounded(px(5.0))
             .flex()
             .items_center()
             .justify_between()
+            .gap_1()
             .cursor_pointer()
             .hover(|s| s.bg(palette::surface_hover()))
             .on_mouse_down(
@@ -1425,6 +2771,7 @@ impl BresoWorkspace {
                     .flex()
                     .items_center()
                     .gap_1p5()
+                    .min_w_0()
                     .child(
                         div()
                             .w(px(9.0))
@@ -1432,26 +2779,89 @@ impl BresoWorkspace {
                             .text_color(palette::text_muted())
                             .child(if collapsed { "▸" } else { "▾" }),
                     )
-                    .child(icon(kind, 12.0, accent_fg))
+                    .child(icon(kind, 11.5, accent_fg))
                     .child(
                         div()
                             .text_size(px(10.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(palette::text_secondary())
+                            .truncate()
                             .child(title),
                     ),
             )
             .child(
                 div()
-                    .px_1p5()
-                    .py(px(0.5))
-                    .rounded(px(99.0))
-                    .bg(accent_bg)
-                    .text_size(px(9.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(accent_fg)
-                    .child(format!("{count}")),
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .when(has_bulk, |d| {
+                        d.child(
+                            div()
+                                .px_1()
+                                .py(px(0.5))
+                                .rounded(px(3.5))
+                                .text_size(px(9.0))
+                                .text_color(palette::text_muted())
+                                .hover(|s| {
+                                    s.bg(palette::surface_active())
+                                        .text_color(palette::accent())
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _w, cx| {
+                                        this.set_commit_paths_selected(
+                                            &selectable_paths,
+                                            !all_selected,
+                                            cx,
+                                        );
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child(if all_selected {
+                                    lang.t("None", "取消")
+                                } else {
+                                    lang.t("All", "全选")
+                                }),
+                        )
+                    })
+                    .child(
+                        div()
+                            .px_1p5()
+                            .py(px(0.5))
+                            .rounded(px(99.0))
+                            .bg(accent_bg)
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(accent_fg)
+                            .child(format!("{count}")),
+                    ),
             )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collapsible_section_header(
+        &self,
+        section_key: &'static str,
+        title: &'static str,
+        kind: IconKind,
+        count: usize,
+        accent_fg: Rgba,
+        accent_bg: Rgba,
+        collapsed: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        self.collapsible_section_header_with_bulk(
+            section_key,
+            title,
+            kind,
+            count,
+            accent_fg,
+            accent_bg,
+            collapsed,
+            Vec::new(),
+            cx,
+        )
     }
 
     fn collect_file_tree_rows(
@@ -1561,6 +2971,58 @@ impl BresoWorkspace {
     }
 }
 
+fn mini_filter_pill(
+    label: &'static str,
+    active: bool,
+    fg: Rgba,
+    bg: Rgba,
+    on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .px_1p5()
+        .py(px(1.5))
+        .rounded(px(4.0))
+        .cursor_pointer()
+        .bg(if active { bg } else { gpui::rgba(0x00000000) })
+        .hover(|s| s.bg(palette::surface_hover()))
+        .text_size(px(9.5))
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::NORMAL
+        })
+        .text_color(if active { fg } else { palette::text_muted() })
+        .on_mouse_down(MouseButton::Left, on_click)
+        .child(label)
+}
+
+fn more_menu_item(
+    label: &'static str,
+    color: Rgba,
+    on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    more_menu_item_owned(label.to_string(), color, on_click)
+}
+
+fn more_menu_item_owned(
+    label: String,
+    color: Rgba,
+    on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .h(px(24.0))
+        .px_1p5()
+        .rounded(px(4.0))
+        .flex()
+        .items_center()
+        .cursor_pointer()
+        .text_size(px(10.5))
+        .text_color(color)
+        .hover(|s| s.bg(palette::surface_hover()))
+        .on_mouse_down(MouseButton::Left, on_click)
+        .child(label)
+}
+
 fn empty_hint(text: &'static str) -> impl IntoElement {
     div()
         .px_2p5()
@@ -1643,4 +3105,82 @@ fn tab_btn(
                     .child(format!("{n}")),
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_change(rel: &str, kind: ChangeKind) -> GitFileChange {
+        let (dir_part, filename) = match rel.rsplit_once('/') {
+            Some((d, f)) => (d.to_string(), f.to_string()),
+            None => (String::new(), rel.to_string()),
+        };
+        GitFileChange {
+            status: "M".into(),
+            kind,
+            rel_path: rel.into(),
+            filename,
+            dir_part,
+            abs_path: format!("/repo/{rel}"),
+            mtime_secs: 0,
+        }
+    }
+
+    fn mk_link(url: &str, host: &str, cat: LinkCategory, seq: u64) -> CapturedLink {
+        CapturedLink {
+            url: url.into(),
+            host: host.into(),
+            path_summary: "/p".into(),
+            category: cat,
+            seen_count: 1,
+            last_seen_seq: seq,
+        }
+    }
+
+    #[test]
+    fn groups_changes_by_directory_sorted_cleanly() {
+        let items = vec![
+            mk_change("src/ui/workspace.rs", ChangeKind::Modified),
+            mk_change("Cargo.toml", ChangeKind::Modified),
+            mk_change("src/core/git_ops.rs", ChangeKind::Added),
+            mk_change("src/ui/right_panel.rs", ChangeKind::Modified),
+        ];
+        let grouped = group_changes_by_dir(&items);
+        assert_eq!(grouped.len(), 3);
+        assert_eq!(grouped[0].0, "");
+        assert_eq!(grouped[1].0, "src/core");
+        assert_eq!(grouped[2].0, "src/ui");
+        assert_eq!(grouped[2].1[0].filename, "right_panel.rs");
+        assert_eq!(grouped[2].1[1].filename, "workspace.rs");
+    }
+
+    #[test]
+    fn groups_links_by_domain_prioritizing_outputs_and_collapsing_large_ref_groups() {
+        let links = vec![
+            mk_link("https://docs.rs/a", "docs.rs", LinkCategory::Reference, 10),
+            mk_link("https://docs.rs/b", "docs.rs", LinkCategory::Reference, 11),
+            mk_link("https://docs.rs/c", "docs.rs", LinkCategory::Reference, 12),
+            mk_link("https://docs.rs/d", "docs.rs", LinkCategory::Reference, 13),
+            mk_link(
+                "http://localhost:3000/app",
+                "localhost:3000",
+                LinkCategory::Output,
+                5,
+            ),
+            mk_link(
+                "https://crates.io/crates/gpui",
+                "crates.io",
+                LinkCategory::Reference,
+                2,
+            ),
+        ];
+        let groups = group_links_by_domain(&links);
+        assert_eq!(groups[0].host, "localhost:3000");
+        assert!(!groups[0].default_collapsed());
+        assert_eq!(groups[1].host, "docs.rs");
+        assert!(groups[1].default_collapsed());
+        assert_eq!(groups[2].host, "crates.io");
+        assert!(!groups[2].default_collapsed());
+    }
 }

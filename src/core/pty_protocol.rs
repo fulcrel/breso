@@ -135,6 +135,8 @@ pub struct OutputActivityTracker {
     window_chunks: u32,
     window_visible_bytes: usize,
     running_since: Option<Instant>,
+    pending_user_submit: bool,
+    running_had_user_submit: bool,
 }
 
 impl OutputActivityTracker {
@@ -149,6 +151,8 @@ impl OutputActivityTracker {
             window_chunks: 0,
             window_visible_bytes: 0,
             running_since: None,
+            pending_user_submit: false,
+            running_had_user_submit: false,
         }
     }
 
@@ -156,6 +160,11 @@ impl OutputActivityTracker {
         if data.contains('\r') || data.contains('\n') {
             self.last_submit_at = Some(now);
             self.last_typing_at = None;
+            if self.running_since.is_some() {
+                self.running_had_user_submit = true;
+            } else {
+                self.pending_user_submit = true;
+            }
         } else if !data.starts_with('\x1b') {
             self.last_typing_at = Some(now);
         }
@@ -211,6 +220,8 @@ impl OutputActivityTracker {
         if recently_submitted && visible >= 4 {
             self.last_substantive_output = now;
             self.running_since = Some(now);
+            self.running_had_user_submit = self.pending_user_submit || recently_submitted;
+            self.pending_user_submit = false;
             return true;
         }
 
@@ -228,6 +239,8 @@ impl OutputActivityTracker {
         if is_working {
             self.last_substantive_output = now;
             self.running_since = Some(now);
+            self.running_had_user_submit = self.pending_user_submit;
+            self.pending_user_submit = false;
         }
         is_working
     }
@@ -235,21 +248,37 @@ impl OutputActivityTracker {
     pub fn note_running_external(&mut self, now: Instant) {
         if self.running_since.is_none() {
             self.running_since = Some(now);
+            self.running_had_user_submit = self.pending_user_submit;
+            self.pending_user_submit = false;
         }
+    }
+
+    pub fn running_was_user_initiated(&self) -> bool {
+        self.running_had_user_submit
+    }
+
+    /// Returns `(active_work_span, user_initiated)` so startup/resume replays and unprompted
+    /// background noise decay cleanly back to `Idle` instead of falsely firing `Attention`.
+    pub fn clear_running_with_origin(&mut self) -> (Option<Duration>, bool) {
+        let user_initiated = self.running_had_user_submit;
+        self.running_had_user_submit = false;
+        let span = self.running_since.take().map(|started| {
+            self.last_substantive_output
+                .saturating_duration_since(started)
+        });
+        (span, user_initiated)
     }
 
     /// Returns actual active work span (last substantive output minus start time) so brief
     /// transient bursts transition back to Idle instead of falsely firing Attention.
     pub fn clear_running(&mut self) -> Option<Duration> {
-        self.running_since.take().map(|started| {
-            self.last_substantive_output
-                .saturating_duration_since(started)
-        })
+        self.clear_running_with_origin().0
     }
 
     /// Wall-clock work span for OS foreground-process (`tcgetpgrp`) shell commands that may produce no output.
     #[allow(dead_code)]
     pub fn clear_running_wall(&mut self) -> Option<Duration> {
+        self.running_had_user_submit = false;
         self.running_since.take().map(|started| started.elapsed())
     }
 
@@ -262,6 +291,8 @@ impl OutputActivityTracker {
         self.window_chunks = 0;
         self.window_visible_bytes = 0;
         self.running_since = None;
+        self.pending_user_submit = false;
+        self.running_had_user_submit = false;
     }
 }
 
@@ -864,5 +895,37 @@ mod tests {
         ));
         let span = tracker.clear_running().unwrap();
         assert!(span < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn activity_tracker_distinguishes_startup_replay_from_user_submitted_turn() {
+        let t0 = Instant::now();
+        let mut tracker = OutputActivityTracker::new(t0);
+
+        // Simulated resume/replay burst 4 seconds after launch with NO user Enter
+        let big_replay = vec![b'x'; 320];
+        assert!(tracker.note_output(&big_replay, t0 + Duration::from_secs(4)));
+        assert!(tracker.note_output(b"more replay", t0 + Duration::from_secs(10)));
+        let (span, user_initiated) = tracker.clear_running_with_origin();
+        assert!(span.unwrap() >= Duration::from_secs(4));
+        assert!(
+            !user_initiated,
+            "unprompted replay must never be treated as a user-initiated turn"
+        );
+
+        // Now user submits a prompt with Enter
+        let t_sub = t0 + Duration::from_secs(15);
+        tracker.note_input("\r", t_sub);
+        assert!(tracker.note_output(b"Thinking...", t_sub + Duration::from_millis(200)));
+        assert!(tracker.note_output(b"Done!", t_sub + Duration::from_secs(6)));
+        let (span2, user_initiated2) = tracker.clear_running_with_origin();
+        assert!(span2.unwrap() >= Duration::from_secs(4));
+        assert!(user_initiated2);
+
+        // Next unprompted output burst (after submit window expires) must NOT inherit user_initiated
+        let t_later = t_sub + Duration::from_secs(40);
+        assert!(tracker.note_output(&big_replay, t_later));
+        let (_, user_initiated3) = tracker.clear_running_with_origin();
+        assert!(!user_initiated3);
     }
 }

@@ -1,128 +1,83 @@
-#[cfg(not(target_os = "macos"))]
-use crate::platform;
-use std::process::Command;
+use crate::models::SessionStatus;
+use gpui::{SharedString, SystemNotification};
 
-/// Sends a native OS desktop notification without any heavy runtime dependency.
-/// - macOS: uses `terminal-notifier` if present (enabling click-to-focus exact session via `Breso focus <id>`),
-///   otherwise falls back cleanly to built-in `osascript` `display notification`.
-/// - Windows: PowerShell WinRT Toast notification (hidden window, zero console flash).
-/// - Linux: `notify-send`.
-pub fn send_desktop_notification(
-    title: &str,
-    subtitle: &str,
-    body: &str,
-    focus_session_id: Option<&str>,
-) {
-    let title = title.to_string();
-    let subtitle = subtitle.to_string();
-    let body = body.to_string();
-    let sid = focus_session_id.map(str::to_string);
-
-    std::thread::spawn(move || {
-        #[cfg(target_os = "macos")]
-        {
-            if let Some(ref session_id) = sid {
-                if let Ok(exe) = std::env::current_exe() {
-                    let exec_cmd = format!(
-                        "'{}' focus '{}'",
-                        exe.to_string_lossy().replace('\'', "'\\''"),
-                        session_id.replace('\'', "'\\''")
-                    );
-                    let tn = Command::new("terminal-notifier")
-                        .args([
-                            "-title",
-                            &title,
-                            "-subtitle",
-                            &subtitle,
-                            "-message",
-                            &body,
-                            "-sound",
-                            "Glass",
-                            "-group",
-                            &format!("breso-{session_id}"),
-                            "-execute",
-                            &exec_cmd,
-                        ])
-                        .output();
-                    if tn.is_ok_and(|o| o.status.success()) {
-                        return;
-                    }
-                }
-            }
-            let script = build_macos_notification_script(&title, &subtitle, &body);
-            let _ = Command::new("/usr/bin/osascript")
-                .args(["-e", &script])
-                .output();
-        }
-
-        #[cfg(target_os = "windows")]
-        {
-            let _ = sid;
-            let ps = build_windows_toast_script(&title, &subtitle, &body);
-            let mut cmd = platform::background_command("powershell.exe");
-            let _ = cmd
-                .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
-                .output();
-        }
-
-        #[cfg(all(unix, not(target_os = "macos")))]
-        {
-            let _ = sid;
-            let full_body = if subtitle.is_empty() {
-                body
-            } else {
-                format!("{subtitle}\n{body}")
-            };
-            let mut cmd = platform::background_command("notify-send");
-            let _ = cmd.args([&title, &full_body]).output();
-        }
-    });
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttentionNotifyDecision {
+    /// Session is not waiting for attention or was already handled for this turn.
+    Skip,
+    /// Mark this attention turn as seen/suppressed without popping an OS banner
+    /// (e.g., currently viewed in the active window, bare shell, or notifications disabled).
+    MarkSeenOnly,
+    /// Emit a native OS notification for this background agent turn.
+    Notify,
 }
 
-pub(crate) fn escape_applescript_string(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace(['\r', '\n'], " ")
-}
-
-pub(crate) fn build_macos_notification_script(title: &str, subtitle: &str, body: &str) -> String {
-    let t = escape_applescript_string(title);
-    let sub = escape_applescript_string(subtitle);
-    let b = escape_applescript_string(body);
-    if sub.is_empty() {
-        format!("display notification \"{b}\" with title \"{t}\" sound name \"Glass\"")
-    } else {
-        format!(
-            "display notification \"{b}\" with title \"{t}\" subtitle \"{sub}\" sound name \"Glass\""
-        )
+/// Decides whether a session in `Attention` should emit a native OS desktop notification.
+///
+/// Key anti-spam invariants:
+/// 1. Currently viewed sessions MUST return `MarkSeenOnly` so switching tabs or apps later
+///    never fires a belated "ghost" notification for a turn the user already watched finish.
+/// 2. Bare `shell` sessions never emit "agent waiting for input" popups.
+/// 3. Disabling desktop notifications also suppresses backfilling old `Attention` sessions
+///    if the user turns notifications back on later.
+pub fn evaluate_attention_notification(
+    enabled: bool,
+    status: SessionStatus,
+    agent_id: &str,
+    is_currently_viewed: bool,
+    already_notified: bool,
+) -> AttentionNotifyDecision {
+    if status != SessionStatus::Attention {
+        return AttentionNotifyDecision::Skip;
     }
+    if already_notified {
+        return AttentionNotifyDecision::Skip;
+    }
+    if !enabled || is_currently_viewed || agent_id == "shell" {
+        return AttentionNotifyDecision::MarkSeenOnly;
+    }
+    AttentionNotifyDecision::Notify
 }
 
-#[allow(dead_code)]
-pub(crate) fn escape_xml_text(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
-        .replace(['\r', '\n'], " ")
-}
+/// Builds a native GPUI `SystemNotification` delivered directly by Breso's own OS app identity
+/// (`UNUserNotificationCenter` on macOS, WinRT Toast on Windows, freedesktop on Linux) —
+/// avoiding `osascript` ("Script Editor") attribution and intrusive hardcoded sounds.
+pub fn build_attention_notification(
+    session_id: &str,
+    project_name: &str,
+    agent_name: &str,
+    task_title: &str,
+    is_zh: bool,
+) -> SystemNotification {
+    let clean_proj = project_name.trim();
+    let clean_agent = agent_name.trim();
+    let clean_title = task_title.trim();
 
-#[allow(dead_code)]
-pub(crate) fn build_windows_toast_script(title: &str, subtitle: &str, body: &str) -> String {
-    let header = if subtitle.is_empty() {
-        escape_xml_text(title)
-    } else {
-        format!("{} · {}", escape_xml_text(title), escape_xml_text(subtitle))
+    let title = match (clean_proj.is_empty(), clean_agent.is_empty()) {
+        (false, false) => format!("{clean_proj} · {clean_agent}"),
+        (false, true) => clean_proj.to_string(),
+        (true, false) => clean_agent.to_string(),
+        (true, true) => "Breso".to_string(),
     };
-    let msg = escape_xml_text(body);
-    format!(
-        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; \
-         $xml = New-Object Windows.Data.Xml.Dom.XmlDocument; \
-         $xml.LoadXml('<toast><visual><binding template=\"ToastText02\"><text id=\"1\">{header}</text><text id=\"2\">{msg}</text></binding></visual></toast>'); \
-         $toast = [Windows.UI.Notifications.ToastNotification]::new($xml); \
-         [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Breso').Show($toast)"
-    )
+
+    let body = if is_zh {
+        if clean_title.is_empty() {
+            "等待你的输入或审批".to_string()
+        } else {
+            format!("{clean_title} · 等待你的输入或审批")
+        }
+    } else if clean_title.is_empty() {
+        "Waiting for your input".to_string()
+    } else {
+        format!("{clean_title} · Waiting for your input")
+    };
+
+    SystemNotification {
+        tag: SharedString::from(session_id.to_string()),
+        title: SharedString::from(title),
+        body: SharedString::from(body),
+        actions: Vec::new(),
+    }
 }
 
 #[cfg(test)]
@@ -130,13 +85,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn escapes_applescript_and_windows_toast_payloads_safely() {
-        let mac = build_macos_notification_script("Breso", "proj \"api\"", "Line1\nLine2 \\ done");
-        assert!(mac.contains("display notification \"Line1 Line2 \\\\ done\""));
-        assert!(mac.contains("subtitle \"proj \\\"api\\\"\""));
+    fn currently_viewed_session_is_marked_seen_to_prevent_ghost_notifications() {
+        assert_eq!(
+            evaluate_attention_notification(true, SessionStatus::Attention, "agy", true, false),
+            AttentionNotifyDecision::MarkSeenOnly
+        );
+        // After switching away, `already_notified` is now true -> must NOT notify retroactively
+        assert_eq!(
+            evaluate_attention_notification(true, SessionStatus::Attention, "agy", false, true),
+            AttentionNotifyDecision::Skip
+        );
+    }
 
-        let win = build_windows_toast_script("Breso", "a&b", "x < y > z");
-        assert!(win.contains("Breso · a&amp;b"));
-        assert!(win.contains("x &lt; y &gt; z"));
+    #[test]
+    fn bare_shell_and_disabled_setting_never_notify() {
+        assert_eq!(
+            evaluate_attention_notification(true, SessionStatus::Attention, "shell", false, false),
+            AttentionNotifyDecision::MarkSeenOnly
+        );
+        assert_eq!(
+            evaluate_attention_notification(
+                false,
+                SessionStatus::Attention,
+                "claude",
+                false,
+                false
+            ),
+            AttentionNotifyDecision::MarkSeenOnly
+        );
+        assert_eq!(
+            evaluate_attention_notification(true, SessionStatus::Running, "claude", false, false),
+            AttentionNotifyDecision::Skip
+        );
+    }
+
+    #[test]
+    fn background_agent_notifies_once_and_builds_clean_native_payload() {
+        assert_eq!(
+            evaluate_attention_notification(true, SessionStatus::Attention, "claude", false, false),
+            AttentionNotifyDecision::Notify
+        );
+
+        let zh = build_attention_notification("s-1", "breso", "Claude Code", "Fix auth", true);
+        assert_eq!(zh.tag.as_ref(), "s-1");
+        assert_eq!(zh.title.as_ref(), "breso · Claude Code");
+        assert_eq!(zh.body.as_ref(), "Fix auth · 等待你的输入或审批");
+
+        let en = build_attention_notification("s-2", "api", "Codex", "Add tests", false);
+        assert_eq!(en.title.as_ref(), "api · Codex");
+        assert_eq!(en.body.as_ref(), "Add tests · Waiting for your input");
     }
 }

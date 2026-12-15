@@ -562,13 +562,13 @@ impl BresoWorkspace {
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .bg(if self.companion_open {
+                    .bg(if self.is_active_companion_open() {
                         chrome.accent_soft
                     } else {
                         gpui::rgba(0x00000000)
                     })
                     .border_1()
-                    .border_color(if self.companion_open {
+                    .border_color(if self.is_active_companion_open() {
                         chrome.accent_border
                     } else {
                         gpui::rgba(0x00000000)
@@ -584,7 +584,7 @@ impl BresoWorkspace {
                     .child(icon(
                         IconKind::SplitBottom,
                         13.5,
-                        if self.companion_open {
+                        if self.is_active_companion_open() {
                             chrome.accent
                         } else {
                             palette::text_secondary()

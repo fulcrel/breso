@@ -319,6 +319,11 @@ impl SessionArtifactTracker {
         self.record_file(abs, display, mtime_secs)
     }
 
+    pub fn clear_links(&mut self) {
+        self.links.clear();
+        self.link_set.clear();
+    }
+
     fn record_link(&mut self, raw_url: &str) -> bool {
         let url = clean_url_edges(raw_url);
         if !is_safe_http_url(&url) || url.len() < 11 {
@@ -326,6 +331,10 @@ impl SessionArtifactTracker {
         }
         // Ignore Breso's internal loopback hook receiver
         if url.starts_with("http://127.0.0.1:") && url.contains("/hook?") {
+            return false;
+        }
+        let (host, path_summary) = parse_host_and_path(&url);
+        if is_noise_url(&host, &url) {
             return false;
         }
         self.seq = self.seq.saturating_add(1);
@@ -342,7 +351,6 @@ impl SessionArtifactTracker {
             return false;
         }
 
-        let (host, path_summary) = parse_host_and_path(&url);
         let category = classify_link(&url, &host);
         self.links.insert(
             0,
@@ -396,6 +404,20 @@ impl SessionArtifactTracker {
         }
         true
     }
+}
+
+/// Filters out boilerplate XML/schema/namespace URLs commonly printed in build logs or SVG/plist outputs.
+pub fn is_noise_url(host: &str, url: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    let u = url.to_ascii_lowercase();
+    h == "www.w3.org"
+        || h == "w3.org"
+        || h == "json-schema.org"
+        || h == "schemas.microsoft.com"
+        || h == "schemas.openxmlformats.org"
+        || h == "schemas.xmlsoap.org"
+        || h == "purl.org"
+        || h == "www.apple.com" && u.contains("/dtds/")
 }
 
 /// Classifies URLs into high-signal Deliverable/Output links (docs, PR/MR, local/preview apps)
@@ -1100,6 +1122,7 @@ fn scan_dir_recent(
     }
 }
 
+#[allow(dead_code)]
 pub fn format_relative_age(mtime_secs: u64) -> String {
     if mtime_secs == 0 {
         return String::new();
@@ -1316,5 +1339,19 @@ mod tests {
             .any(|l| l.kind == DiffLineKind::Added && l.text == "+# Title"));
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn filters_boilerplate_schema_urls_while_preserving_real_links() {
+        let mut tracker = SessionArtifactTracker::default();
+        tracker.ingest(
+            b"xmlns=http://www.w3.org/2000/svg http://www.apple.com/DTDs/PropertyList-1.0.dtd https://json-schema.org/draft/2020-12/schema https://github.com/fulcrel/breso/pull/9\n",
+            "/tmp",
+        );
+        let snap = tracker.snapshot();
+        assert_eq!(snap.links.len(), 1);
+        assert_eq!(snap.links[0].url, "https://github.com/fulcrel/breso/pull/9");
+        tracker.clear_links();
+        assert!(tracker.snapshot().links.is_empty());
     }
 }
