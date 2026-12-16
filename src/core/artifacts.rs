@@ -754,8 +754,8 @@ pub fn strip_ansi_lossy(bytes: &[u8]) -> String {
 }
 
 fn split_filename_and_dir(rel: &str) -> (String, String) {
-    match rel.rsplit_once('/') {
-        Some((dir, name)) => (name.to_string(), dir.to_string()),
+    match rel.rsplit_once(['/', '\\']) {
+        Some((dir, name)) => (name.to_string(), dir.replace('\\', "/")),
         None => (rel.to_string(), String::new()),
     }
 }

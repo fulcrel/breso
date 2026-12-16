@@ -1,9 +1,7 @@
-use crate::models::{RemoteAccessMode, RemoteTransportKind};
-use crate::platform;
 use crate::qr_code::{encode_qr, QrMatrix};
 use crate::remote_control::{RemoteServerPhase, RemoteStatusHint};
 use crate::ui::icons::{icon, IconKind};
-use crate::ui::modals::{preview_action_btn, preview_seg_btn};
+use crate::ui::modals::preview_action_btn;
 use crate::ui::palette;
 use crate::ui::workspace::BresoWorkspace;
 use gpui::{
@@ -12,8 +10,8 @@ use gpui::{
 };
 
 impl BresoWorkspace {
-    /// Apple/WeChat-inspired single-step Scan-and-Go Phone Control card:
-    /// opens directly into a crisp centered QR code with zero network jargon or mode matrices.
+    /// Single-path, zero-config Scan-and-Go Phone Control card:
+    /// always establishes a public encrypted tunnel with full interactive control — scan and go.
     pub(crate) fn render_remote_control_modal(
         &self,
         max_w: Pixels,
@@ -46,9 +44,9 @@ impl BresoWorkspace {
             RemoteServerPhase::Running => {
                 if !connected_ids.is_empty() {
                     let lbl = if lang.is_zh() {
-                        format!("{} 台手机已连接", connected_ids.len())
+                        format!("{} 台手机在线", connected_ids.len())
                     } else {
-                        format!("{} phone online", connected_ids.len())
+                        format!("{} online", connected_ids.len())
                     };
                     (palette::status_running(), lbl)
                 } else {
@@ -60,16 +58,15 @@ impl BresoWorkspace {
             }
             RemoteServerPhase::Starting => (
                 palette::diff_amber(),
-                lang.t("Connecting…", "准备中…").to_string(),
+                lang.t("Connecting…", "连接中…").to_string(),
             ),
             RemoteServerPhase::Error(_) => (
                 palette::status_danger(),
-                lang.t("Unavailable", "连接失败").to_string(),
+                lang.t("Failed", "连接失败").to_string(),
             ),
             RemoteServerPhase::Stopped => (chrome.text_muted, lang.t("Off", "已关闭").to_string()),
         };
 
-        // Main center hero stage: ONLY the QR code (or clean loading / off state)
         let hero = match &phase {
             RemoteServerPhase::Running => {
                 let s = snap.as_ref();
@@ -79,24 +76,9 @@ impl BresoWorkspace {
                 let short_code = s.and_then(|x| x.short_code.clone());
                 let link_copy = qr_payload.clone();
 
-                let subtitle = match status_hint {
-                    RemoteStatusHint::LiveLanFallback => lang.t(
-                        "Same Wi-Fi ready (public tunnel unreachable on this network)",
-                        "手机连同一 Wi-Fi 扫一扫即用（当前网络暂无法建立公网隧道）",
-                    ),
-                    RemoteStatusHint::LiveLanOnly => lang.t(
-                        "Scan with phone camera on the same Wi-Fi network",
-                        "手机连同一 Wi-Fi，用相机或微信扫一扫即连",
-                    ),
-                    _ => lang.t(
-                        "Scan with phone camera — works on 4G/5G & Wi-Fi, no app needed",
-                        "手机相机 / 微信直接扫，无需装 App，4G/5G 与 Wi-Fi 通用",
-                    ),
-                };
-
                 let mut box_el = div()
                     .w_full()
-                    .py_4()
+                    .py_5()
                     .px_4()
                     .rounded(px(14.0))
                     .bg(chrome.app_bg)
@@ -114,15 +96,18 @@ impl BresoWorkspace {
                             .rounded(px(14.0))
                             .bg(rgba(0xffffffff))
                             .shadow_md()
-                            .child(render_qr_canvas(matrix, 196.0)),
+                            .child(render_qr_canvas(matrix, 200.0)),
                     );
                 }
 
                 box_el = box_el.child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(12.0))
                         .text_color(chrome.text_secondary)
-                        .child(subtitle),
+                        .child(lang.t(
+                            "Scan with your phone to control remotely",
+                            "手机扫一扫，直接远程查看与输入",
+                        )),
                 );
 
                 if let Some(code) = short_code {
@@ -160,7 +145,7 @@ impl BresoWorkspace {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .pt_0p5()
+                            .pt_1()
                             .child(
                                 div()
                                     .px_3p5()
@@ -180,7 +165,7 @@ impl BresoWorkspace {
                                                 link_copy.clone(),
                                             ));
                                             let msg =
-                                                this.t("Scan link copied", "已复制手机访问链接");
+                                                this.t("Remote link copied", "已复制远程访问链接");
                                             this.set_toast(msg, false, cx);
                                             cx.stop_propagation();
                                         }),
@@ -195,7 +180,7 @@ impl BresoWorkspace {
                                     if let Some(ref rc) = this.remote_control {
                                         rc.refresh_pairing_code();
                                         let msg = this
-                                            .t("Fresh QR code generated", "已生成新的扫码二维码")
+                                            .t("Fresh QR code generated", "已刷新扫码二维码")
                                             .to_string();
                                         this.set_toast(msg, false, cx);
                                     }
@@ -209,20 +194,17 @@ impl BresoWorkspace {
             RemoteServerPhase::Starting => {
                 let (title_msg, sub_msg) = match status_hint {
                     RemoteStatusHint::DownloadingTunnel => (
+                        lang.t("Preparing remote connection…", "首次自动准备远程通道…"),
                         lang.t(
-                            "Setting up secure 4G/5G channel…",
-                            "首次自动准备 4G/5G 安全通道…",
-                        ),
-                        lang.t(
-                            "One-time setup, takes a few seconds. QR code will appear automatically.",
-                            "仅首次需要几秒钟，完成后将自动弹出二维码。",
+                            "One-time setup, takes a few seconds.",
+                            "仅首次需要几秒钟，完成后自动生成二维码。",
                         ),
                     ),
                     _ => (
-                        lang.t("Generating QR code…", "正在生成专属二维码…"),
+                        lang.t("Generating QR code…", "正在生成扫码二维码…"),
                         lang.t(
-                            "Establishing encrypted connection, usually 2–4 seconds.",
-                            "正在建立加密连接，通常只需 2–4 秒。",
+                            "Establishing encrypted connection…",
+                            "正在建立公网加密连接，通常只需 2–4 秒。",
                         ),
                     ),
                 };
@@ -255,7 +237,7 @@ impl BresoWorkspace {
                     )
                     .into_any_element()
             }
-            RemoteServerPhase::Error(err_msg) => div()
+            RemoteServerPhase::Error(_) => div()
                 .w_full()
                 .py_6()
                 .px_5()
@@ -271,11 +253,14 @@ impl BresoWorkspace {
                     div()
                         .text_size(px(12.0))
                         .text_color(palette::status_danger())
-                        .child(err_msg.clone()),
+                        .child(lang.t(
+                            "Could not establish public remote tunnel. Check internet connection and retry.",
+                            "公网远程连接暂不可用，请检查电脑网络后重试。",
+                        )),
                 )
                 .child(
                     div()
-                        .px_3p5()
+                        .px_4()
                         .py_1p5()
                         .rounded(px(8.0))
                         .bg(chrome.cta_bg)
@@ -283,6 +268,7 @@ impl BresoWorkspace {
                         .text_size(px(11.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(chrome.cta_fg)
+                        .hover(|s| s.opacity(0.90))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| {
@@ -339,7 +325,7 @@ impl BresoWorkspace {
                 .into_any_element(),
         };
 
-        // Compact paired-device list (hidden completely when no phones are paired -> zero visual noise)
+        // Compact paired phone rows (only shown when at least 1 phone is paired)
         let devices_section = if paired_devices.is_empty() {
             None
         } else {
@@ -354,7 +340,7 @@ impl BresoWorkspace {
                             .text_size(px(10.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(chrome.text_muted)
-                            .child(lang.t("Paired Phones", "已配对手机")),
+                            .child(lang.t("Connected Phones", "已配对手机")),
                     )
                     .when(paired_devices.len() > 1, |d| {
                         d.child(
@@ -369,21 +355,14 @@ impl BresoWorkspace {
                                         cx.stop_propagation();
                                     }),
                                 )
-                                .child(lang.t("Revoke All", "全部断开")),
+                                .child(lang.t("Disconnect All", "全部断开")),
                         )
                     }),
             );
 
             for dev in paired_devices.into_iter().take(4) {
                 let online = connected_ids.contains(&dev.id);
-                let is_full = dev.access_mode == RemoteAccessMode::FullControl;
-                let id_toggle = dev.id.clone();
                 let id_revoke = dev.id.clone();
-                let next_mode = if is_full {
-                    RemoteAccessMode::ReadOnly
-                } else {
-                    RemoteAccessMode::FullControl
-                };
                 list = list.child(
                     div()
                         .px_2p5()
@@ -422,177 +401,29 @@ impl BresoWorkspace {
                         )
                         .child(
                             div()
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child(preview_action_btn(
-                                    if is_full {
-                                        lang.t("Control", "可操控")
-                                    } else {
-                                        lang.t("Read-Only", "仅只读")
-                                    },
-                                    false,
-                                    chrome,
+                                .px_2()
+                                .py(px(3.0))
+                                .rounded(px(5.5))
+                                .cursor_pointer()
+                                .text_size(px(10.5))
+                                .text_color(palette::status_danger())
+                                .hover(|s| s.bg(rgba(0xef444422)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
                                     cx.listener(move |this, _, _w, cx| {
-                                        this.set_paired_device_mode(&id_toggle, next_mode, cx);
+                                        this.revoke_paired_device(&id_revoke, cx);
                                         cx.stop_propagation();
                                     }),
-                                ))
-                                .child(
-                                    div()
-                                        .px_2()
-                                        .py(px(3.0))
-                                        .rounded(px(5.5))
-                                        .cursor_pointer()
-                                        .text_size(px(10.5))
-                                        .text_color(palette::status_danger())
-                                        .hover(|s| s.bg(rgba(0xef444422)))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _w, cx| {
-                                                this.revoke_paired_device(&id_revoke, cx);
-                                                cx.stop_propagation();
-                                            }),
-                                        )
-                                        .child(lang.t("Remove", "移除")),
-                                ),
+                                )
+                                .child(lang.t("Remove", "移除")),
                         ),
                 );
             }
             Some(list)
         };
 
-        // Optional collapsed drawer for power users (hidden by default so 99% of users only see QR)
-        let is_lan_only = rc_cfg.preferred_transport == RemoteTransportKind::LanDirect;
-        let options_drawer = self.remote_options_expanded.then(|| {
-            div()
-                .w_full()
-                .p_2p5()
-                .rounded(px(10.0))
-                .bg(chrome.surface)
-                .border_1()
-                .border_color(chrome.border)
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(chrome.text_secondary)
-                                .child(lang.t("Default permission", "新扫码默认权限")),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child(preview_seg_btn(
-                                    lang.t("Control", "可操控"),
-                                    rc_cfg.default_access_mode == RemoteAccessMode::FullControl,
-                                    chrome,
-                                    cx.listener(|this, _, _w, cx| {
-                                        this.set_remote_default_access_mode(
-                                            RemoteAccessMode::FullControl,
-                                            cx,
-                                        );
-                                        cx.stop_propagation();
-                                    }),
-                                ))
-                                .child(preview_seg_btn(
-                                    lang.t("Read-Only", "只读"),
-                                    rc_cfg.default_access_mode == RemoteAccessMode::ReadOnly,
-                                    chrome,
-                                    cx.listener(|this, _, _w, cx| {
-                                        this.set_remote_default_access_mode(
-                                            RemoteAccessMode::ReadOnly,
-                                            cx,
-                                        );
-                                        cx.stop_propagation();
-                                    }),
-                                )),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(chrome.text_secondary)
-                                .child(lang.t("Network scope", "连接范围")),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child(preview_seg_btn(
-                                    lang.t("Auto (4G/5G)", "自动 (4G/5G)"),
-                                    !is_lan_only,
-                                    chrome,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.set_remote_transport(
-                                            RemoteTransportKind::CloudflareTunnel,
-                                            window,
-                                            cx,
-                                        );
-                                        cx.stop_propagation();
-                                    }),
-                                ))
-                                .child(preview_seg_btn(
-                                    lang.t("Wi-Fi Only", "仅同 Wi-Fi"),
-                                    is_lan_only,
-                                    chrome,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.set_remote_transport(
-                                            RemoteTransportKind::LanDirect,
-                                            window,
-                                            cx,
-                                        );
-                                        cx.stop_propagation();
-                                    }),
-                                )),
-                        ),
-                )
-                .when(platform::IS_MACOS, |d| {
-                    d.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(chrome.text_secondary)
-                                    .child(lang.t("Keep Mac awake", "连接期间防休眠")),
-                            )
-                            .child(preview_seg_btn(
-                                if rc_cfg.prevent_sleep_while_active {
-                                    lang.t("On", "已开启")
-                                } else {
-                                    lang.t("Off", "已关闭")
-                                },
-                                rc_cfg.prevent_sleep_while_active,
-                                chrome,
-                                cx.listener(|this, _, _w, cx| {
-                                    this.toggle_remote_prevent_sleep(cx);
-                                    cx.stop_propagation();
-                                }),
-                            )),
-                    )
-                })
-        });
-
         div()
-            .w(px(410.0))
+            .w(px(364.0))
             .max_w(max_w)
             .max_h(max_h)
             .p_4()
@@ -606,7 +437,6 @@ impl BresoWorkspace {
             .gap_3()
             .on_mouse_down(MouseButton::Left, |_, _w, cx| cx.stop_propagation())
             .child(
-                // Minimal Header
                 div()
                     .flex()
                     .items_center()
@@ -667,17 +497,11 @@ impl BresoWorkspace {
             )
             .child(hero)
             .when_some(devices_section, |d, el| d.child(el))
-            .when_some(options_drawer, |d, el| d.child(el))
-            .child(
-                // Minimal Footer: Stop Remote (left) + Collapsed Options toggle (right)
-                div()
-                    .pt_1()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(if is_active {
+            .when(is_active, |d| {
+                d.child(
+                    div().pt_0p5().flex().justify_center().child(
                         div()
-                            .px_2p5()
+                            .px_3()
                             .py_1()
                             .rounded(px(7.0))
                             .cursor_pointer()
@@ -692,35 +516,10 @@ impl BresoWorkspace {
                                     cx.stop_propagation();
                                 }),
                             )
-                            .child(lang.t("Turn Off", "关闭远程"))
-                            .into_any_element()
-                    } else {
-                        div().into_any_element()
-                    })
-                    .child(
-                        div()
-                            .px_2()
-                            .py_1()
-                            .rounded(px(7.0))
-                            .cursor_pointer()
-                            .text_size(px(11.0))
-                            .text_color(chrome.text_muted)
-                            .hover(|s| s.bg(chrome.surface_hover).text_color(chrome.text_primary))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _w, cx| {
-                                    this.remote_options_expanded = !this.remote_options_expanded;
-                                    cx.notify();
-                                    cx.stop_propagation();
-                                }),
-                            )
-                            .child(if self.remote_options_expanded {
-                                lang.t("Options ▴", "选项 ▴")
-                            } else {
-                                lang.t("Options ▾", "选项 ▾")
-                            }),
+                            .child(lang.t("Turn Off Phone Control", "关闭远程操控")),
                     ),
-            )
+                )
+            })
     }
 }
 

@@ -25,9 +25,7 @@ use crate::proxy_router::{resolve_route_policy, ProxyRouterManager, RoutePolicy}
 use crate::pty_shell::{
     probe_agent_folder_history, resolve_agent_folder_resume, FolderHistoryState, FolderResumePlan,
 };
-use crate::remote_control::{
-    detect_remote_tools, RemoteAction, RemoteControlHandle, RemoteToolAvailability,
-};
+use crate::remote_control::{RemoteAction, RemoteControlHandle};
 use crate::remote_ssh::{self, SshConfigHost};
 use crate::session_manager::{LiveTerminalSession, SessionManager, SpawnSessionRequest};
 use crate::task_store;
@@ -312,9 +310,7 @@ pub struct BresoWorkspace {
 
     // Mobile Remote Control (zero-server embedded PWA + Cloudflare / Tailscale / LAN)
     pub remote_control: Option<RemoteControlHandle>,
-    pub remote_tools: RemoteToolAvailability,
     pub remote_custom_url_input: Entity<TextInput>,
-    pub remote_options_expanded: bool,
     last_remote_devices_gen: u64,
 
     // Font family, local iTerm2 visual profile & discovered system monospace/Nerd fonts
@@ -1098,9 +1094,7 @@ impl BresoWorkspace {
             agent_resume_input,
             agent_hook_kind: AgentHookKind::None,
             remote_control: None,
-            remote_tools: RemoteToolAvailability::default(),
             remote_custom_url_input,
-            remote_options_expanded: false,
             last_remote_devices_gen: 0,
             iterm_profile,
             font_family,
@@ -3681,31 +3675,14 @@ impl BresoWorkspace {
         self.open_context_menu = None;
         self.proxy_menu_open = false;
         self.external_menu_open = false;
-        self.remote_options_expanded = false;
         self.modal = ActiveModal::RemoteControl;
-        // One-click scan-and-go: automatically start the encrypted tunnel & QR server
-        // as soon as the user opens the Phone Control card (zero extra mode picking!).
+        // Single universal path: public encrypted tunnel + full interactive phone control.
+        self.config.remote_control.preferred_transport = RemoteTransportKind::CloudflareTunnel;
+        self.config.remote_control.default_access_mode = RemoteAccessMode::FullControl;
+        self.config.remote_control.prevent_sleep_while_active = true;
         if self.remote_control.is_none() {
-            if !matches!(
-                self.config.remote_control.preferred_transport,
-                RemoteTransportKind::CloudflareTunnel | RemoteTransportKind::LanDirect
-            ) {
-                self.config.remote_control.preferred_transport =
-                    RemoteTransportKind::CloudflareTunnel;
-            }
             self.start_remote_control(window, cx);
         }
-        cx.spawn(async move |weak, cx| {
-            let tools = cx
-                .background_executor()
-                .spawn(async move { detect_remote_tools() })
-                .await;
-            let _ = weak.update(cx, |this, cx| {
-                this.remote_tools = tools;
-                cx.notify();
-            });
-        })
-        .detach();
         cx.notify();
     }
 
@@ -3793,65 +3770,6 @@ impl BresoWorkspace {
             self.set_toast(msg, false, cx);
             cx.notify();
         }
-    }
-
-    pub fn set_remote_transport(
-        &mut self,
-        transport: RemoteTransportKind,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let was_running = self.remote_control.is_some();
-        self.config.remote_control.preferred_transport = transport;
-        self.save_config_now(cx);
-        if was_running {
-            self.stop_remote_control(cx);
-            self.start_remote_control(window, cx);
-        } else {
-            cx.notify();
-        }
-    }
-
-    pub fn set_remote_default_access_mode(
-        &mut self,
-        mode: RemoteAccessMode,
-        cx: &mut Context<Self>,
-    ) {
-        self.config.remote_control.default_access_mode = mode;
-        if let Some(ref rc) = self.remote_control {
-            rc.set_default_access_mode(mode);
-        }
-        self.save_config_now(cx);
-        cx.notify();
-    }
-
-    pub fn toggle_remote_prevent_sleep(&mut self, cx: &mut Context<Self>) {
-        self.config.remote_control.prevent_sleep_while_active =
-            !self.config.remote_control.prevent_sleep_while_active;
-        self.save_config_now(cx);
-        cx.notify();
-    }
-
-    pub fn set_paired_device_mode(
-        &mut self,
-        device_id: &str,
-        mode: RemoteAccessMode,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(ref rc) = self.remote_control {
-            rc.set_device_access_mode(device_id, mode);
-        }
-        if let Some(d) = self
-            .config
-            .remote_control
-            .paired_devices
-            .iter_mut()
-            .find(|d| d.id == device_id)
-        {
-            d.access_mode = mode;
-        }
-        self.save_config_now(cx);
-        cx.notify();
     }
 
     pub fn revoke_paired_device(&mut self, device_id: &str, cx: &mut Context<Self>) {

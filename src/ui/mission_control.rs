@@ -74,82 +74,26 @@ impl BresoWorkspace {
                 }
             });
 
-        // Unified Breso `>_` Brand Emblem + Active Terminal Stage navigation button
-        // (eliminates the duplicate `>_` icon directly below it; cleanly signals active workspace state).
-        let terminal_active = mode == WorkspaceViewMode::Terminal;
-        let brand_bg = if chrome.is_light {
-            rgba(0x141418ff)
-        } else if terminal_active {
-            rgba(0x1a1d24ff)
-        } else {
-            rgba(0x141418ff)
-        };
-        let brand_border = if terminal_active {
-            chrome.accent_border
-        } else if chrome.is_light {
-            rgba(0x00000028)
-        } else {
-            chrome.border_strong
-        };
-        let brand_mark = div()
-            .relative()
-            .w(px(34.0))
-            .h(px(34.0))
-            .rounded(px(10.0))
-            .bg(brand_bg)
-            .border_1()
-            .border_color(brand_border)
-            .shadow_sm()
+        // Unified 3-item Left Rail navigation: Terminal (`>_`), Mission Control Grid, Waiting Inbox
+        // All 3 share identical 34x34 geometry, 16.5px GPU vector strokes, spacing, and active indicator.
+        let nav_top = div()
             .flex()
+            .flex_col()
             .items_center()
-            .justify_center()
-            .gap(px(1.5))
-            .cursor_pointer()
-            .hover(|s| s.border_color(chrome.accent))
-            .on_mouse_down(
-                MouseButton::Left,
+            .gap_1p5()
+            .pt_2p5()
+            .child(rail_nav_btn(
+                IconKind::Terminal,
+                mode == WorkspaceViewMode::Terminal,
+                None,
+                chrome.accent,
+                chrome,
                 cx.listener(|this, _, _w, cx| {
                     this.view_mode = WorkspaceViewMode::Terminal;
                     cx.notify();
                     cx.stop_propagation();
                 }),
-            )
-            .when(terminal_active, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .left(px(-7.0))
-                        .top(px(8.0))
-                        .bottom(px(8.0))
-                        .w(px(3.0))
-                        .rounded(px(99.0))
-                        .bg(chrome.accent),
-                )
-            })
-            .child(
-                div()
-                    .text_size(px(13.5))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgba(0xf8fafcff))
-                    .line_height(px(13.5))
-                    .child(">"),
-            )
-            .child(div().w(px(7.0)).h(px(2.5)).mt(px(7.0)).rounded(px(1.0)).bg(
-                if terminal_active {
-                    rgba(0x22c55eff)
-                } else {
-                    rgba(0x22c55eaa)
-                },
-            ));
-
-        let nav_top = div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap_2()
-            .pt_2p5()
-            .child(brand_mark)
-            .child(div().w(px(20.0)).h(px(1.0)).my(px(1.0)).bg(chrome.border))
+            ))
             .child(rail_nav_btn(
                 IconKind::BentoGrid,
                 mode == WorkspaceViewMode::MissionControl,
@@ -183,39 +127,14 @@ impl BresoWorkspace {
                 }),
             ));
 
+        // Clean single global utility at bottom: Settings (⌘,).
+        // Add Folder / Remote SSH live directly on the Sidebar PROJECTS bar; Search lives on Topbar (⌘F) & ⌘K.
         let nav_bottom = div()
             .flex()
             .flex_col()
             .items_center()
             .gap_1p5()
             .pb_2p5()
-            .child(rail_util_btn(
-                IconKind::FolderPlus,
-                palette::folder_amber(),
-                chrome,
-                cx.listener(|this, _, _w, cx| {
-                    this.add_project_via_picker(cx);
-                    cx.stop_propagation();
-                }),
-            ))
-            .child(rail_util_btn(
-                IconKind::RemoteHost,
-                rgba(0x22d3eeff),
-                chrome,
-                cx.listener(|this, _, window, cx| {
-                    this.open_add_ssh_modal(window, cx);
-                    cx.stop_propagation();
-                }),
-            ))
-            .child(rail_util_btn(
-                IconKind::Search,
-                chrome.text_secondary,
-                chrome,
-                cx.listener(|this, _, window, cx| {
-                    this.open_quick_switcher(window, cx);
-                    cx.stop_propagation();
-                }),
-            ))
             .child(rail_util_btn(
                 IconKind::Sliders,
                 chrome.text_secondary,

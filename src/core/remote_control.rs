@@ -7,16 +7,14 @@
 //! - Pluggable `RemoteTransportKind`: Cloudflare Quick Tunnel (4G/5G zero-app), Tailscale, LAN Direct, Custom URL.
 //! - Direct non-blocking PTY broadcast streaming from `SessionManager` (NEVER resizes desktop PTY).
 
-use crate::models::{
-    PairedMobileDevice, RemoteAccessMode, RemoteControlConfig, RemoteTransportKind, UiLanguage,
-};
+use crate::models::{PairedMobileDevice, RemoteAccessMode, RemoteControlConfig, UiLanguage};
 use crate::platform;
 use crate::session_manager::SessionManager;
 use base64::Engine as _;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
-use std::net::{SocketAddr, UdpSocket};
+use std::net::SocketAddr;
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -50,15 +48,6 @@ const PAIRING_TTL_SECS: u64 = 300; // 5 minutes
 const MAX_PAIR_FAILURES: u32 = 5;
 const PAIR_LOCKOUT_SECS: u64 = 60;
 
-#[derive(Clone, Debug, Default)]
-pub struct RemoteToolAvailability {
-    pub cloudflared_path: Option<String>,
-    pub tailscale_path: Option<String>,
-    pub tailscale_dns_name: Option<String>,
-    pub tailscale_ip: Option<String>,
-    pub lan_ip: Option<String>,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RemoteServerPhase {
     Stopped,
@@ -79,8 +68,6 @@ pub enum RemoteStatusHint {
     DownloadingTunnel,
     ConnectingTunnel,
     LivePublic,
-    LiveLanFallback,
-    LiveLanOnly,
 }
 
 #[derive(Clone, Debug)]
@@ -292,8 +279,6 @@ struct ServerShared {
 
 struct TunnelGuard {
     child: Option<Child>,
-    used_tailscale_serve: bool,
-    tailscale_bin: Option<String>,
     sleep_child: Option<Child>,
 }
 
@@ -306,14 +291,6 @@ impl TunnelGuard {
         if let Some(mut sc) = self.sleep_child.take() {
             let _ = sc.kill();
             let _ = sc.wait();
-        }
-        if self.used_tailscale_serve {
-            self.used_tailscale_serve = false;
-            if let Some(ref ts) = self.tailscale_bin {
-                let _ = platform::background_command(ts)
-                    .args(["serve", "reset"])
-                    .output();
-            }
         }
     }
 }
@@ -339,15 +316,9 @@ impl RemoteControlHandle {
         sessions: Arc<SessionManager>,
         ui_version: Arc<AtomicU64>,
     ) -> Result<(Self, mpsc::Receiver<RemoteActionEnvelope>), String> {
-        let transport = config.preferred_transport;
-        // Bind `0.0.0.0:0` for CloudflareTunnel & LanDirect so seamless Wi-Fi LAN fallback works
-        // without restarting the server (every endpoint is gated by one-time QR / 256-bit token).
-        let bind_addr = match transport {
-            RemoteTransportKind::LanDirect | RemoteTransportKind::CloudflareTunnel => "0.0.0.0:0",
-            RemoteTransportKind::Tailscale | RemoteTransportKind::CustomUrl => "127.0.0.1:0",
-        };
-
-        let std_listener = std::net::TcpListener::bind(bind_addr)
+        // Single universal path: bind loopback and expose exclusively via public encrypted HTTPS tunnel
+        // (always FullControl + keep-awake; zero network-mode confusion).
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0")
             .map_err(|e| format!("Failed binding remote control listener: {e}"))?;
         std_listener
             .set_nonblocking(true)
@@ -372,15 +343,9 @@ impl RemoteControlHandle {
             ui_version: Arc::clone(&ui_version),
         });
 
-        let sleep_child = if config.prevent_sleep_while_active {
-            spawn_sleep_inhibitor()
-        } else {
-            None
-        };
+        let sleep_child = spawn_sleep_inhibitor();
         let tunnel = Arc::new(Mutex::new(TunnelGuard {
             child: None,
-            used_tailscale_serve: false,
-            tailscale_bin: None,
             sleep_child,
         }));
 
@@ -413,14 +378,13 @@ impl RemoteControlHandle {
             }
         });
 
-        // Establish transport / tunnel off the UI thread
+        // Establish public encrypted tunnel off the UI thread
         let shared_tun = Arc::clone(&shared);
         let tunnel_bg = Arc::clone(&tunnel);
-        let custom_url = config.custom_public_url.clone();
         std::thread::Builder::new()
             .name("breso-remote-tunnel".to_string())
             .spawn(move || {
-                establish_transport(transport, local_port, custom_url, shared_tun, tunnel_bg);
+                establish_public_tunnel(local_port, shared_tun, tunnel_bg);
             })
             .map_err(|e| format!("Failed spawning tunnel supervisor: {e}"))?;
 
@@ -486,23 +450,6 @@ impl RemoteControlHandle {
         auth.language = lang;
     }
 
-    pub fn set_default_access_mode(&self, mode: RemoteAccessMode) {
-        let mut auth = self.shared.auth.lock().unwrap_or_else(|e| e.into_inner());
-        auth.default_access_mode = mode;
-    }
-
-    pub fn set_device_access_mode(&self, device_id: &str, mode: RemoteAccessMode) {
-        let mut auth = self.shared.auth.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(dev) = auth.devices.iter_mut().find(|d| d.id == device_id) {
-            dev.access_mode = mode;
-            auth.devices_dirty_gen += 1;
-            auth.auth_epoch += 1;
-        }
-        drop(auth);
-        self.shared.auth_notify.notify_waiters();
-        self.shared.ui_version.fetch_add(1, Ordering::Release);
-    }
-
     pub fn revoke_device(&self, device_id: &str) {
         let mut auth = self.shared.auth.lock().unwrap_or_else(|e| e.into_inner());
         auth.devices.retain(|d| d.id != device_id);
@@ -551,100 +498,29 @@ fn breso_managed_cloudflared_path() -> std::path::PathBuf {
     platform::config_root_dir().join("bin").join(bin_name)
 }
 
-/// Probes locally installed tunnel tools (`cloudflared`, `tailscale`) and LAN IP without making network calls.
-pub fn detect_remote_tools() -> RemoteToolAvailability {
-    let path_env = std::env::var("PATH").unwrap_or_default();
+/// Finds a locally available `cloudflared` binary (Breso's managed `bin/` first, then system PATH).
+fn find_cloudflared_binary() -> Option<String> {
     let managed_cf = breso_managed_cloudflared_path();
-    let cloudflared_path = if managed_cf.is_file() {
-        Some(managed_cf.to_string_lossy().to_string())
-    } else {
-        find_tool_binary(
-            "cloudflared",
-            &path_env,
-            &[
-                "/opt/homebrew/bin/cloudflared",
-                "/usr/local/bin/cloudflared",
-                "/usr/bin/cloudflared",
-            ],
-        )
-    };
-    let tailscale_path = find_tool_binary(
-        "tailscale",
-        &path_env,
-        &[
-            "/opt/homebrew/bin/tailscale",
-            "/usr/local/bin/tailscale",
-            "/usr/bin/tailscale",
-            "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
-        ],
-    );
-
-    let (tailscale_dns_name, tailscale_ip) = tailscale_path
-        .as_deref()
-        .and_then(probe_tailscale_identity)
-        .unwrap_or((None, None));
-
-    let lan_ip = detect_lan_ipv4();
-
-    RemoteToolAvailability {
-        cloudflared_path,
-        tailscale_path,
-        tailscale_dns_name,
-        tailscale_ip,
-        lan_ip,
+    if managed_cf.is_file() {
+        return Some(managed_cf.to_string_lossy().to_string());
     }
-}
-
-fn find_tool_binary(name: &str, path_env: &str, extra_unix_paths: &[&str]) -> Option<String> {
-    if let Some(p) = platform::resolve_binary_in_path(name, path_env) {
+    let path_env = std::env::var("PATH").unwrap_or_default();
+    if let Some(p) = platform::resolve_binary_in_path("cloudflared", &path_env) {
         return Some(p);
     }
     #[cfg(unix)]
     {
-        for p in extra_unix_paths {
+        for p in [
+            "/opt/homebrew/bin/cloudflared",
+            "/usr/local/bin/cloudflared",
+            "/usr/bin/cloudflared",
+        ] {
             if std::path::Path::new(p).is_file() {
-                return Some((*p).to_string());
+                return Some(p.to_string());
             }
         }
     }
-    #[cfg(not(unix))]
-    let _ = extra_unix_paths;
     None
-}
-
-fn probe_tailscale_identity(bin: &str) -> Option<(Option<String>, Option<String>)> {
-    let out = platform::background_command(bin)
-        .args(["status", "--json"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let val: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-    let self_obj = val.get("Self")?;
-    let dns = self_obj
-        .get("DNSName")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim_end_matches('.').to_string())
-        .filter(|s| !s.is_empty());
-    let ip = self_obj
-        .get("TailscaleIPs")
-        .and_then(|v| v.as_array())
-        .and_then(|arr| arr.iter().find_map(|x| x.as_str()))
-        .map(|s| s.to_string());
-    Some((dns, ip))
-}
-
-fn detect_lan_ipv4() -> Option<String> {
-    // Non-transmitting UDP connect reveals the primary outbound interface IPv4 on macOS/Linux/Windows.
-    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
-    sock.connect("8.8.8.8:80").ok()?;
-    let ip = sock.local_addr().ok()?.ip();
-    if ip.is_loopback() {
-        None
-    } else {
-        Some(ip.to_string())
-    }
 }
 
 fn spawn_sleep_inhibitor() -> Option<Child> {
@@ -665,133 +541,75 @@ fn spawn_sleep_inhibitor() -> Option<Child> {
     }
 }
 
-fn establish_transport(
-    transport: RemoteTransportKind,
+fn establish_public_tunnel(
     local_port: u16,
-    custom_url: Option<String>,
     shared: Arc<ServerShared>,
     tunnel: Arc<Mutex<TunnelGuard>>,
 ) {
-    let tools = detect_remote_tools();
-    match transport {
-        RemoteTransportKind::LanDirect => {
-            let ip = tools.lan_ip.unwrap_or_else(|| "127.0.0.1".to_string());
-            set_status_hint(&shared, RemoteStatusHint::LiveLanOnly);
-            set_running_url(&shared, format!("http://{ip}:{local_port}"));
+    // 1) Reuse locally installed `cloudflared`, or auto-download official binary into `~/.config/breso/bin/`
+    let cf_bin = match find_cloudflared_binary() {
+        Some(p) => Some(p),
+        None => {
+            set_status_hint(&shared, RemoteStatusHint::DownloadingTunnel);
+            auto_install_cloudflared(&shared)
         }
-        RemoteTransportKind::CustomUrl => {
-            let url = custom_url
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
-                .map(|s| s.trim_end_matches('/').to_string());
-            match url {
-                Some(u) => {
-                    set_status_hint(&shared, RemoteStatusHint::LivePublic);
-                    set_running_url(&shared, u);
-                }
-                None => set_error(
-                    &shared,
-                    format!("Set a Custom URL pointing to http://127.0.0.1:{local_port} first."),
-                ),
-            }
+    };
+    if shared.stop.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(cf_bin) = cf_bin else {
+        set_error(
+            &shared,
+            "Failed downloading encrypted tunnel component.".to_string(),
+        );
+        return;
+    };
+
+    set_status_hint(&shared, RemoteStatusHint::ConnectingTunnel);
+    let spawn_res = platform::background_command(&cf_bin)
+        .args([
+            "tunnel",
+            "--no-autoupdate",
+            "--url",
+            &format!("http://127.0.0.1:{local_port}"),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn();
+
+    let mut child = match spawn_res {
+        Ok(c) => c,
+        Err(e) => {
+            set_error(&shared, format!("Failed starting tunnel: {e}"));
+            return;
         }
-        RemoteTransportKind::Tailscale => {
-            let Some(ts_bin) = tools.tailscale_path else {
-                fallback_to_lan(&shared, tools.lan_ip.as_deref(), local_port);
-                return;
-            };
-            if let Some(dns) = tools.tailscale_dns_name {
-                let serve_ok = platform::background_command(&ts_bin)
-                    .args(["serve", "--bg", &format!("http://127.0.0.1:{local_port}")])
-                    .output()
-                    .is_ok_and(|o| o.status.success());
-                if serve_ok {
-                    if let Ok(mut g) = tunnel.lock() {
-                        g.used_tailscale_serve = true;
-                        g.tailscale_bin = Some(ts_bin);
-                    }
-                    set_status_hint(&shared, RemoteStatusHint::LivePublic);
-                    set_running_url(&shared, format!("https://{dns}"));
-                    return;
-                }
-            }
-            if let Some(ip) = tools.tailscale_ip {
-                set_status_hint(&shared, RemoteStatusHint::LivePublic);
-                set_running_url(&shared, format!("http://{ip}:{local_port}"));
-            } else {
-                fallback_to_lan(&shared, tools.lan_ip.as_deref(), local_port);
-            }
-        }
-        RemoteTransportKind::CloudflareTunnel => {
-            // 1) Zero-config auto-bootstrap: reuse existing `cloudflared` or download official binary
-            //    into Breso's private `~/.config/breso/bin/` automatically on first use.
-            let cf_bin = match tools.cloudflared_path {
-                Some(p) => Some(p),
-                None => {
-                    set_status_hint(&shared, RemoteStatusHint::DownloadingTunnel);
-                    auto_install_cloudflared(&shared)
-                }
-            };
+    };
+    let stderr = child.stderr.take();
+    if let Ok(mut g) = tunnel.lock() {
+        g.child = Some(child);
+    }
+
+    if let Some(err_pipe) = stderr {
+        let reader = BufReader::new(err_pipe);
+        for line in reader.lines().map_while(Result::ok) {
             if shared.stop.load(Ordering::Acquire) {
                 return;
             }
-            let Some(cf_bin) = cf_bin else {
-                fallback_to_lan(&shared, tools.lan_ip.as_deref(), local_port);
+            if let Some(url) = extract_trycloudflare_url(&line) {
+                set_status_hint(&shared, RemoteStatusHint::LivePublic);
+                set_running_url(&shared, url);
                 return;
-            };
-
-            set_status_hint(&shared, RemoteStatusHint::ConnectingTunnel);
-            let spawn_res = platform::background_command(&cf_bin)
-                .args([
-                    "tunnel",
-                    "--no-autoupdate",
-                    "--url",
-                    &format!("http://127.0.0.1:{local_port}"),
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn();
-
-            let mut child = match spawn_res {
-                Ok(c) => c,
-                Err(_) => {
-                    fallback_to_lan(&shared, tools.lan_ip.as_deref(), local_port);
-                    return;
-                }
-            };
-            let stderr = child.stderr.take();
-            if let Ok(mut g) = tunnel.lock() {
-                g.child = Some(child);
-            }
-
-            if let Some(err_pipe) = stderr {
-                let reader = BufReader::new(err_pipe);
-                for line in reader.lines().map_while(Result::ok) {
-                    if shared.stop.load(Ordering::Acquire) {
-                        return;
-                    }
-                    if let Some(url) = extract_trycloudflare_url(&line) {
-                        set_status_hint(&shared, RemoteStatusHint::LivePublic);
-                        set_running_url(&shared, url);
-                        return;
-                    }
-                }
-            }
-
-            if !shared.stop.load(Ordering::Acquire) {
-                // Network/firewall blocked Cloudflare tunnel -> seamless Wi-Fi LAN QR fallback
-                fallback_to_lan(&shared, tools.lan_ip.as_deref(), local_port);
             }
         }
     }
-}
 
-fn fallback_to_lan(shared: &Arc<ServerShared>, lan_ip: Option<&str>, local_port: u16) {
-    let ip = lan_ip.unwrap_or("127.0.0.1");
-    set_status_hint(shared, RemoteStatusHint::LiveLanFallback);
-    set_running_url(shared, format!("http://{ip}:{local_port}"));
+    if !shared.stop.load(Ordering::Acquire) {
+        set_error(
+            &shared,
+            "Public tunnel exited before assigning URL.".to_string(),
+        );
+    }
 }
 
 fn set_status_hint(shared: &Arc<ServerShared>, hint: RemoteStatusHint) {
