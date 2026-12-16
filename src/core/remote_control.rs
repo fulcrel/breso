@@ -546,7 +546,18 @@ fn establish_public_tunnel(
     shared: Arc<ServerShared>,
     tunnel: Arc<Mutex<TunnelGuard>>,
 ) {
-    // 1) Reuse locally installed `cloudflared`, or auto-download official binary into `~/.config/breso/bin/`
+    // 1) Primary zero-config, zero-download public HTTPS tunnel via built-in OS `ssh` (`localhost.run`):
+    //    no extra binary, no account, no Cloudflare 429 rate limits, full HTTP/1.1 + WebSocket support.
+    set_status_hint(&shared, RemoteStatusHint::ConnectingTunnel);
+    if try_start_localhost_run_tunnel(local_port, &shared, &tunnel) {
+        return;
+    }
+    if shared.stop.load(Ordering::Acquire) {
+        return;
+    }
+
+    // 2) Automatic fallback (e.g., corporate firewall blocks SSH port 22):
+    //    Cloudflare Quick Tunnel over TCP/443 (`--protocol http2`), auto-downloading if needed.
     let cf_bin = match find_cloudflared_binary() {
         Some(p) => Some(p),
         None => {
@@ -560,16 +571,124 @@ fn establish_public_tunnel(
     let Some(cf_bin) = cf_bin else {
         set_error(
             &shared,
-            "Failed downloading encrypted tunnel component.".to_string(),
+            "Failed starting encrypted public tunnel.".to_string(),
         );
         return;
     };
 
     set_status_hint(&shared, RemoteStatusHint::ConnectingTunnel);
-    let spawn_res = platform::background_command(&cf_bin)
+    if try_start_cloudflared_tunnel(&cf_bin, local_port, &shared, &tunnel) {
+        return;
+    }
+
+    if !shared.stop.load(Ordering::Acquire) {
+        set_error(
+            &shared,
+            "Public tunnel exited before assigning URL.".to_string(),
+        );
+    }
+}
+
+/// Starts a zero-download public HTTPS tunnel via the OS's built-in `ssh` client (`nokey@localhost.run`).
+/// Returns `true` if a live HTTPS URL was obtained (and keeps draining stdout until shutdown to prevent SIGPIPE).
+fn try_start_localhost_run_tunnel(
+    local_port: u16,
+    shared: &Arc<ServerShared>,
+    tunnel: &Arc<Mutex<TunnelGuard>>,
+) -> bool {
+    let null_hosts = if cfg!(windows) {
+        "UserKnownHostsFile=NUL"
+    } else {
+        "UserKnownHostsFile=/dev/null"
+    };
+    let spawn_res = platform::background_command("ssh")
+        .args([
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "PubkeyAuthentication=no",
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            null_hosts,
+            "-o",
+            "ConnectTimeout=8",
+            "-o",
+            "ServerAliveInterval=30",
+            "-o",
+            "ServerAliveCountMax=3",
+            "-o",
+            "ExitOnForwardFailure=yes",
+            "-R",
+            &format!("80:127.0.0.1:{local_port}"),
+            "nokey@localhost.run",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn();
+
+    let mut child = match spawn_res {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
+    };
+    if let Ok(mut g) = tunnel.lock() {
+        g.child = Some(child);
+    }
+
+    let reader = BufReader::new(stdout);
+    let mut connected = false;
+    for line in reader.lines().map_while(Result::ok) {
+        if shared.stop.load(Ordering::Acquire) {
+            return true;
+        }
+        if !connected {
+            if let Some(url) = extract_lhr_life_url(&line) {
+                connected = true;
+                set_status_hint(shared, RemoteStatusHint::LivePublic);
+                set_running_url(shared, url);
+            }
+        }
+    }
+
+    // If SSH exited cleanly/unexpectedly before assigning a URL, clean up child so fallback can run
+    if !connected {
+        if let Ok(mut g) = tunnel.lock() {
+            if let Some(mut c) = g.child.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+        return false;
+    }
+
+    if !shared.stop.load(Ordering::Acquire) {
+        set_error(
+            shared,
+            "Public tunnel disconnected. Click Retry to reconnect.".to_string(),
+        );
+    }
+    true
+}
+
+fn try_start_cloudflared_tunnel(
+    cf_bin: &str,
+    local_port: u16,
+    shared: &Arc<ServerShared>,
+    tunnel: &Arc<Mutex<TunnelGuard>>,
+) -> bool {
+    let spawn_res = platform::background_command(cf_bin)
         .args([
             "tunnel",
             "--no-autoupdate",
+            "--protocol",
+            "http2",
             "--url",
             &format!("http://127.0.0.1:{local_port}"),
         ])
@@ -580,36 +699,49 @@ fn establish_public_tunnel(
 
     let mut child = match spawn_res {
         Ok(c) => c,
-        Err(e) => {
-            set_error(&shared, format!("Failed starting tunnel: {e}"));
-            return;
-        }
+        Err(_) => return false,
     };
-    let stderr = child.stderr.take();
+    let Some(stderr) = child.stderr.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
+    };
     if let Ok(mut g) = tunnel.lock() {
         g.child = Some(child);
     }
 
-    if let Some(err_pipe) = stderr {
-        let reader = BufReader::new(err_pipe);
-        for line in reader.lines().map_while(Result::ok) {
-            if shared.stop.load(Ordering::Acquire) {
-                return;
-            }
+    let reader = BufReader::new(stderr);
+    let mut connected = false;
+    for line in reader.lines().map_while(Result::ok) {
+        if shared.stop.load(Ordering::Acquire) {
+            return true;
+        }
+        if !connected {
             if let Some(url) = extract_trycloudflare_url(&line) {
-                set_status_hint(&shared, RemoteStatusHint::LivePublic);
-                set_running_url(&shared, url);
-                return;
+                connected = true;
+                set_status_hint(shared, RemoteStatusHint::LivePublic);
+                set_running_url(shared, url);
             }
         }
     }
 
+    if !connected {
+        if let Ok(mut g) = tunnel.lock() {
+            if let Some(mut c) = g.child.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+        return false;
+    }
+
     if !shared.stop.load(Ordering::Acquire) {
         set_error(
-            &shared,
-            "Public tunnel exited before assigning URL.".to_string(),
+            shared,
+            "Public tunnel disconnected. Click Retry to reconnect.".to_string(),
         );
     }
+    true
 }
 
 fn set_status_hint(shared: &Arc<ServerShared>, hint: RemoteStatusHint) {
@@ -727,6 +859,20 @@ fn set_running_url(shared: &Arc<ServerShared>, url: String) {
 fn set_error(shared: &Arc<ServerShared>, msg: String) {
     *shared.phase.lock().unwrap_or_else(|e| e.into_inner()) = RemoteServerPhase::Error(msg);
     shared.ui_version.fetch_add(1, Ordering::Release);
+}
+
+pub fn extract_lhr_life_url(line: &str) -> Option<String> {
+    let idx = line.find("https://")?;
+    let rest = &line[idx..];
+    let end = rest
+        .find(|c: char| c.is_whitespace() || matches!(c, '|' | '"' | '\'' | ')' | ']'))
+        .unwrap_or(rest.len());
+    let candidate = rest[..end].trim_end_matches('/');
+    if candidate.ends_with(".lhr.life") && candidate.len() > 20 {
+        Some(candidate.to_string())
+    } else {
+        None
+    }
 }
 
 pub fn extract_trycloudflare_url(line: &str) -> Option<String> {
@@ -1942,6 +2088,14 @@ mod tests {
             Some("https://fast-emerald-terminal-lab.trycloudflare.com")
         );
         assert!(extract_trycloudflare_url("random log line").is_none());
+
+        let lhr_line =
+            "65a0d2322fed75.app.lhr.life tunneled with tls termination, https://65a0d2322fed75.app.lhr.life";
+        assert_eq!(
+            extract_lhr_life_url(lhr_line).as_deref(),
+            Some("https://65a0d2322fed75.app.lhr.life")
+        );
+        assert!(extract_lhr_life_url("Welcome to localhost.run!").is_none());
     }
 
     #[test]
