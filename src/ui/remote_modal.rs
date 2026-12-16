@@ -1,5 +1,5 @@
 use crate::qr_code::{encode_qr, QrMatrix};
-use crate::remote_control::{RemoteServerPhase, RemoteStatusHint};
+use crate::remote_control::{RemoteErrorKind, RemoteServerPhase, RemoteStatusHint};
 use crate::ui::icons::{icon, IconKind};
 use crate::ui::modals::preview_action_btn;
 use crate::ui::palette;
@@ -60,9 +60,13 @@ impl BresoWorkspace {
                 palette::diff_amber(),
                 lang.t("Connecting…", "连接中…").to_string(),
             ),
-            RemoteServerPhase::Error(_) => (
+            RemoteServerPhase::Error { kind, .. } => (
                 palette::status_danger(),
-                lang.t("Failed", "连接失败").to_string(),
+                match kind {
+                    RemoteErrorKind::Disconnected => lang.t("Disconnected", "已断开").to_string(),
+                    RemoteErrorKind::ConfigRequired => lang.t("Needs Setup", "待配置").to_string(),
+                    _ => lang.t("Failed", "连接失败").to_string(),
+                },
             ),
             RemoteServerPhase::Stopped => (chrome.text_muted, lang.t("Off", "已关闭").to_string()),
         };
@@ -200,6 +204,13 @@ impl BresoWorkspace {
                             "仅首次需要几秒钟，完成后自动生成二维码。",
                         ),
                     ),
+                    RemoteStatusHint::VerifyingReachability => (
+                        lang.t("Verifying public reachability…", "正在验证公网连通性…"),
+                        lang.t(
+                            "Checking tunnel health before showing QR code.",
+                            "确认手机端可直接访问后再展示二维码。",
+                        ),
+                    ),
                     _ => (
                         lang.t("Generating QR code…", "正在生成扫码二维码…"),
                         lang.t(
@@ -237,49 +248,105 @@ impl BresoWorkspace {
                     )
                     .into_any_element()
             }
-            RemoteServerPhase::Error(_) => div()
-                .w_full()
-                .py_6()
-                .px_5()
-                .rounded(px(14.0))
-                .bg(rgba(0xef444414))
-                .border_1()
-                .border_color(rgba(0xef444444))
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap_3()
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .text_color(palette::status_danger())
-                        .child(lang.t(
-                            "Could not establish public remote tunnel. Check internet connection and retry.",
-                            "公网远程连接暂不可用，请检查电脑网络后重试。",
-                        )),
-                )
-                .child(
-                    div()
-                        .px_4()
-                        .py_1p5()
-                        .rounded(px(8.0))
-                        .bg(chrome.cta_bg)
-                        .cursor_pointer()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(chrome.cta_fg)
-                        .hover(|s| s.opacity(0.90))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, window, cx| {
-                                this.stop_remote_control(cx);
-                                this.start_remote_control(window, cx);
-                                cx.stop_propagation();
-                            }),
+            RemoteServerPhase::Error { kind, detail } => {
+                let summary_msg = match kind {
+                    RemoteErrorKind::RateLimited => lang.t(
+                        "Free public tunnel is temporarily rate-limited on this IP. Retry or switch to a stable channel.",
+                        "当前网络的免费公网隧道触发了上游限流，请稍后重试，或切换至稳定通道（Tailscale / Cloudflare / 自定义端口）。",
+                    ),
+                    RemoteErrorKind::NetworkBlocked => lang.t(
+                        "Public tunnel could not be reached from the internet. Check network/firewall or switch to a stable channel.",
+                        "内置公网隧道当前无法连通，请检查网络/防火墙后重试，或切换至更稳定的连接通道。",
+                    ),
+                    RemoteErrorKind::Disconnected => lang.t(
+                        "Remote tunnel disconnected. Click Retry to reconnect with a fresh QR code.",
+                        "远程隧道已断开，点击重试即可重新建立连接。",
+                    ),
+                    RemoteErrorKind::ConfigRequired => lang.t(
+                        "The selected stable remote channel needs configuration before connecting.",
+                        "当前选用的稳定远程通道尚未完成配置，请前往「设置 → 手机远程」检查。",
+                    ),
+                    RemoteErrorKind::SetupFailed => lang.t(
+                        "Failed initializing remote tunnel component. Retry or choose another channel in Settings.",
+                        "远程隧道组件初始化失败，请重试或在设置中切换其他通道。",
+                    ),
+                };
+                let diag_line = detail.clone();
+                div()
+                    .w_full()
+                    .py_5()
+                    .px_4()
+                    .rounded(px(14.0))
+                    .bg(rgba(0xef444414))
+                    .border_1()
+                    .border_color(rgba(0xef444444))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_2p5()
+                    .child(
+                        div()
+                            .w_full()
+                            .text_size(px(12.0))
+                            .text_color(palette::status_danger())
+                            .child(summary_msg),
+                    )
+                    .when(!diag_line.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .w_full()
+                                .px_2p5()
+                                .py_1()
+                                .rounded(px(6.0))
+                                .bg(chrome.surface)
+                                .border_1()
+                                .border_color(chrome.border)
+                                .font_family(self.font_family.clone())
+                                .text_size(px(10.0))
+                                .text_color(chrome.text_muted)
+                                .truncate()
+                                .child(diag_line),
                         )
-                        .child(lang.t("Retry", "重试")),
-                )
-                .into_any_element(),
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .pt_1()
+                            .child(
+                                div()
+                                    .px_3p5()
+                                    .py_1p5()
+                                    .rounded(px(8.0))
+                                    .bg(chrome.cta_bg)
+                                    .cursor_pointer()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(chrome.cta_fg)
+                                    .hover(|s| s.opacity(0.90))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.stop_remote_control(cx);
+                                            this.start_remote_control(window, cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(lang.t("Retry", "重试")),
+                            )
+                            .child(preview_action_btn(
+                                lang.t("Switch Channel…", "切换稳定通道…"),
+                                false,
+                                chrome,
+                                cx.listener(|this, _, _w, cx| {
+                                    this.open_remote_settings(cx);
+                                    cx.stop_propagation();
+                                }),
+                            )),
+                    )
+                    .into_any_element()
+            }
             RemoteServerPhase::Stopped => div()
                 .w_full()
                 .py_8()

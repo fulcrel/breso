@@ -25,7 +25,10 @@ use crate::proxy_router::{resolve_route_policy, ProxyRouterManager, RoutePolicy}
 use crate::pty_shell::{
     probe_agent_folder_history, resolve_agent_folder_resume, FolderHistoryState, FolderResumePlan,
 };
-use crate::remote_control::{RemoteAction, RemoteControlHandle};
+use crate::remote_control::{
+    probe_tailscale_status, RemoteAction, RemoteControlHandle, RemoteServerPhase,
+    TailscaleProbeResult,
+};
 use crate::remote_ssh::{self, SshConfigHost};
 use crate::session_manager::{LiveTerminalSession, SessionManager, SpawnSessionRequest};
 use crate::task_store;
@@ -59,6 +62,7 @@ pub enum SettingsTab {
     Appearance,
     Agents,
     Proxy,
+    Remote,
     ExternalTerminal,
     Shortcuts,
 }
@@ -308,10 +312,15 @@ pub struct BresoWorkspace {
     pub agent_resume_input: Entity<TextInput>,
     pub agent_hook_kind: AgentHookKind,
 
-    // Mobile Remote Control (zero-server embedded PWA + Cloudflare / Tailscale / LAN)
+    // Mobile Remote Control (zero-server embedded PWA + Auto / Tailscale / Cloudflare Named / Custom)
     pub remote_control: Option<RemoteControlHandle>,
     pub remote_custom_url_input: Entity<TextInput>,
+    pub remote_cf_token_input: Entity<TextInput>,
+    pub remote_local_port_input: Entity<TextInput>,
+    pub remote_tailscale_probe: Option<TailscaleProbeResult>,
+    pub remote_tailscale_probing: bool,
     last_remote_devices_gen: u64,
+    last_remote_was_running: bool,
 
     // Font family, local iTerm2 visual profile & discovered system monospace/Nerd fonts
     pub iterm_profile: Option<ItermVisualProfile>,
@@ -718,12 +727,35 @@ impl BresoWorkspace {
                 }
                 if let Some(ref rc) = this.remote_control {
                     let snap = rc.snapshot();
+                    match snap.phase {
+                        RemoteServerPhase::Running => {
+                            this.last_remote_was_running = true;
+                        }
+                        RemoteServerPhase::Error { .. } => {
+                            if this.last_remote_was_running {
+                                this.last_remote_was_running = false;
+                                let msg = this
+                                    .t(
+                                        "Phone remote disconnected — click the phone icon to reconnect",
+                                        "手机远程连接已断开，点击顶栏手机图标重连",
+                                    )
+                                    .to_string();
+                                this.set_toast(msg, true, cx);
+                                dirty = true;
+                            }
+                        }
+                        RemoteServerPhase::Starting | RemoteServerPhase::Stopped => {
+                            this.last_remote_was_running = false;
+                        }
+                    }
                     if snap.devices_dirty_gen != this.last_remote_devices_gen {
                         this.last_remote_devices_gen = snap.devices_dirty_gen;
                         this.config.remote_control.paired_devices = snap.paired_devices;
                         this.save_config_now(cx);
                         dirty = true;
                     }
+                } else {
+                    this.last_remote_was_running = false;
                 }
                 // Tick living glyph equalizer ONLY when at least one session is actively Running (0% idle CPU)
                 if this
@@ -1002,6 +1034,29 @@ impl BresoWorkspace {
             }
             ti
         });
+        let initial_cf_token = config
+            .remote_control
+            .cloudflare_tunnel_token
+            .clone()
+            .unwrap_or_default();
+        let remote_cf_token_input = cx.new(|cx| {
+            let mut ti = TextInput::new("eyJhIjoi... (Cloudflare Zero Trust Tunnel Token)", cx)
+                .with_font_size(11.5)
+                .with_masked(true);
+            if !initial_cf_token.is_empty() {
+                ti.set_text(initial_cf_token, cx);
+            }
+            ti
+        });
+        let initial_remote_port = config
+            .remote_control
+            .effective_fixed_local_port()
+            .to_string();
+        let remote_local_port_input = cx.new(|cx| {
+            let mut ti = TextInput::new("41900", cx).with_font_size(11.5);
+            ti.set_text(initial_remote_port, cx);
+            ti
+        });
 
         let first_session_id = tasks.first().map(|t| t.id.clone());
         let mut ws = Self {
@@ -1095,7 +1150,12 @@ impl BresoWorkspace {
             agent_hook_kind: AgentHookKind::None,
             remote_control: None,
             remote_custom_url_input,
+            remote_cf_token_input,
+            remote_local_port_input,
+            remote_tailscale_probe: None,
+            remote_tailscale_probing: false,
             last_remote_devices_gen: 0,
+            last_remote_was_running: false,
             iterm_profile,
             font_family,
             available_mono_fonts,
@@ -3676,8 +3736,11 @@ impl BresoWorkspace {
         self.proxy_menu_open = false;
         self.external_menu_open = false;
         self.modal = ActiveModal::RemoteControl;
-        // Single universal path: public encrypted tunnel + full interactive phone control.
-        self.config.remote_control.preferred_transport = RemoteTransportKind::CloudflareTunnel;
+        // Always FullControl + keep-awake; preserve the user's chosen channel from Settings → Remote
+        // (defaults to Auto Zero-Config; legacy LanDirect normalizes to Auto).
+        if self.config.remote_control.preferred_transport == RemoteTransportKind::LanDirect {
+            self.config.remote_control.preferred_transport = RemoteTransportKind::CloudflareTunnel;
+        }
         self.config.remote_control.default_access_mode = RemoteAccessMode::FullControl;
         self.config.remote_control.prevent_sleep_while_active = true;
         if self.remote_control.is_none() {
@@ -3686,10 +3749,47 @@ impl BresoWorkspace {
         cx.notify();
     }
 
-    pub fn start_remote_control(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.remote_control.is_some() {
+    pub fn open_remote_settings(&mut self, cx: &mut Context<Self>) {
+        self.open_context_menu = None;
+        self.proxy_menu_open = false;
+        self.external_menu_open = false;
+        self.modal = ActiveModal::Settings {
+            tab: SettingsTab::Remote,
+        };
+        self.probe_tailscale_async(cx);
+        cx.notify();
+    }
+
+    pub fn probe_tailscale_async(&mut self, cx: &mut Context<Self>) {
+        if self.remote_tailscale_probing {
             return;
         }
+        self.remote_tailscale_probing = true;
+        cx.notify();
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { probe_tailscale_status() })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.remote_tailscale_probing = false;
+                this.remote_tailscale_probe = Some(res);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn set_remote_transport(&mut self, transport: RemoteTransportKind, cx: &mut Context<Self>) {
+        self.config.remote_control.preferred_transport = transport;
+        if transport == RemoteTransportKind::Tailscale {
+            self.probe_tailscale_async(cx);
+        }
+        self.save_config_now(cx);
+        cx.notify();
+    }
+
+    fn sync_remote_inputs_to_config(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         let custom_txt = self
             .remote_custom_url_input
             .read(cx)
@@ -3701,6 +3801,87 @@ impl BresoWorkspace {
         } else {
             Some(custom_txt)
         };
+
+        let token_txt = self
+            .remote_cf_token_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        self.config.remote_control.cloudflare_tunnel_token = if token_txt.is_empty() {
+            None
+        } else {
+            Some(token_txt)
+        };
+
+        let port_txt = self
+            .remote_local_port_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        if port_txt.is_empty() {
+            self.config.remote_control.custom_local_port = None;
+        } else {
+            let port = port_txt.parse::<u16>().map_err(|_| {
+                self.t(
+                    "Local port must be a number between 1024 and 65535",
+                    "本地固定端口必须是 1024–65535 之间的数字",
+                )
+                .to_string()
+            })?;
+            if port < 1024 {
+                return Err(self
+                    .t(
+                        "Local port must be between 1024 and 65535",
+                        "本地固定端口必须在 1024–65535 之间",
+                    )
+                    .to_string());
+            }
+            self.config.remote_control.custom_local_port = Some(port);
+        }
+        Ok(())
+    }
+
+    pub fn save_remote_settings_and_apply(
+        &mut self,
+        open_qr: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(err) = self.sync_remote_inputs_to_config(cx) {
+            self.set_toast(err, true, cx);
+            cx.notify();
+            return;
+        }
+        self.save_config_now(cx);
+        let was_active = self.remote_control.is_some();
+        if was_active || open_qr {
+            if was_active {
+                self.stop_remote_control(cx);
+            }
+            if open_qr {
+                self.modal = ActiveModal::RemoteControl;
+            }
+            self.start_remote_control(window, cx);
+        } else {
+            let msg = self
+                .t("Remote channel settings saved", "手机远程通道设置已保存")
+                .to_string();
+            self.set_toast(msg, false, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn start_remote_control(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.remote_control.is_some() {
+            return;
+        }
+        if let Err(err) = self.sync_remote_inputs_to_config(cx) {
+            self.set_toast(err, true, cx);
+            cx.notify();
+            return;
+        }
         self.save_config_now(cx);
 
         match RemoteControlHandle::start(
@@ -3712,6 +3893,7 @@ impl BresoWorkspace {
         ) {
             Ok((handle, action_rx)) => {
                 self.last_remote_devices_gen = 0;
+                self.last_remote_was_running = false;
                 self.remote_control = Some(handle);
                 let weak_rc = cx.weak_entity();
                 window

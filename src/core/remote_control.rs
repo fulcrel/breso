@@ -4,10 +4,13 @@
 //! - Embedded Mobile-first PWA served directly from the Breso binary (`remote_pwa.html`).
 //! - Pure-Rust async HTTP + RFC 6455 WebSocket server on Tokio (zero extra crate dependencies).
 //! - One-time 256-bit QR / 8-char pairing code -> HttpOnly device bearer cookie (only SHA-256 hash stored).
-//! - Pluggable `RemoteTransportKind`: Cloudflare Quick Tunnel (4G/5G zero-app), Tailscale, LAN Direct, Custom URL.
+//! - Pluggable `RemoteTransportKind`: Auto Zero-Config (`localhost.run` + `cloudflared` fallback),
+//!   Tailscale (`tailscale serve`), Cloudflare Named Tunnel (`TUNNEL_TOKEN`), and Custom Fixed Port + URL.
 //! - Direct non-blocking PTY broadcast streaming from `SessionManager` (NEVER resizes desktop PTY).
 
-use crate::models::{PairedMobileDevice, RemoteAccessMode, RemoteControlConfig, UiLanguage};
+use crate::models::{
+    PairedMobileDevice, RemoteAccessMode, RemoteControlConfig, RemoteTransportKind, UiLanguage,
+};
 use crate::platform;
 use crate::session_manager::SessionManager;
 use base64::Engine as _;
@@ -48,12 +51,36 @@ const PAIRING_TTL_SECS: u64 = 300; // 5 minutes
 const MAX_PAIR_FAILURES: u32 = 5;
 const PAIR_LOCKOUT_SECS: u64 = 60;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteErrorKind {
+    /// Upstream free tunnel rejected due to rate limit (e.g. Cloudflare HTTP 429)
+    RateLimited,
+    /// Public tunnel unreachable / blocked by firewall or proxy / health probe failed
+    NetworkBlocked,
+    /// Previously live tunnel disconnected unexpectedly during runtime
+    Disconnected,
+    /// Selected stable channel needs user setup (Tailscale login, Token, or Public URL)
+    ConfigRequired,
+    /// Local listener bind or tunnel binary setup failed
+    SetupFailed,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RemoteServerPhase {
     Stopped,
     Starting,
     Running,
-    Error(String),
+    Error {
+        kind: RemoteErrorKind,
+        detail: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct TailscaleProbeResult {
+    pub binary: Option<String>,
+    pub logged_in: bool,
+    pub dns_name: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -67,6 +94,7 @@ pub struct PairingTicket {
 pub enum RemoteStatusHint {
     DownloadingTunnel,
     ConnectingTunnel,
+    VerifyingReachability,
     LivePublic,
 }
 
@@ -74,6 +102,8 @@ pub enum RemoteStatusHint {
 pub struct RemoteServerSnapshot {
     pub phase: RemoteServerPhase,
     pub status_hint: RemoteStatusHint,
+    pub transport: RemoteTransportKind,
+    pub local_port: u16,
     pub public_url: Option<String>,
     pub pairing_url: Option<String>,
     pub short_code: Option<String>,
@@ -268,6 +298,8 @@ struct ServerShared {
     auth: Mutex<AuthState>,
     phase: Mutex<RemoteServerPhase>,
     status_hint: Mutex<RemoteStatusHint>,
+    transport: RemoteTransportKind,
+    local_port: u16,
     public_url: Mutex<Option<String>>,
     sessions: Arc<SessionManager>,
     action_tx: mpsc::Sender<RemoteActionEnvelope>,
@@ -280,6 +312,7 @@ struct ServerShared {
 struct TunnelGuard {
     child: Option<Child>,
     sleep_child: Option<Child>,
+    tailscale_serve_bin: Option<String>,
 }
 
 impl TunnelGuard {
@@ -287,6 +320,14 @@ impl TunnelGuard {
         if let Some(mut c) = self.child.take() {
             let _ = c.kill();
             let _ = c.wait();
+        }
+        if let Some(ts_bin) = self.tailscale_serve_bin.take() {
+            let _ = platform::background_command(&ts_bin)
+                .args(["serve", "--https=443", "off"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
         }
         if let Some(mut sc) = self.sleep_child.take() {
             let _ = sc.kill();
@@ -316,10 +357,26 @@ impl RemoteControlHandle {
         sessions: Arc<SessionManager>,
         ui_version: Arc<AtomicU64>,
     ) -> Result<(Self, mpsc::Receiver<RemoteActionEnvelope>), String> {
-        // Single universal path: bind loopback and expose exclusively via public encrypted HTTPS tunnel
-        // (always FullControl + keep-awake; zero network-mode confusion).
-        let std_listener = std::net::TcpListener::bind("127.0.0.1:0")
-            .map_err(|e| format!("Failed binding remote control listener: {e}"))?;
+        let transport = match config.preferred_transport {
+            RemoteTransportKind::LanDirect => RemoteTransportKind::CloudflareTunnel,
+            other => other,
+        };
+        let bind_port: u16 = match transport {
+            RemoteTransportKind::CustomUrl | RemoteTransportKind::CloudflareNamed => {
+                config.effective_fixed_local_port()
+            }
+            RemoteTransportKind::CloudflareTunnel
+            | RemoteTransportKind::Tailscale
+            | RemoteTransportKind::LanDirect => 0,
+        };
+        let bind_addr = format!("127.0.0.1:{bind_port}");
+        let std_listener = std::net::TcpListener::bind(&bind_addr).map_err(|e| {
+            if bind_port != 0 {
+                format!("Failed binding fixed local port {bind_port}: {e}")
+            } else {
+                format!("Failed binding remote control listener: {e}")
+            }
+        })?;
         std_listener
             .set_nonblocking(true)
             .map_err(|e| format!("Failed configuring listener: {e}"))?;
@@ -334,6 +391,8 @@ impl RemoteControlHandle {
             auth: Mutex::new(AuthState::new(config, language)),
             phase: Mutex::new(RemoteServerPhase::Starting),
             status_hint: Mutex::new(RemoteStatusHint::ConnectingTunnel),
+            transport,
+            local_port,
             public_url: Mutex::new(None),
             sessions,
             action_tx,
@@ -343,19 +402,26 @@ impl RemoteControlHandle {
             ui_version: Arc::clone(&ui_version),
         });
 
-        let sleep_child = spawn_sleep_inhibitor();
+        let sleep_child = if config.prevent_sleep_while_active {
+            spawn_sleep_inhibitor()
+        } else {
+            None
+        };
         let tunnel = Arc::new(Mutex::new(TunnelGuard {
             child: None,
             sleep_child,
+            tailscale_serve_bin: None,
         }));
 
         // Spawn async HTTP + WebSocket accept loop on Tokio runtime
         let shared_srv = Arc::clone(&shared);
         runtime.spawn(async move {
             let Ok(listener) = TcpListener::from_std(std_listener) else {
-                *shared_srv.phase.lock().unwrap_or_else(|e| e.into_inner()) =
-                    RemoteServerPhase::Error("Failed initializing async listener".to_string());
-                shared_srv.ui_version.fetch_add(1, Ordering::Release);
+                set_error(
+                    &shared_srv,
+                    RemoteErrorKind::SetupFailed,
+                    "Failed initializing async listener".to_string(),
+                );
                 return;
             };
             loop {
@@ -378,13 +444,22 @@ impl RemoteControlHandle {
             }
         });
 
-        // Establish public encrypted tunnel off the UI thread
+        // Establish selected remote tunnel off the UI thread
         let shared_tun = Arc::clone(&shared);
         let tunnel_bg = Arc::clone(&tunnel);
+        let custom_public_url = config.custom_public_url.clone();
+        let cloudflare_token = config.cloudflare_tunnel_token.clone();
         std::thread::Builder::new()
             .name("breso-remote-tunnel".to_string())
             .spawn(move || {
-                establish_public_tunnel(local_port, shared_tun, tunnel_bg);
+                establish_selected_tunnel(
+                    transport,
+                    local_port,
+                    custom_public_url,
+                    cloudflare_token,
+                    shared_tun,
+                    tunnel_bg,
+                );
             })
             .map_err(|e| format!("Failed spawning tunnel supervisor: {e}"))?;
 
@@ -428,6 +503,8 @@ impl RemoteControlHandle {
         RemoteServerSnapshot {
             phase,
             status_hint,
+            transport: self.shared.transport,
+            local_port: self.shared.local_port,
             public_url,
             pairing_url,
             short_code: valid_ticket.as_ref().map(|t| t.short_code.clone()),
@@ -541,28 +618,159 @@ fn spawn_sleep_inhibitor() -> Option<Child> {
     }
 }
 
-fn establish_public_tunnel(
+fn find_tailscale_binary() -> Option<String> {
+    let path_env = std::env::var("PATH").unwrap_or_default();
+    if let Some(p) = platform::resolve_binary_in_path("tailscale", &path_env) {
+        return Some(p);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for p in [
+            "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+            "/opt/homebrew/bin/tailscale",
+            "/usr/local/bin/tailscale",
+        ] {
+            if std::path::Path::new(p).is_file() {
+                return Some(p.to_string());
+            }
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        for p in ["/usr/bin/tailscale", "/usr/local/bin/tailscale"] {
+            if std::path::Path::new(p).is_file() {
+                return Some(p.to_string());
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        for p in [
+            r"C:\Program Files\Tailscale\tailscale.exe",
+            r"C:\Program Files (x86)\Tailscale\tailscale.exe",
+        ] {
+            if std::path::Path::new(p).is_file() {
+                return Some(p.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Probes whether local Tailscale CLI is installed, signed in, and exposes a MagicDNS hostname.
+pub fn probe_tailscale_status() -> TailscaleProbeResult {
+    let Some(bin) = find_tailscale_binary() else {
+        return TailscaleProbeResult {
+            binary: None,
+            logged_in: false,
+            dns_name: None,
+        };
+    };
+    let Ok(out) = platform::background_command(&bin)
+        .args(["status", "--json"])
+        .output()
+    else {
+        return TailscaleProbeResult {
+            binary: Some(bin),
+            logged_in: false,
+            dns_name: None,
+        };
+    };
+    if !out.status.success() {
+        return TailscaleProbeResult {
+            binary: Some(bin),
+            logged_in: false,
+            dns_name: None,
+        };
+    }
+    let parsed: serde_json::Value = match serde_json::from_slice(&out.stdout) {
+        Ok(v) => v,
+        Err(_) => {
+            return TailscaleProbeResult {
+                binary: Some(bin),
+                logged_in: false,
+                dns_name: None,
+            };
+        }
+    };
+    let backend_running = parsed
+        .get("BackendState")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("Running"));
+    let dns_name = parsed
+        .get("Self")
+        .and_then(|s| s.get("DNSName"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().trim_end_matches('.').to_string())
+        .filter(|s| !s.is_empty());
+    TailscaleProbeResult {
+        binary: Some(bin),
+        logged_in: backend_running,
+        dns_name,
+    }
+}
+
+enum TunnelAttemptOutcome {
+    /// Connected and ran until stop or runtime disconnect (error already reported if disconnected).
+    RanToEnd,
+    /// Never became publicly reachable; carries classified error kind & concise diagnostic detail.
+    Failed {
+        kind: RemoteErrorKind,
+        detail: String,
+    },
+}
+
+fn establish_selected_tunnel(
+    transport: RemoteTransportKind,
     local_port: u16,
+    custom_public_url: Option<String>,
+    cloudflare_token: Option<String>,
     shared: Arc<ServerShared>,
     tunnel: Arc<Mutex<TunnelGuard>>,
 ) {
-    // 1) Primary zero-config, zero-download public HTTPS tunnel via built-in OS `ssh` (`localhost.run`):
-    //    no extra binary, no account, no Cloudflare 429 rate limits, full HTTP/1.1 + WebSocket support.
-    set_status_hint(&shared, RemoteStatusHint::ConnectingTunnel);
-    if try_start_localhost_run_tunnel(local_port, &shared, &tunnel) {
-        return;
+    match transport {
+        RemoteTransportKind::CloudflareTunnel | RemoteTransportKind::LanDirect => {
+            establish_auto_public_tunnel(local_port, &shared, &tunnel);
+        }
+        RemoteTransportKind::Tailscale => {
+            establish_tailscale_tunnel(local_port, &shared, &tunnel);
+        }
+        RemoteTransportKind::CloudflareNamed => {
+            establish_cloudflare_named_tunnel(
+                local_port,
+                custom_public_url,
+                cloudflare_token,
+                &shared,
+                &tunnel,
+            );
+        }
+        RemoteTransportKind::CustomUrl => {
+            establish_custom_url_tunnel(custom_public_url, &shared);
+        }
     }
+}
+
+fn establish_auto_public_tunnel(
+    local_port: u16,
+    shared: &Arc<ServerShared>,
+    tunnel: &Arc<Mutex<TunnelGuard>>,
+) {
+    // 1) Primary zero-config, zero-download public HTTPS tunnel via built-in OS `ssh` (`localhost.run`).
+    set_status_hint(shared, RemoteStatusHint::ConnectingTunnel);
+    let lhr_err = match try_start_localhost_run_tunnel(local_port, shared, tunnel) {
+        TunnelAttemptOutcome::RanToEnd => return,
+        TunnelAttemptOutcome::Failed { detail, .. } => detail,
+    };
     if shared.stop.load(Ordering::Acquire) {
         return;
     }
 
-    // 2) Automatic fallback (e.g., corporate firewall blocks SSH port 22):
-    //    Cloudflare Quick Tunnel over TCP/443 (`--protocol http2`), auto-downloading if needed.
+    // 2) Automatic fallback over TCP/443: Cloudflare Quick Tunnel (`--protocol http2`).
     let cf_bin = match find_cloudflared_binary() {
         Some(p) => Some(p),
         None => {
-            set_status_hint(&shared, RemoteStatusHint::DownloadingTunnel);
-            auto_install_cloudflared(&shared)
+            set_status_hint(shared, RemoteStatusHint::DownloadingTunnel);
+            auto_install_cloudflared(shared)
         }
     };
     if shared.stop.load(Ordering::Acquire) {
@@ -570,32 +778,274 @@ fn establish_public_tunnel(
     }
     let Some(cf_bin) = cf_bin else {
         set_error(
-            &shared,
-            "Failed starting encrypted public tunnel.".to_string(),
+            shared,
+            RemoteErrorKind::SetupFailed,
+            format!("{lhr_err} · cf: cloudflared download failed"),
         );
         return;
     };
 
-    set_status_hint(&shared, RemoteStatusHint::ConnectingTunnel);
-    if try_start_cloudflared_tunnel(&cf_bin, local_port, &shared, &tunnel) {
+    set_status_hint(shared, RemoteStatusHint::ConnectingTunnel);
+    match try_start_cloudflared_tunnel(&cf_bin, local_port, shared, tunnel) {
+        TunnelAttemptOutcome::RanToEnd => {}
+        TunnelAttemptOutcome::Failed { kind, detail } => {
+            if !shared.stop.load(Ordering::Acquire) {
+                set_error(shared, kind, format!("{lhr_err} · {detail}"));
+            }
+        }
+    }
+}
+
+fn establish_tailscale_tunnel(
+    local_port: u16,
+    shared: &Arc<ServerShared>,
+    tunnel: &Arc<Mutex<TunnelGuard>>,
+) {
+    set_status_hint(shared, RemoteStatusHint::ConnectingTunnel);
+    let probe = probe_tailscale_status();
+    let Some(ts_bin) = probe.binary else {
+        set_error(
+            shared,
+            RemoteErrorKind::ConfigRequired,
+            "tailscale: CLI not found on this machine".to_string(),
+        );
+        return;
+    };
+    if !probe.logged_in {
+        set_error(
+            shared,
+            RemoteErrorKind::ConfigRequired,
+            "tailscale: installed but not signed in / running".to_string(),
+        );
+        return;
+    }
+    let Some(dns_name) = probe.dns_name else {
+        set_error(
+            shared,
+            RemoteErrorKind::ConfigRequired,
+            "tailscale: MagicDNS hostname unavailable (enable MagicDNS & HTTPS in Tailscale Admin)"
+                .to_string(),
+        );
+        return;
+    };
+
+    let target = format!("http://127.0.0.1:{local_port}");
+    let out = platform::background_command(&ts_bin)
+        .args(["serve", "--bg", &target])
+        .stdin(Stdio::null())
+        .output();
+    match out {
+        Ok(o) if o.status.success() => {
+            if shared.stop.load(Ordering::Acquire) {
+                let _ = platform::background_command(&ts_bin)
+                    .args(["serve", "--https=443", "off"])
+                    .status();
+                return;
+            }
+            if let Ok(mut g) = tunnel.lock() {
+                g.tailscale_serve_bin = Some(ts_bin);
+            }
+            set_status_hint(shared, RemoteStatusHint::LivePublic);
+            set_running_url(shared, format!("https://{dns_name}"));
+        }
+        Ok(o) => {
+            let err_txt = String::from_utf8_lossy(&o.stderr);
+            let first = err_txt
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("tailscale serve failed (enable HTTPS certificates in Tailscale Admin)");
+            set_error(
+                shared,
+                RemoteErrorKind::ConfigRequired,
+                format!("tailscale: {}", truncate_diag(first, 110)),
+            );
+        }
+        Err(e) => {
+            set_error(
+                shared,
+                RemoteErrorKind::SetupFailed,
+                format!("tailscale: failed launching CLI ({e})"),
+            );
+        }
+    }
+}
+
+fn establish_cloudflare_named_tunnel(
+    local_port: u16,
+    custom_public_url: Option<String>,
+    cloudflare_token: Option<String>,
+    shared: &Arc<ServerShared>,
+    tunnel: &Arc<Mutex<TunnelGuard>>,
+) {
+    let token = cloudflare_token
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let public_url = custom_public_url
+        .as_deref()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .unwrap_or_default();
+
+    if token.is_empty() {
+        set_error(
+            shared,
+            RemoteErrorKind::ConfigRequired,
+            "cf-named: Cloudflare Tunnel Token is empty".to_string(),
+        );
+        return;
+    }
+    if !public_url.starts_with("https://") {
+        set_error(
+            shared,
+            RemoteErrorKind::ConfigRequired,
+            "cf-named: bound HTTPS domain is required (https://...)".to_string(),
+        );
         return;
     }
 
-    if !shared.stop.load(Ordering::Acquire) {
+    let cf_bin = match find_cloudflared_binary() {
+        Some(p) => Some(p),
+        None => {
+            set_status_hint(shared, RemoteStatusHint::DownloadingTunnel);
+            auto_install_cloudflared(shared)
+        }
+    };
+    if shared.stop.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(cf_bin) = cf_bin else {
         set_error(
-            &shared,
-            "Public tunnel exited before assigning URL.".to_string(),
+            shared,
+            RemoteErrorKind::SetupFailed,
+            "cf-named: failed to download cloudflared binary".to_string(),
+        );
+        return;
+    };
+
+    set_status_hint(shared, RemoteStatusHint::ConnectingTunnel);
+    // Security: pass tunnel token strictly via TUNNEL_TOKEN env var (NEVER in argv).
+    let spawn_res = platform::background_command(&cf_bin)
+        .args(["tunnel", "--no-autoupdate", "--protocol", "http2", "run"])
+        .env("TUNNEL_TOKEN", &token)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn();
+
+    let mut child = match spawn_res {
+        Ok(c) => c,
+        Err(e) => {
+            set_error(
+                shared,
+                RemoteErrorKind::SetupFailed,
+                format!("cf-named: failed to start cloudflared ({e})"),
+            );
+            return;
+        }
+    };
+    let Some(stderr) = child.stderr.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        set_error(
+            shared,
+            RemoteErrorKind::SetupFailed,
+            "cf-named: failed attaching stderr pipe".to_string(),
+        );
+        return;
+    };
+    if let Ok(mut g) = tunnel.lock() {
+        g.child = Some(child);
+    }
+
+    let reader = BufReader::new(stderr);
+    let mut connected = false;
+    let mut err_lines: Vec<String> = Vec::new();
+    for line in reader.lines().map_while(Result::ok) {
+        if shared.stop.load(Ordering::Acquire) {
+            return;
+        }
+        if !connected {
+            let lower = line.to_ascii_lowercase();
+            if lower.contains("registered tunnel connection") {
+                set_status_hint(shared, RemoteStatusHint::VerifyingReachability);
+                match verify_public_url_reachable(&public_url) {
+                    Ok(()) => {
+                        connected = true;
+                        set_status_hint(shared, RemoteStatusHint::LivePublic);
+                        set_running_url(shared, public_url.clone());
+                    }
+                    Err(probe_err) => {
+                        kill_tunnel_child(tunnel);
+                        if !shared.stop.load(Ordering::Acquire) {
+                            set_error(
+                                shared,
+                                RemoteErrorKind::NetworkBlocked,
+                                format!(
+                                    "cf-named: tunnel connected, but {public_url}/api/health failed ({probe_err}); ensure service points to http://127.0.0.1:{local_port}"
+                                ),
+                            );
+                        }
+                        return;
+                    }
+                }
+            } else if err_lines.len() < 12 {
+                err_lines.push(line);
+            }
+        }
+    }
+
+    if shared.stop.load(Ordering::Acquire) {
+        return;
+    }
+
+    if !connected {
+        kill_tunnel_child(tunnel);
+        let (kind, diag) = classify_cloudflared_stderr_error(&err_lines, true);
+        set_error(shared, kind, diag);
+    } else {
+        set_error(
+            shared,
+            RemoteErrorKind::Disconnected,
+            "cf-named: tunnel process disconnected".to_string(),
         );
     }
 }
 
-/// Starts a zero-download public HTTPS tunnel via the OS's built-in `ssh` client (`nokey@localhost.run`).
-/// Returns `true` if a live HTTPS URL was obtained (and keeps draining stdout until shutdown to prevent SIGPIPE).
+fn establish_custom_url_tunnel(custom_public_url: Option<String>, shared: &Arc<ServerShared>) {
+    let url = custom_public_url
+        .as_deref()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .unwrap_or_default();
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        set_error(
+            shared,
+            RemoteErrorKind::ConfigRequired,
+            "custom: public URL is required (https://your-domain.com)".to_string(),
+        );
+        return;
+    }
+    set_status_hint(shared, RemoteStatusHint::LivePublic);
+    set_running_url(shared, url);
+}
+
+fn kill_tunnel_child(tunnel: &Arc<Mutex<TunnelGuard>>) {
+    if let Ok(mut g) = tunnel.lock() {
+        if let Some(mut c) = g.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+/// Starts a zero-download public HTTPS tunnel via the OS's built-in `ssh` client (`nokey@localhost.run`),
+/// verifies `/api/health` over the assigned public URL before going Live, and keeps draining stdout until exit.
 fn try_start_localhost_run_tunnel(
     local_port: u16,
     shared: &Arc<ServerShared>,
     tunnel: &Arc<Mutex<TunnelGuard>>,
-) -> bool {
+) -> TunnelAttemptOutcome {
     let null_hosts = if cfg!(windows) {
         "UserKnownHostsFile=NUL"
     } else {
@@ -626,18 +1076,42 @@ fn try_start_localhost_run_tunnel(
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn();
 
     let mut child = match spawn_res {
         Ok(c) => c,
-        Err(_) => return false,
+        Err(e) => {
+            return TunnelAttemptOutcome::Failed {
+                kind: RemoteErrorKind::NetworkBlocked,
+                detail: format!("lhr: ssh unavailable ({e})"),
+            };
+        }
     };
     let Some(stdout) = child.stdout.take() else {
         let _ = child.kill();
         let _ = child.wait();
-        return false;
+        return TunnelAttemptOutcome::Failed {
+            kind: RemoteErrorKind::SetupFailed,
+            detail: "lhr: stdout pipe failed".to_string(),
+        };
     };
+    let stderr_buf: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    if let Some(stderr) = child.stderr.take() {
+        let buf_clone = Arc::clone(&stderr_buf);
+        let _ = std::thread::Builder::new()
+            .name("breso-lhr-stderr".to_string())
+            .spawn(move || {
+                let r = BufReader::new(stderr);
+                for line in r.lines().map_while(Result::ok) {
+                    if let Ok(mut b) = buf_clone.lock() {
+                        if b.len() < 8 {
+                            b.push(line);
+                        }
+                    }
+                }
+            });
+    }
     if let Ok(mut g) = tunnel.lock() {
         g.child = Some(child);
     }
@@ -646,35 +1120,48 @@ fn try_start_localhost_run_tunnel(
     let mut connected = false;
     for line in reader.lines().map_while(Result::ok) {
         if shared.stop.load(Ordering::Acquire) {
-            return true;
+            return TunnelAttemptOutcome::RanToEnd;
         }
         if !connected {
             if let Some(url) = extract_lhr_life_url(&line) {
-                connected = true;
-                set_status_hint(shared, RemoteStatusHint::LivePublic);
-                set_running_url(shared, url);
+                set_status_hint(shared, RemoteStatusHint::VerifyingReachability);
+                match verify_public_url_reachable(&url) {
+                    Ok(()) => {
+                        connected = true;
+                        set_status_hint(shared, RemoteStatusHint::LivePublic);
+                        set_running_url(shared, url);
+                    }
+                    Err(probe_err) => {
+                        kill_tunnel_child(tunnel);
+                        return TunnelAttemptOutcome::Failed {
+                            kind: RemoteErrorKind::NetworkBlocked,
+                            detail: format!("lhr: {probe_err}"),
+                        };
+                    }
+                }
             }
         }
     }
 
-    // If SSH exited cleanly/unexpectedly before assigning a URL, clean up child so fallback can run
+    if shared.stop.load(Ordering::Acquire) {
+        return TunnelAttemptOutcome::RanToEnd;
+    }
+
     if !connected {
-        if let Ok(mut g) = tunnel.lock() {
-            if let Some(mut c) = g.child.take() {
-                let _ = c.kill();
-                let _ = c.wait();
-            }
-        }
-        return false;
+        kill_tunnel_child(tunnel);
+        let lines = stderr_buf.lock().map(|v| v.clone()).unwrap_or_default();
+        return TunnelAttemptOutcome::Failed {
+            kind: RemoteErrorKind::NetworkBlocked,
+            detail: summarize_ssh_stderr(&lines),
+        };
     }
 
-    if !shared.stop.load(Ordering::Acquire) {
-        set_error(
-            shared,
-            "Public tunnel disconnected. Click Retry to reconnect.".to_string(),
-        );
-    }
-    true
+    set_error(
+        shared,
+        RemoteErrorKind::Disconnected,
+        "lhr: tunnel session ended".to_string(),
+    );
+    TunnelAttemptOutcome::RanToEnd
 }
 
 fn try_start_cloudflared_tunnel(
@@ -682,7 +1169,7 @@ fn try_start_cloudflared_tunnel(
     local_port: u16,
     shared: &Arc<ServerShared>,
     tunnel: &Arc<Mutex<TunnelGuard>>,
-) -> bool {
+) -> TunnelAttemptOutcome {
     let spawn_res = platform::background_command(cf_bin)
         .args([
             "tunnel",
@@ -699,12 +1186,20 @@ fn try_start_cloudflared_tunnel(
 
     let mut child = match spawn_res {
         Ok(c) => c,
-        Err(_) => return false,
+        Err(e) => {
+            return TunnelAttemptOutcome::Failed {
+                kind: RemoteErrorKind::SetupFailed,
+                detail: format!("cf: failed to start ({e})"),
+            };
+        }
     };
     let Some(stderr) = child.stderr.take() else {
         let _ = child.kill();
         let _ = child.wait();
-        return false;
+        return TunnelAttemptOutcome::Failed {
+            kind: RemoteErrorKind::SetupFailed,
+            detail: "cf: stderr pipe failed".to_string(),
+        };
     };
     if let Ok(mut g) = tunnel.lock() {
         g.child = Some(child);
@@ -712,36 +1207,219 @@ fn try_start_cloudflared_tunnel(
 
     let reader = BufReader::new(stderr);
     let mut connected = false;
+    let mut err_lines: Vec<String> = Vec::new();
     for line in reader.lines().map_while(Result::ok) {
         if shared.stop.load(Ordering::Acquire) {
-            return true;
+            return TunnelAttemptOutcome::RanToEnd;
         }
         if !connected {
             if let Some(url) = extract_trycloudflare_url(&line) {
-                connected = true;
-                set_status_hint(shared, RemoteStatusHint::LivePublic);
-                set_running_url(shared, url);
+                set_status_hint(shared, RemoteStatusHint::VerifyingReachability);
+                match verify_public_url_reachable(&url) {
+                    Ok(()) => {
+                        connected = true;
+                        set_status_hint(shared, RemoteStatusHint::LivePublic);
+                        set_running_url(shared, url);
+                    }
+                    Err(probe_err) => {
+                        kill_tunnel_child(tunnel);
+                        return TunnelAttemptOutcome::Failed {
+                            kind: RemoteErrorKind::NetworkBlocked,
+                            detail: format!("cf: {probe_err}"),
+                        };
+                    }
+                }
+            } else if err_lines.len() < 16 {
+                err_lines.push(line);
             }
         }
+    }
+
+    if shared.stop.load(Ordering::Acquire) {
+        return TunnelAttemptOutcome::RanToEnd;
     }
 
     if !connected {
-        if let Ok(mut g) = tunnel.lock() {
-            if let Some(mut c) = g.child.take() {
-                let _ = c.kill();
-                let _ = c.wait();
-            }
-        }
-        return false;
+        kill_tunnel_child(tunnel);
+        let (kind, detail) = classify_cloudflared_stderr_error(&err_lines, false);
+        return TunnelAttemptOutcome::Failed { kind, detail };
     }
 
-    if !shared.stop.load(Ordering::Acquire) {
-        set_error(
-            shared,
-            "Public tunnel disconnected. Click Retry to reconnect.".to_string(),
+    set_error(
+        shared,
+        RemoteErrorKind::Disconnected,
+        "cf: tunnel disconnected".to_string(),
+    );
+    TunnelAttemptOutcome::RanToEnd
+}
+
+/// Performs an end-to-end public HTTP check against `<public_url>/api/health` so Breso never
+/// presents a dead or rate-limited QR code as "Running".
+pub fn verify_public_url_reachable(public_url: &str) -> Result<(), String> {
+    let health_url = format!("{}/api/health", public_url.trim_end_matches('/'));
+    let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
+    let mut last_err = String::new();
+    for attempt in 0..2 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(850));
+        }
+        let out = platform::background_command(curl_bin)
+            .args([
+                "-fsS",
+                "--connect-timeout",
+                "3",
+                "--max-time",
+                "4",
+                &health_url,
+            ])
+            .output();
+        match out {
+            Ok(o) if o.status.success() => {
+                let body = String::from_utf8_lossy(&o.stdout);
+                if is_valid_breso_health_payload(&body) {
+                    return Ok(());
+                }
+                last_err = "unexpected health response".to_string();
+            }
+            Ok(o) => {
+                let stderr = String::from_utf8_lossy(&o.stderr);
+                last_err = summarize_curl_error(&stderr, o.status.code());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Do not block a working tunnel on minimal Linux hosts without `curl`.
+                return Ok(());
+            }
+            Err(e) => {
+                last_err = format!("probe error ({e})");
+                break;
+            }
+        }
+    }
+    Err(last_err)
+}
+
+pub fn is_valid_breso_health_payload(body: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    v.get("ok").and_then(|x| x.as_bool()) == Some(true)
+        && v.get("app").and_then(|x| x.as_str()) == Some("Breso")
+}
+
+pub fn summarize_curl_error(stderr: &str, exit_code: Option<i32>) -> String {
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("429") {
+        return "HTTP 429".to_string();
+    }
+    if lower.contains("502") {
+        return "HTTP 502".to_string();
+    }
+    if lower.contains("503") {
+        return "HTTP 503".to_string();
+    }
+    if lower.contains("530") {
+        return "HTTP 530".to_string();
+    }
+    if lower.contains("404") {
+        return "HTTP 404".to_string();
+    }
+    match exit_code {
+        Some(6) => "DNS resolve failed".to_string(),
+        Some(7) => "connection refused".to_string(),
+        Some(28) => "timeout".to_string(),
+        Some(35) => "TLS handshake failed".to_string(),
+        Some(22) => "HTTP error".to_string(),
+        Some(code) => format!("probe exit {code}"),
+        None => "probe failed".to_string(),
+    }
+}
+
+pub fn classify_cloudflared_stderr_error(
+    lines: &[String],
+    named: bool,
+) -> (RemoteErrorKind, String) {
+    let prefix = if named { "cf-named" } else { "cf" };
+    let joined = lines.join("\n");
+    let lower = joined.to_ascii_lowercase();
+    if lower.contains("429") || lower.contains("too many requests") || lower.contains("rate limit")
+    {
+        return (
+            RemoteErrorKind::RateLimited,
+            format!("{prefix}: HTTP 429 rate limited"),
         );
     }
-    true
+    if named
+        && (lower.contains("invalid")
+            || lower.contains("unauthorized")
+            || lower.contains("not valid")
+            || lower.contains("token"))
+    {
+        return (
+            RemoteErrorKind::ConfigRequired,
+            format!("{prefix}: invalid or expired tunnel token"),
+        );
+    }
+    if lower.contains("timeout") || lower.contains("i/o timeout") {
+        return (
+            RemoteErrorKind::NetworkBlocked,
+            format!("{prefix}: timeout"),
+        );
+    }
+    if lower.contains("no such host") || lower.contains("dns") {
+        return (
+            RemoteErrorKind::NetworkBlocked,
+            format!("{prefix}: DNS lookup failed"),
+        );
+    }
+    let last_err = lines
+        .iter()
+        .rev()
+        .find(|l| {
+            let ll = l.to_ascii_lowercase();
+            ll.contains("err") || ll.contains("fail")
+        })
+        .map(|s| truncate_diag(s.trim(), 72))
+        .unwrap_or_else(|| "exited before connecting".to_string());
+    (
+        RemoteErrorKind::NetworkBlocked,
+        format!("{prefix}: {last_err}"),
+    )
+}
+
+fn summarize_ssh_stderr(lines: &[String]) -> String {
+    let joined = lines.join(" ");
+    let lower = joined.to_ascii_lowercase();
+    if lower.contains("timed out") {
+        return "lhr: SSH port 22 timeout".to_string();
+    }
+    if lower.contains("connection refused") {
+        return "lhr: connection refused".to_string();
+    }
+    if lower.contains("could not resolve") || lower.contains("nodename") {
+        return "lhr: DNS lookup failed".to_string();
+    }
+    if lower.contains("permission denied") {
+        return "lhr: SSH auth rejected".to_string();
+    }
+    if let Some(first) = lines
+        .iter()
+        .map(|s| s.trim())
+        .find(|l| !l.is_empty() && !l.starts_with("Warning: Permanently added"))
+    {
+        return format!("lhr: {}", truncate_diag(first, 64));
+    }
+    "lhr: exited before URL".to_string()
+}
+
+fn truncate_diag(s: &str, max_chars: usize) -> String {
+    let clean: String = s.chars().filter(|c| !c.is_control()).collect();
+    if clean.chars().count() <= max_chars {
+        clean
+    } else {
+        let mut out: String = clean.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
 }
 
 fn set_status_hint(shared: &Arc<ServerShared>, hint: RemoteStatusHint) {
@@ -856,8 +1534,9 @@ fn set_running_url(shared: &Arc<ServerShared>, url: String) {
     shared.ui_version.fetch_add(1, Ordering::Release);
 }
 
-fn set_error(shared: &Arc<ServerShared>, msg: String) {
-    *shared.phase.lock().unwrap_or_else(|e| e.into_inner()) = RemoteServerPhase::Error(msg);
+fn set_error(shared: &Arc<ServerShared>, kind: RemoteErrorKind, detail: String) {
+    *shared.phase.lock().unwrap_or_else(|e| e.into_inner()) =
+        RemoteServerPhase::Error { kind, detail };
     shared.ui_version.fetch_add(1, Ordering::Release);
 }
 
@@ -2122,5 +2801,48 @@ mod tests {
 
         // Second attempt with the same pairing code MUST fail (one-time consumption)
         assert!(auth.attempt_pair(&short, "Attacker", "9.9.9.9").is_err());
+    }
+
+    #[test]
+    fn health_payload_and_error_classification_work_accurately() {
+        assert!(is_valid_breso_health_payload(
+            r#"{"ok":true,"app":"Breso","paired":false}"#
+        ));
+        assert!(!is_valid_breso_health_payload(
+            "<html>502 Bad Gateway</html>"
+        ));
+        assert!(!is_valid_breso_health_payload(
+            r#"{"ok":true,"app":"Other"}"#
+        ));
+
+        let (kind_429, diag_429) = classify_cloudflared_stderr_error(
+            &["ERR failed to request quick Tunnel: status 429 Too Many Requests".to_string()],
+            false,
+        );
+        assert_eq!(kind_429, RemoteErrorKind::RateLimited);
+        assert!(diag_429.contains("429"));
+
+        let (kind_tok, diag_tok) = classify_cloudflared_stderr_error(
+            &["ERR Provided Tunnel token is not valid.".to_string()],
+            true,
+        );
+        assert_eq!(kind_tok, RemoteErrorKind::ConfigRequired);
+        assert!(diag_tok.contains("token"));
+
+        assert_eq!(
+            summarize_curl_error("curl: (28) Operation timed out", Some(28)),
+            "timeout"
+        );
+        assert_eq!(
+            summarize_curl_error("curl: (22) The requested URL returned error: 502", Some(22)),
+            "HTTP 502"
+        );
+
+        let mut cfg = RemoteControlConfig::default();
+        assert_eq!(cfg.effective_fixed_local_port(), 41900);
+        cfg.custom_local_port = Some(80); // privileged port ignored
+        assert_eq!(cfg.effective_fixed_local_port(), 41900);
+        cfg.custom_local_port = Some(43210);
+        assert_eq!(cfg.effective_fixed_local_port(), 43210);
     }
 }

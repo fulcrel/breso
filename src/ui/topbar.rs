@@ -616,7 +616,7 @@ impl BresoWorkspace {
                     (true, false, false, s.connected_device_ids.len())
                 }
                 crate::remote_control::RemoteServerPhase::Starting => (false, true, false, 0),
-                crate::remote_control::RemoteServerPhase::Error(_) => (false, false, true, 0),
+                crate::remote_control::RemoteServerPhase::Error { .. } => (false, false, true, 0),
                 crate::remote_control::RemoteServerPhase::Stopped => (false, false, false, 0),
             },
             None => (false, false, false, 0),
@@ -661,8 +661,10 @@ impl BresoWorkspace {
                         chrome.text_secondary
                     },
                 ))
-                .when(remote_active || remote_starting, |d| {
-                    let lbl = if remote_starting {
+                .when(remote_active || remote_starting || remote_err, |d| {
+                    let lbl = if remote_err {
+                        lang.t("Offline", "已断开").to_string()
+                    } else if remote_starting {
                         lang.t("Linking…", "连接中…").to_string()
                     } else if remote_online_cnt > 0 {
                         if lang.is_zh() {
@@ -677,7 +679,9 @@ impl BresoWorkspace {
                         div()
                             .text_size(px(10.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if remote_starting {
+                            .text_color(if remote_err {
+                                palette::status_danger()
+                            } else if remote_starting {
                                 palette::diff_amber()
                             } else {
                                 chrome.accent

@@ -4,10 +4,12 @@ use crate::artifacts::{
 };
 use crate::local_preview::{is_browser_previewable_path, open_local_html_preview};
 use crate::models::{
-    AgentHookKind, AppSkin, ExternalTerminalKind, LaunchMode, ProxyMode, SessionStatus, UiLanguage,
+    AgentHookKind, AppSkin, ExternalTerminalKind, LaunchMode, ProxyMode, RemoteTransportKind,
+    SessionStatus, UiLanguage,
 };
 use crate::platform;
 use crate::pty_shell::FolderHistoryState;
+use crate::remote_control::RemoteServerPhase;
 use crate::themes;
 use crate::ui::code_highlight::{
     format_json_pretty, highlight_code_line, parse_markdown_blocks, CodeLanguage, MdBlock, MdInline,
@@ -1214,6 +1216,14 @@ impl BresoWorkspace {
                 }),
             ))
             .child(settings_nav_item(
+                lang.t("Mobile Remote", "手机远程"),
+                tab == SettingsTab::Remote,
+                cx.listener(|this, _, _w, cx| {
+                    this.open_remote_settings(cx);
+                    cx.stop_propagation();
+                }),
+            ))
+            .child(settings_nav_item(
                 lang.t("Terminal & Shell", "终端与 Shell"),
                 tab == SettingsTab::ExternalTerminal,
                 cx.listener(|this, _, _w, cx| {
@@ -1240,6 +1250,7 @@ impl BresoWorkspace {
             SettingsTab::Appearance => self.render_settings_appearance(cx).into_any_element(),
             SettingsTab::Agents => self.render_settings_agents(cx).into_any_element(),
             SettingsTab::Proxy => self.render_settings_proxy(cx).into_any_element(),
+            SettingsTab::Remote => self.render_settings_remote(cx).into_any_element(),
             SettingsTab::ExternalTerminal => self.render_settings_external(cx).into_any_element(),
             SettingsTab::Shortcuts => self.render_settings_shortcuts().into_any_element(),
         };
@@ -2460,6 +2471,503 @@ impl BresoWorkspace {
                     ),
             )
             .child(probe_box)
+    }
+
+    fn render_settings_remote(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.config.language;
+        let chrome = self.chrome();
+        let selected = match self.config.remote_control.preferred_transport {
+            RemoteTransportKind::LanDirect => RemoteTransportKind::CloudflareTunnel,
+            other => other,
+        };
+        let port_preview = self
+            .remote_local_port_input
+            .read(cx)
+            .text()
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p >= 1024)
+            .unwrap_or_else(|| self.config.remote_control.effective_fixed_local_port());
+
+        let channels: [(RemoteTransportKind, &str, &str); 4] = [
+            (
+                RemoteTransportKind::CloudflareTunnel,
+                lang.t("Auto (Zero-Config)", "自动零配置（默认）"),
+                lang.t(
+                    "Built-in localhost.run with automatic cloudflared fallback. Zero account, zero server — ready out of the box.",
+                    "内置 localhost.run 并自动兜底 cloudflared，下载即用，无需账号、域名或服务器。",
+                ),
+            ),
+            (
+                RemoteTransportKind::Tailscale,
+                lang.t("Tailscale (24/7 Private)", "Tailscale（固定私有 HTTPS）"),
+                lang.t(
+                    "Zero-server 24/7 fixed HTTPS via WireGuard E2EE (tailscale serve). Phone needs Tailscale installed.",
+                    "零服务器 24/7 固定 HTTPS 域名（WireGuard 端到端加密），手机端需登录同一 Tailscale 账号。",
+                ),
+            ),
+            (
+                RemoteTransportKind::CloudflareNamed,
+                lang.t("Cloudflare Fixed Domain", "Cloudflare 固定域名"),
+                lang.t(
+                    "Free 24/7 fixed public domain via Cloudflare Zero Trust Tunnel Token. Phone needs zero apps.",
+                    "免费无限期 24/7 固定公网域名，手机无需安装任何 App（需 Cloudflare 账号与自有域名）。",
+                ),
+            ),
+            (
+                RemoteTransportKind::CustomUrl,
+                lang.t("Custom Fixed Port (frp / ngrok / Nginx)", "自定义固定端口（frp / ngrok / Caddy）"),
+                lang.t(
+                    "Binds a fixed loopback port and pairs with your own public HTTPS URL (frp, ngrok, Caddy, Nginx).",
+                    "绑定本机固定端口并指向你的公网 HTTPS 入口，原生兼容 frp、ngrok、Caddy、Nginx 等反代。",
+                ),
+            ),
+        ];
+
+        let mut channel_list = div().flex().flex_col().gap_1p5();
+        for (kind, title, desc) in channels {
+            let active = selected == kind;
+            channel_list = channel_list.child(
+                div()
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(8.0))
+                    .bg(if active {
+                        palette::accent_soft()
+                    } else {
+                        palette::surface()
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        palette::accent()
+                    } else {
+                        palette::border()
+                    })
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(palette::accent_border()))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _w, cx| {
+                            this.set_remote_transport(kind, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if active {
+                                        palette::accent()
+                                    } else {
+                                        palette::text_primary()
+                                    })
+                                    .child(title),
+                            )
+                            .when(active, |d| {
+                                d.child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(palette::accent())
+                                        .child(lang.t("Selected", "当前已选")),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(palette::text_muted())
+                            .child(desc),
+                    ),
+            );
+        }
+
+        // Channel-specific config panel
+        let config_panel: AnyElement = match selected {
+            RemoteTransportKind::CloudflareTunnel | RemoteTransportKind::LanDirect => div()
+                .p_3()
+                .rounded(px(8.0))
+                .bg(palette::surface())
+                .border_1()
+                .border_color(palette::border())
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::text_primary())
+                        .child(lang.t("Zero-Config Public Tunnel", "零配置公网隧道说明")),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(palette::text_secondary())
+                        .child(lang.t(
+                            "Prefers OS built-in SSH (localhost.run) and automatically falls back to cloudflared over TCP/443 if SSH is blocked. Public reachability is verified via /api/health before displaying the QR code.",
+                            "优先使用系统自带 SSH（localhost.run），若网络屏蔽 22 端口则自动回退到 cloudflared（TCP/443）。展示二维码前会实测公网 /api/health 连通性，不会出现假绿。",
+                        )),
+                )
+                .into_any_element(),
+
+            RemoteTransportKind::Tailscale => {
+                let (st_color, st_text) = if self.remote_tailscale_probing {
+                    (
+                        palette::diff_amber(),
+                        lang.t("Checking local Tailscale…", "正在检测本机 Tailscale 状态…")
+                            .to_string(),
+                    )
+                } else if let Some(ref p) = self.remote_tailscale_probe {
+                    if p.binary.is_none() {
+                        (
+                            palette::text_muted(),
+                            lang.t(
+                                "Tailscale CLI not found on this computer. Install & sign in to Tailscale first.",
+                                "未检测到本机 Tailscale CLI，请先安装并登录 Tailscale。",
+                            )
+                            .to_string(),
+                        )
+                    } else if !p.logged_in {
+                        (
+                            palette::diff_amber(),
+                            lang.t(
+                                "Tailscale is installed but not signed in / running.",
+                                "已检测到 Tailscale，但当前未登录或未启动。",
+                            )
+                            .to_string(),
+                        )
+                    } else if let Some(ref dns) = p.dns_name {
+                        let msg = if lang.is_zh() {
+                            format!("已就绪 · 固定地址：https://{dns}")
+                        } else {
+                            format!("Ready · Fixed URL: https://{dns}")
+                        };
+                        (palette::status_running(), msg)
+                    } else {
+                        (
+                            palette::diff_amber(),
+                            lang.t(
+                                "Signed in, but MagicDNS / HTTPS is not enabled in Tailscale Admin Console.",
+                                "已登录 Tailscale，但尚未在管理后台开启 MagicDNS 与 HTTPS 证书。",
+                            )
+                            .to_string(),
+                        )
+                    }
+                } else {
+                    (
+                        palette::text_muted(),
+                        lang.t("Click Check Status to probe local Tailscale.", "点击重新检测以检查本机 Tailscale 状态。")
+                            .to_string(),
+                    )
+                };
+
+                div()
+                    .p_3()
+                    .rounded(px(8.0))
+                    .bg(palette::surface())
+                    .border_1()
+                    .border_color(palette::border())
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .min_w_0()
+                                    .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(st_color))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(palette::text_primary())
+                                            .truncate()
+                                            .child(st_text),
+                                    ),
+                            )
+                            .child(mode_pill(
+                                lang.t("Re-check", "重新检测"),
+                                false,
+                                cx.listener(|this, _, _w, cx| {
+                                    this.probe_tailscale_async(cx);
+                                    cx.stop_propagation();
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(palette::text_muted())
+                            .child(lang.t(
+                                "Breso runs `tailscale serve --bg http://127.0.0.1:<port>` on start and cleans it up on stop.",
+                                "启动时自动执行 `tailscale serve --bg`，停止远程时自动清理端口映射，不会暴露公网端口。",
+                            )),
+                    )
+                    .into_any_element()
+            }
+
+            RemoteTransportKind::CloudflareNamed => div()
+                .p_3()
+                .rounded(px(8.0))
+                .bg(palette::surface())
+                .border_1()
+                .border_color(palette::border())
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::text_muted())
+                        .child(lang.t(
+                            "CLOUDFLARE TUNNEL TOKEN (PASSED VIA ENV VAR, NEVER ARGV)",
+                            "CLOUDFLARE TUNNEL TOKEN（通过环境变量安全传入，不出现在命令行参数中）",
+                        )),
+                )
+                .child(self.remote_cf_token_input.clone())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(palette::text_muted())
+                                        .child(lang.t("BOUND HTTPS DOMAIN", "绑定的 HTTPS 域名")),
+                                )
+                                .child(self.remote_custom_url_input.clone()),
+                        )
+                        .child(
+                            div()
+                                .w(px(120.0))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(palette::text_muted())
+                                        .child(lang.t("LOCAL PORT", "本机固定端口")),
+                                )
+                                .child(self.remote_local_port_input.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(palette::text_muted())
+                        .child(if lang.is_zh() {
+                            format!(
+                                "在 Cloudflare Zero Trust → Tunnels → Public Hostname 中，将 Service URL 指向 http://127.0.0.1:{port_preview} 即可。"
+                            )
+                        } else {
+                            format!(
+                                "In Cloudflare Zero Trust → Tunnels → Public Hostname, point the Service URL to http://127.0.0.1:{port_preview}."
+                            )
+                        }),
+                )
+                .into_any_element(),
+
+            RemoteTransportKind::CustomUrl => div()
+                .p_3()
+                .rounded(px(8.0))
+                .bg(palette::surface())
+                .border_1()
+                .border_color(palette::border())
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(palette::text_muted())
+                                        .child(lang.t("PUBLIC HTTPS URL", "公网访问地址 (HTTPS)")),
+                                )
+                                .child(self.remote_custom_url_input.clone()),
+                        )
+                        .child(
+                            div()
+                                .w(px(120.0))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(palette::text_muted())
+                                        .child(lang.t("LOCAL PORT", "本机固定端口")),
+                                )
+                                .child(self.remote_local_port_input.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(palette::text_muted())
+                        .child(if lang.is_zh() {
+                            format!(
+                                "Breso 将固定监听 127.0.0.1:{port_preview}。将你的 frpc / ngrok / Caddy / Nginx 转发到此地址即可（需支持 WebSocket 升级）。"
+                            )
+                        } else {
+                            format!(
+                                "Breso listens on 127.0.0.1:{port_preview}. Forward frpc, ngrok, Caddy, or Nginx to this upstream (with WebSocket Upgrade enabled)."
+                            )
+                        }),
+                )
+                .into_any_element(),
+        };
+
+        let live_status_note = self.remote_control.as_ref().map(|rc| {
+            let snap = rc.snapshot();
+            let ch_tag = match snap.transport {
+                RemoteTransportKind::CloudflareTunnel | RemoteTransportKind::LanDirect => {
+                    lang.t("Auto", "自动")
+                }
+                RemoteTransportKind::Tailscale => "Tailscale",
+                RemoteTransportKind::CloudflareNamed => "Cloudflare",
+                RemoteTransportKind::CustomUrl => lang.t("Custom", "自定义端口"),
+            };
+            match snap.phase {
+                RemoteServerPhase::Running => {
+                    let url = snap.public_url.unwrap_or_default();
+                    if lang.is_zh() {
+                        format!(
+                            "运行中 [{ch_tag}] · 127.0.0.1:{} → {}",
+                            snap.local_port, url
+                        )
+                    } else {
+                        format!(
+                            "Running [{ch_tag}] · 127.0.0.1:{} → {}",
+                            snap.local_port, url
+                        )
+                    }
+                }
+                RemoteServerPhase::Starting => {
+                    if lang.is_zh() {
+                        format!("连接中 [{ch_tag}]…")
+                    } else {
+                        format!("Connecting [{ch_tag}]…")
+                    }
+                }
+                RemoteServerPhase::Error { detail, .. } => {
+                    if lang.is_zh() {
+                        format!("连接异常 [{ch_tag}]：{detail}")
+                    } else {
+                        format!("Error [{ch_tag}]: {detail}")
+                    }
+                }
+                RemoteServerPhase::Stopped => lang.t("Stopped", "已停止").to_string(),
+            }
+        });
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette::text_muted())
+                    .child(lang.t(
+                        "MOBILE REMOTE CHANNEL (TOPBAR QR MODAL STAYS 1-CLICK SIMPLE)",
+                        "手机远程连接通道（顶栏扫码弹窗保持极简，仅在此处按需切换稳定通道）",
+                    )),
+            )
+            .child(channel_list)
+            .child(config_panel)
+            .when_some(live_status_note, |d, note| {
+                d.child(
+                    div()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded(px(6.0))
+                        .bg(palette::surface())
+                        .border_1()
+                        .border_color(palette::border())
+                        .font_family(self.font_family.clone())
+                        .text_size(px(10.5))
+                        .text_color(palette::text_secondary())
+                        .truncate()
+                        .child(note),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .pt_1()
+                    .child(
+                        div()
+                            .px_3p5()
+                            .py_1p5()
+                            .rounded(px(7.0))
+                            .bg(chrome.cta_bg)
+                            .cursor_pointer()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(chrome.cta_fg)
+                            .hover(|s| s.opacity(0.90))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.save_remote_settings_and_apply(true, window, cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(lang.t("Save & Open QR", "保存并生成二维码")),
+                    )
+                    .child(preview_action_btn(
+                        lang.t("Save Settings", "仅保存设置"),
+                        false,
+                        chrome,
+                        cx.listener(|this, _, window, cx| {
+                            this.save_remote_settings_and_apply(false, window, cx);
+                            cx.stop_propagation();
+                        }),
+                    )),
+            )
     }
 
     fn render_settings_external(&self, cx: &mut Context<Self>) -> impl IntoElement {

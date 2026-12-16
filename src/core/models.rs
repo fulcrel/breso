@@ -358,16 +358,20 @@ pub enum RemoteAccessMode {
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum RemoteTransportKind {
-    /// Zero-server 4G/5G HTTPS tunnel via `cloudflared` (phone needs zero apps installed)
+    /// Zero-config public HTTPS tunnel (`localhost.run` via OS SSH, fallback `cloudflared`)
     #[default]
     CloudflareTunnel,
     /// WireGuard E2EE HTTPS via local Tailscale (`tailscale serve` or 100.x IP)
     Tailscale,
-    /// Direct same-Wi-Fi LAN connection
+    /// Persistent 24/7 fixed-domain Cloudflare Named Tunnel (user's own Tunnel Token)
+    CloudflareNamed,
+    /// Legacy same-Wi-Fi LAN value (kept for config backwards compatibility; treated as Auto)
     LanDirect,
-    /// User-supplied custom reverse-proxy / frp / Caddy URL
+    /// Fixed local port + user-supplied public URL (frp / ngrok / Caddy / Nginx / reverse proxy)
     CustomUrl,
 }
+
+pub const DEFAULT_REMOTE_FIXED_PORT: u16 = 41900;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PairedMobileDevice {
@@ -390,6 +394,14 @@ pub struct RemoteControlConfig {
     pub preferred_transport: RemoteTransportKind,
     #[serde(default)]
     pub custom_public_url: Option<String>,
+    /// Fixed loopback port (`127.0.0.1:<port>`) used by `CustomUrl` and `CloudflareNamed`
+    /// so frp / ngrok / Caddy / Nginx / Cloudflare Zero Trust can target a stable local upstream.
+    #[serde(default)]
+    pub custom_local_port: Option<u16>,
+    /// Cloudflare Zero Trust Named Tunnel token (stored in owner-only private config.json;
+    /// passed strictly via `TUNNEL_TOKEN` environment variable, NEVER in argv or logs).
+    #[serde(default)]
+    pub cloudflare_tunnel_token: Option<String>,
     #[serde(default)]
     pub default_access_mode: RemoteAccessMode,
     #[serde(default = "default_true")]
@@ -398,11 +410,22 @@ pub struct RemoteControlConfig {
     pub paired_devices: Vec<PairedMobileDevice>,
 }
 
+impl RemoteControlConfig {
+    /// Returns the effective fixed loopback port for `CustomUrl` / `CloudflareNamed` (default `41900`).
+    pub fn effective_fixed_local_port(&self) -> u16 {
+        self.custom_local_port
+            .filter(|&p| p >= 1024)
+            .unwrap_or(DEFAULT_REMOTE_FIXED_PORT)
+    }
+}
+
 impl Default for RemoteControlConfig {
     fn default() -> Self {
         Self {
             preferred_transport: RemoteTransportKind::CloudflareTunnel,
             custom_public_url: None,
+            custom_local_port: None,
+            cloudflare_tunnel_token: None,
             default_access_mode: RemoteAccessMode::FullControl,
             prevent_sleep_while_active: true,
             paired_devices: Vec::new(),
