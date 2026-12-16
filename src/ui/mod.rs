@@ -22,6 +22,7 @@ use gpui::{
 pub struct ThemeChrome {
     pub rail_bg: Rgba,
     pub app_bg: Rgba,
+    pub stage_bg: Rgba,
     pub sidebar_bg: Rgba,
     pub topbar_bg: Rgba,
     pub surface: Rgba,
@@ -30,6 +31,7 @@ pub struct ThemeChrome {
     pub surface_active: Rgba,
     pub border: Rgba,
     pub border_strong: Rgba,
+    pub rim_light: Rgba,
     pub text_primary: Rgba,
     pub text_secondary: Rgba,
     pub text_muted: Rgba,
@@ -37,94 +39,112 @@ pub struct ThemeChrome {
     pub accent_fg: Rgba,
     pub accent_soft: Rgba,
     pub accent_border: Rgba,
+    pub cta_bg: Rgba,
+    pub cta_fg: Rgba,
     pub is_light: bool,
 }
 
 impl ThemeChrome {
     pub fn from_skin(skin: AppSkin, _t: &TerminalTheme) -> Self {
         match skin {
-            // Default: Precision Hardware Carbon + Breso Emerald (echoes the `>_` logo)
+            // Default: Matte Neutral Obsidian Craft + Crisp Paper CTA + Breso Emerald live indicator
             AppSkin::Carbon => Self {
-                rail_bg: rgba(0x090b0fff),
-                app_bg: rgba(0x0c0e13ff),
-                sidebar_bg: rgba(0x101319ff),
-                topbar_bg: rgba(0x0d1016ff),
-                surface: rgba(0x171b24ff),
-                surface_raised: rgba(0x1d232eff),
-                surface_hover: rgba(0x222936ff),
-                surface_active: rgba(0x222c38ff),
-                border: rgba(0xffffff14),
-                border_strong: rgba(0xffffff26),
-                text_primary: rgba(0xedf2f7ff),
-                text_secondary: rgba(0x9aa7b8ff),
-                text_muted: rgba(0x667487ff),
+                rail_bg: rgba(0x0a0a0cff),
+                app_bg: rgba(0x0e0e11ff),
+                stage_bg: rgba(0x141418ff),
+                sidebar_bg: rgba(0x111114ff),
+                topbar_bg: rgba(0x0e0e11ff),
+                surface: rgba(0x1a1a1fff),
+                surface_raised: rgba(0x222228ff),
+                surface_hover: rgba(0x282830ff),
+                surface_active: rgba(0x2e2e37ff),
+                border: rgba(0xffffff0e),
+                border_strong: rgba(0xffffff1f),
+                rim_light: rgba(0xffffff1c),
+                text_primary: rgba(0xf4f4f6ff),
+                text_secondary: rgba(0xa1a1aaff),
+                text_muted: rgba(0x6c6c76ff),
                 accent: rgba(0x22c55eff),
                 accent_fg: rgba(0x08130cff),
-                accent_soft: rgba(0x22c55e22),
-                accent_border: rgba(0x22c55e66),
+                accent_soft: rgba(0x22c55e1e),
+                accent_border: rgba(0x22c55e59),
+                cta_bg: rgba(0xf2f2f5ff),
+                cta_fg: rgba(0x111114ff),
                 is_light: false,
             },
-            // OpenBot-inspired Warm Tactile Charcoal + Amber
+            // Warm Tactile Charcoal + Amber
             AppSkin::WarmObsidian => Self {
-                rail_bg: rgba(0x11100fff),
-                app_bg: rgba(0x161412ff),
-                sidebar_bg: rgba(0x1a1816ff),
-                topbar_bg: rgba(0x171513ff),
-                surface: rgba(0x23201dff),
-                surface_raised: rgba(0x2b2723ff),
-                surface_hover: rgba(0x322d28ff),
-                surface_active: rgba(0x383129ff),
-                border: rgba(0xfff4e616),
-                border_strong: rgba(0xfff4e629),
-                text_primary: rgba(0xf5efe6ff),
-                text_secondary: rgba(0xb4a89aff),
+                rail_bg: rgba(0x0e0d0cff),
+                app_bg: rgba(0x131210ff),
+                stage_bg: rgba(0x191715ff),
+                sidebar_bg: rgba(0x151412ff),
+                topbar_bg: rgba(0x131210ff),
+                surface: rgba(0x211f1cff),
+                surface_raised: rgba(0x2a2622ff),
+                surface_hover: rgba(0x312c27ff),
+                surface_active: rgba(0x38322bff),
+                border: rgba(0xfff4e610),
+                border_strong: rgba(0xfff4e624),
+                rim_light: rgba(0xfff4e61e),
+                text_primary: rgba(0xf6f1eaff),
+                text_secondary: rgba(0xb5a99bff),
                 text_muted: rgba(0x7c7267ff),
                 accent: rgba(0xf59e0bff),
                 accent_fg: rgba(0x1c1304ff),
-                accent_soft: rgba(0xf59e0b24),
-                accent_border: rgba(0xf59e0b66),
+                accent_soft: rgba(0xf59e0b22),
+                accent_border: rgba(0xf59e0b60),
+                cta_bg: rgba(0xf6f1eaff),
+                cta_fg: rgba(0x161412ff),
                 is_light: false,
             },
             // Deep Indigo Studio + Electric Violet
             AppSkin::VibrantStudio => Self {
-                rail_bg: rgba(0x0c0e17ff),
-                app_bg: rgba(0x10131fff),
-                sidebar_bg: rgba(0x141827ff),
-                topbar_bg: rgba(0x111422ff),
-                surface: rgba(0x1b2034ff),
-                surface_raised: rgba(0x222842ff),
-                surface_hover: rgba(0x28304eff),
-                surface_active: rgba(0x2e3659ff),
-                border: rgba(0xc4d0ff18),
-                border_strong: rgba(0xc4d0ff2e),
-                text_primary: rgba(0xeef1ffff),
+                rail_bg: rgba(0x0b0c14ff),
+                app_bg: rgba(0x0f111cff),
+                stage_bg: rgba(0x151826ff),
+                sidebar_bg: rgba(0x121420ff),
+                topbar_bg: rgba(0x0f111cff),
+                surface: rgba(0x1b1f32ff),
+                surface_raised: rgba(0x232840ff),
+                surface_hover: rgba(0x2a304dff),
+                surface_active: rgba(0x313859ff),
+                border: rgba(0xc4d0ff12),
+                border_strong: rgba(0xc4d0ff28),
+                rim_light: rgba(0xc4d0ff20),
+                text_primary: rgba(0xf0f2ffff),
                 text_secondary: rgba(0xa1accbff),
                 text_muted: rgba(0x6b7699ff),
                 accent: rgba(0xa78bfaff),
                 accent_fg: rgba(0x110b22ff),
-                accent_soft: rgba(0xa78bfa28),
-                accent_border: rgba(0xa78bfa70),
+                accent_soft: rgba(0xa78bfa24),
+                accent_border: rgba(0xa78bfa66),
+                cta_bg: rgba(0xf0f2ffff),
+                cta_fg: rgba(0x111322ff),
                 is_light: false,
             },
             // Crisp Swiss Daylight Ivory + Deep Ink
             AppSkin::SwissPaper => Self {
-                rail_bg: rgba(0xe9e6deff),
-                app_bg: rgba(0xf7f6f2ff),
-                sidebar_bg: rgba(0xf1efe9ff),
-                topbar_bg: rgba(0xf4f2ecff),
+                rail_bg: rgba(0xe8e5ddff),
+                app_bg: rgba(0xf0eee8ff),
+                stage_bg: rgba(0xfcfbf8ff),
+                sidebar_bg: rgba(0xeeece6ff),
+                topbar_bg: rgba(0xf0eee8ff),
                 surface: rgba(0xffffffff),
                 surface_raised: rgba(0xfaf9f6ff),
-                surface_hover: rgba(0xe6e3daff),
-                surface_active: rgba(0xdfdaceff),
-                border: rgba(0x14171c1c),
-                border_strong: rgba(0x14171c36),
-                text_primary: rgba(0x14171cff),
-                text_secondary: rgba(0x4b5563ff),
-                text_muted: rgba(0x76808eff),
+                surface_hover: rgba(0xe5e2d9ff),
+                surface_active: rgba(0xddd9ceff),
+                border: rgba(0x14171c16),
+                border_strong: rgba(0x14171c2e),
+                rim_light: rgba(0xffffffff),
+                text_primary: rgba(0x141418ff),
+                text_secondary: rgba(0x52525bff),
+                text_muted: rgba(0x787882ff),
                 accent: rgba(0x0f766eff),
                 accent_fg: rgba(0xffffffff),
-                accent_soft: rgba(0x0f766e1a),
-                accent_border: rgba(0x0f766e59),
+                accent_soft: rgba(0x0f766e18),
+                accent_border: rgba(0x0f766e54),
+                cta_bg: rgba(0x141418ff),
+                cta_fg: rgba(0xffffffff),
                 is_light: true,
             },
         }
@@ -272,37 +292,37 @@ pub mod palette {
     use super::*;
 
     pub fn app_bg() -> Rgba {
-        rgba(0x0c0e13ff)
+        rgba(0x0e0e11ff)
     }
     pub fn surface() -> Rgba {
-        rgba(0x171b24ff)
+        rgba(0x1a1a1fff)
     }
     pub fn surface_hover() -> Rgba {
-        rgba(0x222936ff)
+        rgba(0x282830ff)
     }
     pub fn surface_active() -> Rgba {
-        rgba(0x253042ff)
+        rgba(0x2e2e37ff)
     }
     pub fn modal_bg() -> Rgba {
-        rgba(0x151922ff)
+        rgba(0x16161aff)
     }
     pub fn modal_backdrop() -> Rgba {
-        rgba(0x05070bcc)
+        rgba(0x050508cc)
     }
     pub fn border() -> Rgba {
-        rgba(0xffffff16)
+        rgba(0xffffff0f)
     }
     pub fn border_strong() -> Rgba {
-        rgba(0xffffff2a)
+        rgba(0xffffff22)
     }
     pub fn text_primary() -> Rgba {
-        rgba(0xedf2f7ff)
+        rgba(0xf4f4f6ff)
     }
     pub fn text_secondary() -> Rgba {
-        rgba(0x9aa7b8ff)
+        rgba(0xa1a1aaff)
     }
     pub fn text_muted() -> Rgba {
-        rgba(0x667487ff)
+        rgba(0x6c6c76ff)
     }
     pub fn accent() -> Rgba {
         rgba(0x22c55eff)

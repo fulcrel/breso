@@ -74,30 +74,38 @@ impl BresoWorkspace {
                 }
             });
 
-        // Crisp Breso brand mark (`>_` with emerald cursor bar) anchored at the top of the Left Rail
+        // Unified Breso `>_` Brand Emblem + Active Terminal Stage navigation button
+        // (eliminates the duplicate `>_` icon directly below it; cleanly signals active workspace state).
+        let terminal_active = mode == WorkspaceViewMode::Terminal;
         let brand_bg = if chrome.is_light {
-            rgba(0x111419ff)
+            rgba(0x141418ff)
+        } else if terminal_active {
+            rgba(0x1a1d24ff)
         } else {
-            rgba(0x161922ff)
+            rgba(0x141418ff)
         };
-        let brand_border = if chrome.is_light {
+        let brand_border = if terminal_active {
+            chrome.accent_border
+        } else if chrome.is_light {
             rgba(0x00000028)
         } else {
-            rgba(0xffffff1a)
+            chrome.border_strong
         };
         let brand_mark = div()
-            .w(px(28.0))
-            .h(px(28.0))
-            .rounded(px(8.0))
+            .relative()
+            .w(px(34.0))
+            .h(px(34.0))
+            .rounded(px(10.0))
             .bg(brand_bg)
             .border_1()
             .border_color(brand_border)
+            .shadow_sm()
             .flex()
             .items_center()
             .justify_center()
-            .gap(px(1.0))
+            .gap(px(1.5))
             .cursor_pointer()
-            .hover(|s| s.border_color(rgba(0x22c55e99)))
+            .hover(|s| s.border_color(chrome.accent))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _w, cx| {
@@ -106,43 +114,42 @@ impl BresoWorkspace {
                     cx.stop_propagation();
                 }),
             )
+            .when(terminal_active, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left(px(-7.0))
+                        .top(px(8.0))
+                        .bottom(px(8.0))
+                        .w(px(3.0))
+                        .rounded(px(99.0))
+                        .bg(chrome.accent),
+                )
+            })
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(13.5))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgba(0xf8fafcff))
-                    .line_height(px(12.0))
+                    .line_height(px(13.5))
                     .child(">"),
             )
-            .child(
-                div()
-                    .w(px(6.0))
-                    .h(px(2.5))
-                    .mt(px(6.0))
-                    .rounded(px(1.0))
-                    .bg(rgba(0x22c55eff)),
-            );
+            .child(div().w(px(7.0)).h(px(2.5)).mt(px(7.0)).rounded(px(1.0)).bg(
+                if terminal_active {
+                    rgba(0x22c55eff)
+                } else {
+                    rgba(0x22c55eaa)
+                },
+            ));
 
         let nav_top = div()
             .flex()
             .flex_col()
             .items_center()
-            .gap_1p5()
+            .gap_2()
             .pt_2p5()
             .child(brand_mark)
-            .child(div().w(px(20.0)).h(px(1.0)).my(px(2.0)).bg(chrome.border))
-            .child(rail_nav_btn(
-                IconKind::Terminal,
-                mode == WorkspaceViewMode::Terminal,
-                None,
-                chrome.accent,
-                chrome,
-                cx.listener(|this, _, _w, cx| {
-                    this.view_mode = WorkspaceViewMode::Terminal;
-                    cx.notify();
-                    cx.stop_propagation();
-                }),
-            ))
+            .child(div().w(px(20.0)).h(px(1.0)).my(px(1.0)).bg(chrome.border))
             .child(rail_nav_btn(
                 IconKind::BentoGrid,
                 mode == WorkspaceViewMode::MissionControl,
@@ -558,7 +565,7 @@ impl BresoWorkspace {
             .flex_1()
             .min_h_0()
             .w_full()
-            .bg(chrome.app_bg)
+            .bg(chrome.stage_bg)
             .flex()
             .flex_col()
             .child(top_bar)
@@ -633,11 +640,11 @@ impl BresoWorkspace {
 
         let mut well = div()
             .w_full()
-            .h(px(86.0))
-            .p_2()
-            .rounded(px(8.0))
+            .h(px(92.0))
+            .p_2p5()
+            .rounded(px(10.0))
             .bg(if chrome.is_light {
-                rgba(0x11141aff)
+                rgba(0x111216ff)
             } else {
                 chrome.rail_bg
             })
@@ -646,15 +653,47 @@ impl BresoWorkspace {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .justify_end()
-            .gap(px(2.0));
+            .justify_between();
 
+        let well_dots = div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .pb_1()
+            .child(
+                div()
+                    .w(px(5.0))
+                    .h(px(5.0))
+                    .rounded_full()
+                    .bg(rgba(0xffffff22)),
+            )
+            .child(
+                div()
+                    .w(px(5.0))
+                    .h(px(5.0))
+                    .rounded_full()
+                    .bg(rgba(0xffffff22)),
+            )
+            .child(
+                div()
+                    .w(px(5.0))
+                    .h(px(5.0))
+                    .rounded_full()
+                    .bg(rgba(0xffffff22)),
+            );
+
+        let mut well_body = div()
+            .flex()
+            .flex_col()
+            .justify_end()
+            .gap(px(2.0))
+            .overflow_hidden();
         if preview_lines.is_empty() {
-            well = well.child(
+            well_body = well_body.child(
                 div()
                     .font_family(self.font_family.clone())
                     .text_size(px(10.0))
-                    .text_color(rgba(0x667487ff))
+                    .text_color(rgba(0x71717aff))
                     .child(if s.is_live {
                         lang.t("Terminal ready…", "终端已就绪…")
                     } else {
@@ -663,24 +702,32 @@ impl BresoWorkspace {
             );
         } else {
             for line in preview_lines {
-                well = well.child(
+                well_body = well_body.child(
                     div()
                         .font_family(self.font_family.clone())
                         .text_size(px(10.0))
-                        .text_color(rgba(0xd6deebff))
+                        .text_color(rgba(0xe4e4e7ff))
                         .truncate()
                         .child(line),
                 );
             }
         }
+        well = well.child(well_dots).child(well_body);
+
+        let top_accent = match s.status {
+            SessionStatus::Attention => Some(palette::diff_amber()),
+            SessionStatus::Running => Some(palette::status_running()),
+            _ => None,
+        };
 
         div()
-            .w(px(330.0))
-            .p_3()
-            .rounded(px(12.0))
+            .w(px(336.0))
+            .rounded(px(14.0))
             .bg(chrome.surface)
             .border_1()
             .border_color(card_border)
+            .shadow_sm()
+            .overflow_hidden()
             .cursor_pointer()
             .hover(|st| {
                 st.bg(chrome.surface_raised)
@@ -696,140 +743,150 @@ impl BresoWorkspace {
             )
             .flex()
             .flex_col()
-            .gap_2p5()
+            .when_some(top_accent, |d, col| {
+                d.child(div().h(px(2.0)).w_full().bg(col))
+            })
             .child(
                 div()
+                    .p_3p5()
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
+                    .flex_col()
+                    .gap_2p5()
                     .child(
                         div()
                             .flex()
                             .items_center()
+                            .justify_between()
                             .gap_2()
-                            .min_w_0()
-                            .flex_1()
-                            .child(living_agent_glyph(
-                                &s.agent_id,
-                                accent_hex,
-                                s.status.clone(),
-                                self.pulse_tick,
-                                30.0,
-                                is_active,
-                            ))
                             .child(
                                 div()
                                     .flex()
-                                    .flex_col()
+                                    .items_center()
+                                    .gap_2()
                                     .min_w_0()
                                     .flex_1()
-                                    .child(
-                                        div()
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(chrome.text_primary)
-                                            .truncate()
-                                            .child(s.title.clone()),
-                                    )
+                                    .child(living_agent_glyph(
+                                        &s.agent_id,
+                                        accent_hex,
+                                        s.status.clone(),
+                                        self.pulse_tick,
+                                        30.0,
+                                        is_active,
+                                    ))
                                     .child(
                                         div()
                                             .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .text_size(px(10.5))
-                                            .text_color(chrome.text_muted)
-                                            .child(proj_name)
-                                            .when_some(s.git_branch.clone(), |d, br| {
-                                                d.child(format!("· ⎇ {br}"))
-                                            })
-                                            .when(s.worktree_branch.is_some(), |d| {
-                                                d.child(
-                                                    div()
-                                                        .px_1()
-                                                        .rounded(px(3.5))
-                                                        .bg(palette::ref_purple_soft())
-                                                        .text_size(px(9.0))
-                                                        .text_color(palette::ref_purple())
-                                                        .child("wt"),
-                                                )
-                                            })
-                                            .when(s.target.is_ssh(), |d| {
-                                                d.child(
-                                                    div()
-                                                        .px_1()
-                                                        .rounded(px(3.5))
-                                                        .bg(rgba(0x06b6d422))
-                                                        .text_size(px(9.0))
-                                                        .text_color(rgba(0x22d3eeff))
-                                                        .child("SSH"),
-                                                )
-                                            }),
+                                            .flex_col()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(chrome.text_primary)
+                                                    .truncate()
+                                                    .child(s.title.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .text_size(px(10.5))
+                                                    .text_color(chrome.text_muted)
+                                                    .child(proj_name)
+                                                    .when_some(s.git_branch.clone(), |d, br| {
+                                                        d.child(format!("· ⎇ {br}"))
+                                                    })
+                                                    .when(s.worktree_branch.is_some(), |d| {
+                                                        d.child(
+                                                            div()
+                                                                .px_1()
+                                                                .rounded(px(3.5))
+                                                                .bg(palette::ref_purple_soft())
+                                                                .text_size(px(9.0))
+                                                                .text_color(palette::ref_purple())
+                                                                .child("wt"),
+                                                        )
+                                                    })
+                                                    .when(s.target.is_ssh(), |d| {
+                                                        d.child(
+                                                            div()
+                                                                .px_1()
+                                                                .rounded(px(3.5))
+                                                                .bg(rgba(0x06b6d422))
+                                                                .text_size(px(9.0))
+                                                                .text_color(rgba(0x22d3eeff))
+                                                                .child("SSH"),
+                                                        )
+                                                    }),
+                                            ),
                                     ),
-                            ),
+                            )
+                            .child(stat_chip(status_lbl.to_string(), status_fg, status_bg)),
                     )
-                    .child(stat_chip(status_lbl.to_string(), status_fg, status_bg)),
-            )
-            .child(well)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(chrome.text_muted)
-                            .child(s.agent_name.clone()),
-                    )
+                    .child(well)
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_1p5()
+                            .justify_between()
+                            .gap_2()
                             .child(
                                 div()
-                                    .px_2()
-                                    .py(px(2.5))
-                                    .rounded(px(5.0))
-                                    .bg(chrome.surface_raised)
-                                    .border_1()
-                                    .border_color(chrome.border)
-                                    .text_size(px(10.0))
-                                    .text_color(chrome.text_secondary)
-                                    .hover(|st| {
-                                        st.bg(chrome.surface_hover).text_color(chrome.text_primary)
-                                    })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, window, cx| {
-                                            this.view_mode = WorkspaceViewMode::Terminal;
-                                            this.select_session(&sid_comp, window, cx);
-                                            this.open_companion_shell_with_command(
-                                                None, window, cx,
-                                            );
-                                            cx.stop_propagation();
-                                        }),
-                                    )
-                                    .child(lang.t("Shell", "副终端")),
+                                    .text_size(px(10.5))
+                                    .text_color(chrome.text_muted)
+                                    .child(s.agent_name.clone()),
                             )
                             .child(
                                 div()
-                                    .px_2()
-                                    .py(px(2.5))
-                                    .rounded(px(5.0))
-                                    .bg(chrome.accent_soft)
-                                    .border_1()
-                                    .border_color(chrome.accent_border)
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(chrome.accent)
-                                    .child(if s.is_live {
-                                        lang.t("Focus →", "切入 →")
-                                    } else {
-                                        lang.t("Wake →", "唤醒 →")
-                                    }),
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py(px(2.5))
+                                            .rounded(px(5.0))
+                                            .bg(chrome.surface_raised)
+                                            .border_1()
+                                            .border_color(chrome.border)
+                                            .text_size(px(10.0))
+                                            .text_color(chrome.text_secondary)
+                                            .hover(|st| {
+                                                st.bg(chrome.surface_hover)
+                                                    .text_color(chrome.text_primary)
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.view_mode = WorkspaceViewMode::Terminal;
+                                                    this.select_session(&sid_comp, window, cx);
+                                                    this.open_companion_shell_with_command(
+                                                        None, window, cx,
+                                                    );
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child(lang.t("Shell", "副终端")),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py(px(2.5))
+                                            .rounded(px(5.0))
+                                            .bg(chrome.accent_soft)
+                                            .border_1()
+                                            .border_color(chrome.accent_border)
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(chrome.accent)
+                                            .child(if s.is_live {
+                                                lang.t("Focus →", "切入 →")
+                                            } else {
+                                                lang.t("Wake →", "唤醒 →")
+                                            }),
+                                    ),
                             ),
                     ),
             )
@@ -867,13 +924,14 @@ impl BresoWorkspace {
             .flex_1()
             .min_w(px(240.0))
             .p_4()
-            .rounded(px(12.0))
+            .rounded(px(14.0))
             .bg(chrome.surface)
             .border_1()
             .border_color(chrome.border)
+            .shadow_sm()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_2p5()
             .child(
                 div()
                     .text_size(px(11.0))
@@ -965,15 +1023,16 @@ impl BresoWorkspace {
                         .flex_1()
                         .py_1p5()
                         .px_2p5()
-                        .rounded(px(7.0))
-                        .bg(chrome.accent)
+                        .rounded(px(8.0))
+                        .bg(chrome.cta_bg)
+                        .shadow_sm()
                         .cursor_pointer()
                         .flex()
                         .justify_center()
-                        .text_size(px(11.0))
+                        .text_size(px(11.5))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(chrome.accent_fg)
-                        .hover(|s| s.opacity(0.92))
+                        .text_color(chrome.cta_fg)
+                        .hover(|s| s.opacity(0.90))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _w, cx| {
@@ -1011,13 +1070,14 @@ impl BresoWorkspace {
             .flex_1()
             .min_w(px(240.0))
             .p_4()
-            .rounded(px(12.0))
+            .rounded(px(14.0))
             .bg(chrome.surface)
             .border_1()
             .border_color(chrome.border)
+            .shadow_sm()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_2p5()
             .child(
                 div()
                     .text_size(px(11.0))
@@ -1111,10 +1171,11 @@ impl BresoWorkspace {
         let mut sc_card = div()
             .w_full()
             .p_3p5()
-            .rounded(px(12.0))
+            .rounded(px(14.0))
             .bg(chrome.surface)
             .border_1()
             .border_color(chrome.border)
+            .shadow_sm()
             .flex()
             .flex_wrap()
             .items_center()
@@ -1153,7 +1214,7 @@ impl BresoWorkspace {
             .flex_1()
             .min_h_0()
             .w_full()
-            .bg(chrome.app_bg)
+            .bg(chrome.stage_bg)
             .flex()
             .items_center()
             .justify_center()
@@ -1161,7 +1222,7 @@ impl BresoWorkspace {
             .child(
                 div()
                     .w_full()
-                    .max_w(px(720.0))
+                    .max_w(px(740.0))
                     .flex()
                     .flex_col()
                     .gap_4()
@@ -1169,38 +1230,56 @@ impl BresoWorkspace {
                         div()
                             .flex()
                             .items_center()
-                            .gap_3()
+                            .gap_3p5()
                             .child(
                                 div()
-                                    .w(px(42.0))
-                                    .h(px(42.0))
-                                    .rounded(px(11.0))
-                                    .bg(chrome.surface)
+                                    .w(px(48.0))
+                                    .h(px(48.0))
+                                    .rounded(px(14.0))
+                                    .bg(rgba(0x111114ff))
                                     .border_1()
-                                    .border_color(chrome.accent_border)
+                                    .border_color(chrome.border_strong)
+                                    .shadow_md()
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(icon(IconKind::Terminal, 22.0, chrome.accent)),
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(20.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgba(0xf8fafcff))
+                                            .line_height(px(20.0))
+                                            .child(">"),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(10.0))
+                                            .h(px(3.5))
+                                            .mt(px(10.0))
+                                            .rounded(px(1.5))
+                                            .bg(rgba(0x22c55eff)),
+                                    ),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
+                                    .gap(px(2.0))
                                     .child(
                                         div()
-                                            .text_size(px(20.0))
+                                            .text_size(px(22.0))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(chrome.text_primary)
                                             .child("Breso"),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(12.0))
+                                            .text_size(px(12.5))
                                             .text_color(chrome.text_muted)
                                             .child(lang.t(
-                                                "Native 120Hz GPU workspace for parallel CLI coding agents.",
-                                                "原生 120Hz GPU 多 Agent 并行终端工作台。",
+                                                "Native 120Hz GPU command deck for parallel CLI coding agents.",
+                                                "原生 120Hz GPU 多 Agent 并行终端指挥台。",
                                             )),
                                     ),
                             ),

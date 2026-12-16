@@ -1362,11 +1362,15 @@ mod tests {
         let report = dir.join("report.md");
         fs::write(&report, "# Report\n").unwrap();
 
+        let report_uri = if cfg!(windows) {
+            format!("file:///{}", report.to_string_lossy().replace('\\', "/"))
+        } else {
+            format!("file://{}", report.to_string_lossy())
+        };
         let mut tracker = SessionArtifactTracker::default();
         let sample = format!(
             "\x1b[32mUpdated\x1b[0m src/demo.rs:12 and PR (https://github.com/breso/breso/pull/1) and doc https://my.feishu.cn/docx/abc123\r\n\
-             See also https://docs.rs/gpui and file://{}#L1-L5\r\n",
-            report.to_string_lossy()
+             See also https://docs.rs/gpui and {report_uri}#L1-L5\r\n",
         );
         let changed = tracker.ingest(sample.as_bytes(), &dir.to_string_lossy());
         assert!(changed);

@@ -112,13 +112,14 @@ impl BresoWorkspace {
                             .child(self.sidebar_filter_input.clone()),
                     )
                     .child(
-                        // High-contrast circular `+` primary CTA (creates new task or adds first folder)
+                        // Crisp high-contrast circular `+` primary CTA (paper white on dark, deep ink on light)
                         div()
                             .flex_shrink_0()
                             .w(px(26.0))
                             .h(px(26.0))
                             .rounded(px(99.0))
-                            .bg(chrome.accent)
+                            .bg(chrome.cta_bg)
+                            .shadow_sm()
                             .cursor_pointer()
                             .flex()
                             .items_center()
@@ -135,7 +136,7 @@ impl BresoWorkspace {
                                     cx.stop_propagation();
                                 }),
                             )
-                            .child(icon(IconKind::Plus, 13.5, chrome.accent_fg)),
+                            .child(icon(IconKind::Plus, 13.5, chrome.cta_fg)),
                     ),
             )
             .child(

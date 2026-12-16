@@ -745,7 +745,9 @@ mod tests {
         );
         assert!(res.success, "discard failed: {}", res.combined_log());
         assert_eq!(
-            std::fs::read_to_string(dir.join("init.txt")).unwrap(),
+            std::fs::read_to_string(dir.join("init.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
             "base\n"
         );
         assert!(!dir.join("junk.tmp").exists());

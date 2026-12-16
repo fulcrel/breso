@@ -314,6 +314,7 @@ pub struct BresoWorkspace {
     pub remote_control: Option<RemoteControlHandle>,
     pub remote_tools: RemoteToolAvailability,
     pub remote_custom_url_input: Entity<TextInput>,
+    pub remote_options_expanded: bool,
     last_remote_devices_gen: u64,
 
     // Font family, local iTerm2 visual profile & discovered system monospace/Nerd fonts
@@ -1099,6 +1100,7 @@ impl BresoWorkspace {
             remote_control: None,
             remote_tools: RemoteToolAvailability::default(),
             remote_custom_url_input,
+            remote_options_expanded: false,
             last_remote_devices_gen: 0,
             iterm_profile,
             font_family,
@@ -3675,11 +3677,24 @@ impl BresoWorkspace {
             .map(|s| s.id.clone())
     }
 
-    pub fn open_remote_control_modal(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_remote_control_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_context_menu = None;
         self.proxy_menu_open = false;
         self.external_menu_open = false;
+        self.remote_options_expanded = false;
         self.modal = ActiveModal::RemoteControl;
+        // One-click scan-and-go: automatically start the encrypted tunnel & QR server
+        // as soon as the user opens the Phone Control card (zero extra mode picking!).
+        if self.remote_control.is_none() {
+            if !matches!(
+                self.config.remote_control.preferred_transport,
+                RemoteTransportKind::CloudflareTunnel | RemoteTransportKind::LanDirect
+            ) {
+                self.config.remote_control.preferred_transport =
+                    RemoteTransportKind::CloudflareTunnel;
+            }
+            self.start_remote_control(window, cx);
+        }
         cx.spawn(async move |weak, cx| {
             let tools = cx
                 .background_executor()
@@ -5482,26 +5497,51 @@ impl Render for BresoWorkspace {
             root = root.child(self.render_sidebar(window, cx));
         }
 
-        // Main center workspace pane (Topbar + Terminal / Mission Control Bento / Welcome Bento + per-Task Companion Shell)
-        let mut center_col = div()
+        // Main center workspace pane (Topbar + Floating Rounded Stage with Terminal / Mission Control / Welcome + Companion Shell)
+        let active_stage_status = self.active_session_info().map(|s| s.status);
+        let stage_top_glow = match (self.view_mode, active_stage_status.as_ref()) {
+            (WorkspaceViewMode::Terminal, Some(SessionStatus::Attention)) => {
+                Some(palette::diff_amber())
+            }
+            (WorkspaceViewMode::Terminal, Some(SessionStatus::Running)) => {
+                Some(palette::status_running())
+            }
+            _ => None,
+        };
+        let stage_border = match (self.view_mode, active_stage_status.as_ref()) {
+            (WorkspaceViewMode::Terminal, Some(SessionStatus::Attention)) => gpui::rgba(0xf59e0b55),
+            _ => chrome.rim_light,
+        };
+
+        let mut stage = div()
             .flex_1()
-            .flex()
-            .flex_col()
             .min_w_0()
             .min_h_0()
-            .overflow_hidden()
-            .child(self.render_topbar(window, cx));
+            .mx(px(6.0))
+            .mb(px(6.0))
+            .rounded(px(12.0))
+            .bg(chrome.stage_bg)
+            .border_1()
+            .border_color(stage_border)
+            .shadow_md()
+            .flex()
+            .flex_col()
+            .overflow_hidden();
+
+        if let Some(glow_col) = stage_top_glow {
+            stage = stage.child(div().flex_shrink_0().h(px(1.5)).w_full().bg(glow_col));
+        }
 
         match self.view_mode {
             WorkspaceViewMode::MissionControl => {
-                center_col = center_col.child(self.render_mission_control(false, chrome, cx));
+                stage = stage.child(self.render_mission_control(false, chrome, cx));
             }
             WorkspaceViewMode::WaitingInbox => {
-                center_col = center_col.child(self.render_mission_control(true, chrome, cx));
+                stage = stage.child(self.render_mission_control(true, chrome, cx));
             }
             WorkspaceViewMode::Terminal => {
                 if self.active_session_id.is_some() {
-                    center_col = center_col.child(
+                    stage = stage.child(
                         div()
                             .flex_1()
                             .flex()
@@ -5511,7 +5551,7 @@ impl Render for BresoWorkspace {
                             .child(self.terminal_view.clone()),
                     );
                 } else {
-                    center_col = center_col.child(self.render_welcome_bento(chrome, cx));
+                    stage = stage.child(self.render_welcome_bento(chrome, cx));
                 }
             }
         }
@@ -5530,9 +5570,9 @@ impl Render for BresoWorkspace {
                 .unwrap_or_default();
             let comp_header = div()
                 .flex_shrink_0()
-                .h(px(26.0))
-                .px_2p5()
-                .bg(chrome.topbar_bg)
+                .h(px(28.0))
+                .px_3()
+                .bg(chrome.surface)
                 .border_t_1()
                 .border_b_1()
                 .border_color(chrome.border)
@@ -5637,7 +5677,7 @@ impl Render for BresoWorkspace {
                                 .child("✕"),
                         ),
                 );
-            center_col = center_col.child(
+            stage = stage.child(
                 div()
                     .flex_shrink_0()
                     .h(px(self.companion_height))
@@ -5657,6 +5697,17 @@ impl Render for BresoWorkspace {
                     ),
             );
         }
+
+        let center_col = div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .min_h_0()
+            .bg(chrome.app_bg)
+            .overflow_hidden()
+            .child(self.render_topbar(window, cx))
+            .child(stage);
 
         root = root.child(center_col);
 

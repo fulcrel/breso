@@ -240,6 +240,18 @@ impl BresoWorkspace {
             );
         }
 
+        // Recessed stage-tools capsule keeps all 1-click actions accessible without visual clutter
+        let mut stage_tools = div()
+            .h(px(26.0))
+            .px(px(2.5))
+            .rounded(px(8.0))
+            .bg(chrome.surface)
+            .border_1()
+            .border_color(chrome.border)
+            .flex()
+            .items_center()
+            .gap(px(2.0));
+
         if let Some(ref info) = active {
             let proxy_label = self.proxy_mode_label(&info.proxy_mode);
             let is_hot = info.router_wired;
@@ -248,21 +260,21 @@ impl BresoWorkspace {
             // Proxy dropdown button + popover
             let mut proxy_wrap = div().relative().child(
                 div()
+                    .h(px(26.0))
                     .flex()
                     .items_center()
                     .gap_1p5()
-                    .px_2()
-                    .py(px(4.0))
-                    .rounded(px(6.0))
-                    .bg(palette::surface())
+                    .px_2p5()
+                    .rounded(px(8.0))
+                    .bg(chrome.surface)
                     .border_1()
                     .border_color(if self.proxy_menu_open {
-                        palette::accent_border()
+                        chrome.accent_border
                     } else {
-                        palette::border()
+                        chrome.border
                     })
                     .cursor_pointer()
-                    .hover(|s| s.bg(palette::surface_hover()))
+                    .hover(|s| s.bg(chrome.surface_hover))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _w, cx| {
@@ -445,7 +457,7 @@ impl BresoWorkspace {
             // External terminal handoff icon button
             let mut ext_wrap = div().relative().child(
                 div()
-                    .h(px(26.0))
+                    .h(px(22.0))
                     .px_1p5()
                     .rounded(px(6.0))
                     .flex()
@@ -457,14 +469,8 @@ impl BresoWorkspace {
                     } else {
                         gpui::rgba(0x00000000)
                     })
-                    .border_1()
-                    .border_color(if self.external_menu_open {
-                        chrome.accent_border
-                    } else {
-                        gpui::rgba(0x00000000)
-                    })
                     .cursor_pointer()
-                    .hover(|s| s.bg(palette::surface_hover()))
+                    .hover(|s| s.bg(chrome.surface_hover))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _w, cx| {
@@ -481,7 +487,7 @@ impl BresoWorkspace {
                         if self.external_menu_open {
                             chrome.accent
                         } else {
-                            palette::text_secondary()
+                            chrome.text_secondary
                         },
                     )),
             );
@@ -543,13 +549,13 @@ impl BresoWorkspace {
                 }
                 ext_wrap = ext_wrap.child(deferred(emenu).with_priority(1));
             }
-            right = right.child(ext_wrap);
+            stage_tools = stage_tools.child(ext_wrap);
 
             // Companion split shell toggle icon (⌘⇧\ / Ctrl+Shift+J)
-            right = right.child(
+            stage_tools = stage_tools.child(
                 div()
-                    .w(px(26.0))
-                    .h(px(26.0))
+                    .w(px(24.0))
+                    .h(px(22.0))
                     .rounded(px(6.0))
                     .flex()
                     .items_center()
@@ -560,13 +566,7 @@ impl BresoWorkspace {
                     } else {
                         gpui::rgba(0x00000000)
                     })
-                    .border_1()
-                    .border_color(if self.is_active_companion_open() {
-                        chrome.accent_border
-                    } else {
-                        gpui::rgba(0x00000000)
-                    })
-                    .hover(|s| s.bg(palette::surface_hover()))
+                    .hover(|s| s.bg(chrome.surface_hover))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, window, cx| {
@@ -580,22 +580,22 @@ impl BresoWorkspace {
                         if self.is_active_companion_open() {
                             chrome.accent
                         } else {
-                            palette::text_secondary()
+                            chrome.text_secondary
                         },
                     )),
             );
 
             // Search icon button (⌘F)
-            right = right.child(
+            stage_tools = stage_tools.child(
                 div()
-                    .w(px(26.0))
-                    .h(px(26.0))
+                    .w(px(24.0))
+                    .h(px(22.0))
                     .rounded(px(6.0))
                     .flex()
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .hover(|s| s.bg(palette::surface_hover()))
+                    .hover(|s| s.bg(chrome.surface_hover))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, window, cx| {
@@ -604,7 +604,7 @@ impl BresoWorkspace {
                             cx.stop_propagation();
                         }),
                     )
-                    .child(icon(IconKind::Search, 13.5, palette::text_secondary())),
+                    .child(icon(IconKind::Search, 13.5, chrome.text_secondary)),
             );
         }
 
@@ -621,9 +621,9 @@ impl BresoWorkspace {
             },
             None => (false, false, false, 0),
         };
-        right = right.child(
+        stage_tools = stage_tools.child(
             div()
-                .h(px(26.0))
+                .h(px(22.0))
                 .px_1p5()
                 .rounded(px(6.0))
                 .flex()
@@ -640,17 +640,7 @@ impl BresoWorkspace {
                 } else {
                     gpui::rgba(0x00000000)
                 })
-                .border_1()
-                .border_color(if remote_active {
-                    chrome.accent_border
-                } else if remote_starting {
-                    gpui::rgba(0xf59e0b55)
-                } else if remote_err {
-                    gpui::rgba(0xef444455)
-                } else {
-                    gpui::rgba(0x00000000)
-                })
-                .hover(|s| s.bg(palette::surface_hover()))
+                .hover(|s| s.bg(chrome.surface_hover))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, window, cx| {
@@ -668,7 +658,7 @@ impl BresoWorkspace {
                     } else if remote_err {
                         palette::status_danger()
                     } else {
-                        palette::text_secondary()
+                        chrome.text_secondary
                     },
                 ))
                 .when(remote_active || remote_starting, |d| {
@@ -697,11 +687,11 @@ impl BresoWorkspace {
                 }),
         );
 
-        // Right panel toggle icon (Artifacts & Files, ⌘\) — Settings lives in Sidebar footer & Breso menu (⌘,)
-        right = right.child(
+        // Right panel toggle icon (Artifacts & Files, ⌘\) — Settings lives in Left Rail & Breso menu (⌘,)
+        stage_tools = stage_tools.child(
             div()
                 .relative()
-                .h(px(26.0))
+                .h(px(22.0))
                 .px_1p5()
                 .rounded(px(6.0))
                 .flex()
@@ -714,13 +704,7 @@ impl BresoWorkspace {
                 } else {
                     gpui::rgba(0x00000000)
                 })
-                .border_1()
-                .border_color(if self.right_panel_open {
-                    chrome.accent_border
-                } else {
-                    gpui::rgba(0x00000000)
-                })
-                .hover(|s| s.bg(palette::surface_hover()))
+                .hover(|s| s.bg(chrome.surface_hover))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _w, cx| {
@@ -734,7 +718,7 @@ impl BresoWorkspace {
                     if self.right_panel_open {
                         chrome.accent
                     } else {
-                        palette::text_secondary()
+                        chrome.text_secondary
                     },
                 ))
                 .when(artifact_count > 0, |d| {
@@ -751,6 +735,8 @@ impl BresoWorkspace {
                 }),
         );
 
+        right = right.child(stage_tools);
+
         if !platform::IS_MACOS && !self.right_panel_open {
             right = right.child(render_windows_caption_buttons());
         }
@@ -764,8 +750,6 @@ impl BresoWorkspace {
             .justify_between()
             .px_3()
             .bg(chrome.topbar_bg)
-            .border_b_1()
-            .border_color(chrome.border)
             .window_control_area(WindowControlArea::Drag)
             .on_mouse_down(MouseButton::Left, |ev: &MouseDownEvent, window, cx| {
                 if ev.click_count == 2 {

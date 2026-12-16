@@ -3445,7 +3445,7 @@ mod tests {
             extract_local_file_span_at_index(&line, 14, &cwd, &[]).expect("finds local file");
         match target {
             HoveredLinkTarget::LocalFile { display, line, .. } => {
-                assert_eq!(display, "src/sample.rs");
+                assert_eq!(display.replace('\\', "/"), "src/sample.rs");
                 assert_eq!(line, Some(12));
             }
             other => panic!("expected LocalFile, got {other:?}"),
@@ -3457,7 +3457,7 @@ mod tests {
             extract_local_file_span_at_index(&gline, 10, &cwd, &[]).expect("finds git b/ path");
         match t2 {
             HoveredLinkTarget::LocalFile { display, line, .. } => {
-                assert_eq!(display, "src/sample.rs");
+                assert_eq!(display.replace('\\', "/"), "src/sample.rs");
                 assert_eq!(line, Some(9));
             }
             other => panic!("expected LocalFile, got {other:?}"),
@@ -3478,7 +3478,9 @@ mod tests {
         let (t4, _, _) = extract_local_file_span_at_index(&bline, 10, &cwd, &known)
             .expect("resolves bare filename from session artifacts");
         match t4 {
-            HoveredLinkTarget::LocalFile { display, .. } => assert_eq!(display, "src/sample.rs"),
+            HoveredLinkTarget::LocalFile { display, .. } => {
+                assert_eq!(display.replace('\\', "/"), "src/sample.rs")
+            }
             other => panic!("expected LocalFile, got {other:?}"),
         }
 
