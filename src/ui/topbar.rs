@@ -608,6 +608,95 @@ impl BresoWorkspace {
             );
         }
 
+        // Mobile Remote Control status pill / quick entry
+        let remote_snap = self.remote_control.as_ref().map(|r| r.snapshot());
+        let (remote_active, remote_starting, remote_err, remote_online_cnt) = match &remote_snap {
+            Some(s) => match s.phase {
+                crate::remote_control::RemoteServerPhase::Running => {
+                    (true, false, false, s.connected_device_ids.len())
+                }
+                crate::remote_control::RemoteServerPhase::Starting => (false, true, false, 0),
+                crate::remote_control::RemoteServerPhase::Error(_) => (false, false, true, 0),
+                crate::remote_control::RemoteServerPhase::Stopped => (false, false, false, 0),
+            },
+            None => (false, false, false, 0),
+        };
+        right = right.child(
+            div()
+                .h(px(26.0))
+                .px_1p5()
+                .rounded(px(6.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap_1()
+                .cursor_pointer()
+                .bg(if remote_active {
+                    chrome.accent_soft
+                } else if remote_starting {
+                    gpui::rgba(0xf59e0b22)
+                } else if remote_err {
+                    gpui::rgba(0xef444422)
+                } else {
+                    gpui::rgba(0x00000000)
+                })
+                .border_1()
+                .border_color(if remote_active {
+                    chrome.accent_border
+                } else if remote_starting {
+                    gpui::rgba(0xf59e0b55)
+                } else if remote_err {
+                    gpui::rgba(0xef444455)
+                } else {
+                    gpui::rgba(0x00000000)
+                })
+                .hover(|s| s.bg(palette::surface_hover()))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.open_remote_control_modal(window, cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(icon(
+                    IconKind::Smartphone,
+                    13.5,
+                    if remote_active {
+                        chrome.accent
+                    } else if remote_starting {
+                        palette::diff_amber()
+                    } else if remote_err {
+                        palette::status_danger()
+                    } else {
+                        palette::text_secondary()
+                    },
+                ))
+                .when(remote_active || remote_starting, |d| {
+                    let lbl = if remote_starting {
+                        lang.t("Linking…", "连接中…").to_string()
+                    } else if remote_online_cnt > 0 {
+                        if lang.is_zh() {
+                            format!("{remote_online_cnt} 在线")
+                        } else {
+                            format!("{remote_online_cnt} live")
+                        }
+                    } else {
+                        lang.t("Remote", "遥控").to_string()
+                    };
+                    d.child(
+                        div()
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if remote_starting {
+                                palette::diff_amber()
+                            } else {
+                                chrome.accent
+                            })
+                            .child(lbl),
+                    )
+                }),
+        );
+
         // Right panel toggle icon (Artifacts & Files, ⌘\) — Settings lives in Sidebar footer & Breso menu (⌘,)
         right = right.child(
             div()

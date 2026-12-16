@@ -45,14 +45,15 @@ impl BresoWorkspace {
                 .push(s);
         }
 
-        // Top window header row: traffic-light clearance beside 48px Left Rail (48 + 30 = 78px on macOS)
+        // Seamless 38px window header row: clean macOS traffic-light clearance beside the 48px Left Rail
+        // (no awkward wordmark beside traffic lights; Breso `>_` emblem lives cleanly in the Left Rail).
         let header = div()
             .flex_shrink_0()
             .h(px(38.0))
             .w_full()
             .flex()
             .items_center()
-            .justify_between()
+            .justify_end()
             .pl(if platform::IS_MACOS {
                 px(30.0)
             } else {
@@ -68,13 +69,6 @@ impl BresoWorkspace {
                     cx.stop_propagation();
                 }
             })
-            .child(
-                div()
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(chrome.text_primary)
-                    .child("Breso"),
-            )
             .child(div().flex().items_center().gap_1().child(header_icon_btn(
                 IconKind::SidebarLeft,
                 cx.listener(|this, _, _w, cx| {

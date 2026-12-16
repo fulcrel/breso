@@ -246,10 +246,19 @@ impl OutputActivityTracker {
     }
 
     pub fn note_running_external(&mut self, now: Instant) {
+        self.last_substantive_output = now;
         if self.running_since.is_none() {
             self.running_since = Some(now);
             self.running_had_user_submit = self.pending_user_submit;
             self.pending_user_submit = false;
+        }
+    }
+
+    /// Refreshes `last_substantive_output` for hook-driven sessions when visible PTY output arrives,
+    /// without heuristically promoting Idle sessions into Running.
+    pub fn touch_visible_output(&mut self, chunk: &[u8], now: Instant) {
+        if count_visible_bytes(chunk) > 0 {
+            self.last_substantive_output = now;
         }
     }
 

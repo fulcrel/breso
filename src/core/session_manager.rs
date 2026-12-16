@@ -20,14 +20,61 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
 use alacritty_terminal::vte::ansi::{self, Color, Handler, NamedColor};
 use portable_pty::{native_pty_system, Child, MasterPty, PtySize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::Notify;
+use tokio::sync::{broadcast, Notify};
+
+const REMOTE_OUTPUT_RING_MAX_BYTES: usize = 128 * 1024;
+
+pub type RemoteOutputSubscription = (
+    u64,
+    Option<String>,
+    Vec<(u64, String)>,
+    broadcast::Receiver<(u64, String)>,
+);
+
+struct OutputRingBuffer {
+    chunks: VecDeque<(u64, String)>,
+    total_bytes: usize,
+}
+
+impl OutputRingBuffer {
+    fn new() -> Self {
+        Self {
+            chunks: VecDeque::new(),
+            total_bytes: 0,
+        }
+    }
+
+    fn push(&mut self, seq: u64, text: String) {
+        self.total_bytes = self.total_bytes.saturating_add(text.len());
+        self.chunks.push_back((seq, text));
+        while self.total_bytes > REMOTE_OUTPUT_RING_MAX_BYTES && self.chunks.len() > 1 {
+            if let Some((_, old)) = self.chunks.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(old.len());
+            }
+        }
+    }
+
+    fn collect_since(&self, since_seq: u64) -> Option<Vec<(u64, String)>> {
+        let first_seq = self.chunks.front().map(|(s, _)| *s)?;
+        if since_seq.saturating_add(1) < first_seq {
+            return None;
+        }
+        Some(
+            self.chunks
+                .iter()
+                .filter(|(s, _)| *s > since_seq)
+                .cloned()
+                .collect(),
+        )
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct GridSize {
@@ -143,12 +190,52 @@ pub struct LiveTerminalSession {
     pub session_started_at: AtomicU64,
     last_saved_snapshot_gen: AtomicU64,
     artifacts: Mutex<SessionArtifactTracker>,
+    output_seq: AtomicU64,
+    output_ring: Mutex<OutputRingBuffer>,
+    output_tx: broadcast::Sender<(u64, String)>,
 }
 
 impl LiveTerminalSession {
     pub fn mark_dirty(&self) {
         self.dirty_gen.fetch_add(1, Ordering::Release);
         self.dirty_notify.notify_one();
+    }
+
+    /// Push raw PTY output into the non-blocking mobile broadcast stream + 128 KiB ring buffer.
+    fn publish_remote_output(&self, raw: &[u8]) {
+        if raw.is_empty() {
+            return;
+        }
+        let text = String::from_utf8_lossy(raw).into_owned();
+        let seq = self.output_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        {
+            let mut ring = self.output_ring.lock().unwrap_or_else(|e| e.into_inner());
+            ring.push(seq, text.clone());
+        }
+        let _ = self.output_tx.send((seq, text));
+    }
+
+    /// Subscribe a mobile WebSocket client to live PTY output without disturbing desktop rendering
+    /// or resizing the desktop PTY. Returns `(current_seq, full_snapshot_if_needed, delta_chunks, rx)`.
+    pub fn subscribe_remote_output(&self, since_seq: Option<u64>) -> RemoteOutputSubscription {
+        let rx = self.output_tx.subscribe();
+        let cur_seq = self.output_seq.load(Ordering::Acquire);
+        if let Some(prev) = since_seq {
+            if prev == cur_seq {
+                return (cur_seq, None, Vec::new(), rx);
+            }
+            if prev < cur_seq {
+                let delta = {
+                    let ring = self.output_ring.lock().unwrap_or_else(|e| e.into_inner());
+                    ring.collect_since(prev)
+                };
+                if let Some(chunks) = delta {
+                    return (cur_seq, None, chunks, rx);
+                }
+            }
+        }
+        let snap = self.serialize_ansi_snapshot(200);
+        (cur_seq, Some(snap), Vec::new(), rx)
     }
 
     pub fn started_at_secs(&self) -> u64 {
@@ -734,13 +821,22 @@ impl SessionManager {
                         }
                     }
 
-                    // 3) Layer 3: Idle decay from Running -> Attention/Idle when no done hook owns it
+                    // 3) Layer 3: Silence decay from Running -> Attention/Idle
+                    // - No done hook (agy/Gemini/OpenCode/Shell): fast 2.4s silence decay.
+                    // - Done hook WITHOUT working hook (Codex): Running was entered heuristically by
+                    //   output (startup/resume/cancel/error/approval never fire `notify`), so decay
+                    //   after 6.0s of silence to guarantee it NEVER gets permanently stuck in Running.
+                    // - Both working + done hooks (Claude Code): generous 25s fail-safe ceiling if
+                    //   the agent was Ctrl+C'd, crashed, or missed its Stop hook.
                     let uses_done_hook = sess.has_done_hook.load(Ordering::Acquire);
-                    if !uses_done_hook && cur_status == SessionStatus::Running {
+                    let uses_working_hook = sess.has_working_hook.load(Ordering::Acquire);
+                    if cur_status == SessionStatus::Running {
+                        let decay_threshold =
+                            silence_decay_threshold(uses_working_hook, uses_done_hook);
                         let now = Instant::now();
                         let mut act = sess.activity.lock().unwrap_or_else(|e| e.into_inner());
                         let quiet_for = now.saturating_duration_since(act.last_substantive_output);
-                        if quiet_for >= Duration::from_millis(2400) {
+                        if quiet_for >= decay_threshold {
                             let (ran_for, user_initiated) = act.clear_running_with_origin();
                             drop(act);
                             let mut info = sess.info.lock().unwrap_or_else(|e| e.into_inner());
@@ -843,6 +939,9 @@ impl SessionManager {
             session_started_at: AtomicU64::new(task.last_active_at),
             last_saved_snapshot_gen: AtomicU64::new(1),
             artifacts: Mutex::new(artifacts),
+            output_seq: AtomicU64::new(0),
+            output_ring: Mutex::new(OutputRingBuffer::new()),
+            output_tx: broadcast::channel(256).0,
         });
         guard.insert(task.id.clone(), Arc::clone(&handle));
         handle
@@ -1099,6 +1198,9 @@ impl SessionManager {
                     session_started_at: AtomicU64::new(now_secs.saturating_sub(2)),
                     last_saved_snapshot_gen: AtomicU64::new(0),
                     artifacts: Mutex::new(SessionArtifactTracker::default()),
+                    output_seq: AtomicU64::new(0),
+                    output_ring: Mutex::new(OutputRingBuffer::new()),
+                    output_tx: broadcast::channel(256).0,
                 });
                 if register_in_manager {
                     guard.insert(req.session_id.clone(), Arc::clone(&s));
@@ -1144,6 +1246,7 @@ impl SessionManager {
                                 let mut t = session_for_reader.term.lock();
                                 processor.advance(&mut *t, slice);
                             }
+                            session_for_reader.publish_remote_output(slice);
                             session_for_reader.mark_dirty();
 
                             // Real-time structured link & file extraction (cached stat/canonicalize)
@@ -1221,8 +1324,8 @@ impl SessionManager {
                             // Layer 3: Noise-filtered activity fallback when no working hook covers this agent
                             let uses_working_hook =
                                 session_for_reader.has_working_hook.load(Ordering::Acquire);
+                            let now = Instant::now();
                             if !uses_working_hook {
-                                let now = Instant::now();
                                 let active = session_for_reader
                                     .activity
                                     .lock()
@@ -1238,6 +1341,12 @@ impl SessionManager {
                                         ui_ver_reader.fetch_add(1, Ordering::Release);
                                     }
                                 }
+                            } else {
+                                session_for_reader
+                                    .activity
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .touch_visible_output(slice, now);
                             }
                             if saw_real_bel {
                                 let user_initiated = session_for_reader
@@ -1450,6 +1559,17 @@ impl SessionManager {
     }
 }
 
+fn silence_decay_threshold(uses_working_hook: bool, uses_done_hook: bool) -> Duration {
+    match (uses_working_hook, uses_done_hook) {
+        (false, false) => Duration::from_millis(2400),
+        // Asymmetric hook (e.g. Codex: heuristic output enters Running, notify only fires on turn-complete)
+        (false, true) => Duration::from_secs(6),
+        // Symmetric hooks (e.g. Claude Code): conservative fail-safe if Ctrl+C/crash skips Stop hook
+        (true, true) => Duration::from_secs(25),
+        (true, false) => Duration::from_millis(2400),
+    }
+}
+
 fn apply_deterministic_status(
     sess: &LiveTerminalSession,
     ui_version: &Arc<AtomicU64>,
@@ -1576,6 +1696,9 @@ mod tests {
             session_started_at: AtomicU64::new(0),
             last_saved_snapshot_gen: AtomicU64::new(0),
             artifacts: Mutex::new(SessionArtifactTracker::default()),
+            output_seq: AtomicU64::new(0),
+            output_ring: Mutex::new(OutputRingBuffer::new()),
+            output_tx: broadcast::channel(256).0,
         };
 
         let snap = sess.serialize_ansi_snapshot(100);
@@ -1659,6 +1782,9 @@ mod tests {
             session_started_at: AtomicU64::new(0),
             last_saved_snapshot_gen: AtomicU64::new(0),
             artifacts: Mutex::new(SessionArtifactTracker::default()),
+            output_seq: AtomicU64::new(0),
+            output_ring: Mutex::new(OutputRingBuffer::new()),
+            output_tx: broadcast::channel(256).0,
         }
     }
 
@@ -1706,5 +1832,17 @@ mod tests {
         // Typing into an Attention session immediately clears Attention -> Idle
         active_agent.write_bytes(b"y");
         assert_eq!(active_agent.info_snapshot().status, SessionStatus::Idle);
+    }
+
+    #[test]
+    fn silence_decay_always_bounds_asymmetric_codex_and_symmetric_claude_hooks() {
+        assert_eq!(
+            silence_decay_threshold(false, false),
+            Duration::from_millis(2400)
+        );
+        // Codex: asymmetric (output enters Running, notify may not fire on cancel/error/redraw)
+        assert_eq!(silence_decay_threshold(false, true), Duration::from_secs(6));
+        // Claude: symmetric fail-safe ceiling if Stop hook is missed
+        assert_eq!(silence_decay_threshold(true, true), Duration::from_secs(25));
     }
 }

@@ -1,4 +1,7 @@
-use crate::artifacts::{clean_url_edges, is_safe_http_url, open_url_in_browser};
+use crate::artifacts::{
+    clean_url_edges, extract_urls_from_text, is_safe_http_url, open_path_in_system,
+    open_url_in_browser, parse_file_uri, reveal_in_finder,
+};
 use crate::models::UiLanguage;
 use crate::platform;
 use crate::session_manager::LiveTerminalSession;
@@ -13,9 +16,10 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::TermMode;
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
 use gpui::{
-    deferred, div, fill, point, prelude::*, px, rgba, size, App, Bounds, ClipboardItem, Context,
-    CursorStyle, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
-    Focusable, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, IntoElement, KeyDownEvent,
+    deferred, div, fill, point, prelude::*, px, rgba, size, App, Bounds, ClipboardEntry,
+    ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
+    EntityInputHandler, ExternalPaths, FocusHandle, Focusable, Font, FontFallbacks, FontFeatures,
+    FontStyle, FontWeight, ImageFormat, IntoElement, KeyDownEvent, ModifiersChangedEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, Rgba,
     ScrollDelta, ScrollEvent, SharedString, StrikethroughStyle, Style, Task, TextRun,
     UTF16Selection, Window,
@@ -30,6 +34,7 @@ const PADDING_Y: f32 = 10.0;
 
 type ResumeCallback = Arc<dyn Fn(String, &mut Window, &mut App) + 'static>;
 type FontSizeCallback = Arc<dyn Fn(f32, &mut App) + 'static>;
+type OpenFileCallback = Arc<dyn Fn(String, &mut Window, &mut App) + 'static>;
 
 #[derive(Clone, Debug)]
 struct SearchMatch {
@@ -39,8 +44,34 @@ struct SearchMatch {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HoveredLinkTarget {
+    Url(String),
+    LocalFile {
+        path: String,
+        display: String,
+        line: Option<usize>,
+    },
+}
+
+impl HoveredLinkTarget {
+    fn pill_label(&self) -> String {
+        match self {
+            Self::Url(u) => u.clone(),
+            Self::LocalFile { display, line, .. } => match line {
+                Some(l) => format!("{display}:{l}"),
+                None => display.clone(),
+            },
+        }
+    }
+
+    fn is_file(&self) -> bool {
+        matches!(self, Self::LocalFile { .. })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct HoveredUrl {
-    url: String,
+    target: HoveredLinkTarget,
     /// `(line_i32, start_col, end_col_inclusive)` spans for visual underline across wrapped lines
     spans: Vec<(i32, usize, usize)>,
 }
@@ -60,7 +91,7 @@ struct CanvasMetrics {
 struct TerminalContextMenu {
     x: f32,
     y: f32,
-    url: Option<String>,
+    link: Option<HoveredLinkTarget>,
 }
 
 pub struct TerminalView {
@@ -92,6 +123,7 @@ pub struct TerminalView {
     search_active_idx: usize,
     on_resume: Option<ResumeCallback>,
     on_font_size_change: Option<FontSizeCallback>,
+    on_open_file: Option<OpenFileCallback>,
 }
 
 #[derive(Clone, Debug)]
@@ -176,6 +208,36 @@ impl TerminalView {
             search_active_idx: 0,
             on_resume: Some(Arc::new(on_resume)),
             on_font_size_change: Some(Arc::new(on_font_size_change)),
+            on_open_file: None,
+        }
+    }
+
+    pub fn with_on_open_file(
+        mut self,
+        cb: impl Fn(String, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_open_file = Some(Arc::new(cb));
+        self
+    }
+
+    fn activate_link_target(
+        &self,
+        target: &HoveredLinkTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            HoveredLinkTarget::Url(url) => open_url_in_browser(url),
+            HoveredLinkTarget::LocalFile { path, .. } => {
+                if let Some(cb) = self.on_open_file.clone() {
+                    let p = path.clone();
+                    window.defer(cx, move |window, cx| {
+                        cb(p, window, cx);
+                    });
+                } else {
+                    open_path_in_system(path);
+                }
+            }
         }
     }
 
@@ -278,6 +340,16 @@ impl TerminalView {
 
     pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_open = true;
+        // iTerm2 convenience: if user has text selected in terminal, pre-fill search bar automatically
+        if let Some(sel) = self
+            .session
+            .as_ref()
+            .and_then(|s| s.selection_text())
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty() && !t.contains('\n') && t.len() <= 160)
+        {
+            self.search_input.update(cx, |i, cx| i.set_text(sel, cx));
+        }
         let fh = self.search_input.read(cx).focus_handle(cx);
         fh.focus(window, cx);
         let q = self.search_input.read(cx).text().to_string();
@@ -285,6 +357,12 @@ impl TerminalView {
             self.run_search(&q, cx);
         }
         cx.notify();
+    }
+
+    pub fn search_step(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if self.search_open {
+            self.next_search_match(forward, cx);
+        }
     }
 
     pub fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -422,9 +500,12 @@ impl TerminalView {
         Some((col, row, side))
     }
 
-    /// Detects OSC 8 hyperlinks OR plain-text HTTP/HTTPS URLs including soft-wrapped multi-line URLs.
+    /// Detects OSC 8 hyperlinks (`http(s)://` and `file://`), plain-text URLs (including inside
+    /// Markdown `[label](url)`, CJK sentences, `key=url`, TUI box borders, and soft-wrapped lines),
+    /// and verified local file paths resolved against the active session `cwd`.
     fn hovered_url_at_cell(&self, col: usize, row: usize) -> Option<HoveredUrl> {
         let sess = self.session.as_ref()?;
+        let cwd = sess.info_snapshot().cwd;
         let term = sess.term.lock();
         let grid = term.grid();
         let screen_lines = grid.screen_lines();
@@ -436,31 +517,69 @@ impl TerminalView {
         let history = grid.total_lines().saturating_sub(screen_lines) as i32;
         let line_i = row as i32 - display_offset;
 
-        // 1) Check native OSC 8 cell hyperlink first
+        // 1) Check native OSC 8 cell hyperlink first (supports BOTH http(s):// and file://!)
         let grid_row = &grid[Line(line_i)];
-        if let Some(hl) = grid_row[Column(col)].hyperlink() {
-            let uri = clean_url_edges(hl.uri());
-            if is_safe_http_url(&uri) {
-                let mut start_col = col;
-                while start_col > 0
-                    && grid_row[Column(start_col - 1)]
+        let osc8_cell = if grid_row[Column(col)]
+            .flags
+            .contains(Flags::WIDE_CHAR_SPACER)
+            && col > 0
+        {
+            &grid_row[Column(col - 1)]
+        } else {
+            &grid_row[Column(col)]
+        };
+        if let Some(hl) = osc8_cell.hyperlink() {
+            let raw_uri = hl.uri();
+            if let Some(target) = parse_osc8_or_uri_target(raw_uri, &cwd) {
+                let mut spans = Vec::new();
+                // Expand across soft-wrapped adjacent lines carrying the exact same OSC 8 URI
+                let mut scan_first = line_i;
+                while scan_first > -history {
+                    let prev_row = &grid[Line(scan_first - 1)];
+                    if prev_row[Column(cols - 1)]
                         .hyperlink()
-                        .is_some_and(|h| h.uri() == hl.uri())
-                {
-                    start_col -= 1;
+                        .is_some_and(|h| h.uri() == raw_uri)
+                    {
+                        scan_first -= 1;
+                    } else {
+                        break;
+                    }
                 }
-                let mut end_col = col;
-                while end_col + 1 < cols
-                    && grid_row[Column(end_col + 1)]
+                let mut scan_last = line_i;
+                while scan_last + 1 < screen_lines as i32 {
+                    let next_row = &grid[Line(scan_last + 1)];
+                    if next_row[Column(0)]
                         .hyperlink()
-                        .is_some_and(|h| h.uri() == hl.uri())
-                {
-                    end_col += 1;
+                        .is_some_and(|h| h.uri() == raw_uri)
+                    {
+                        scan_last += 1;
+                    } else {
+                        break;
+                    }
                 }
-                return Some(HoveredUrl {
-                    url: uri,
-                    spans: vec![(line_i, start_col, end_col)],
-                });
+                for li in scan_first..=scan_last {
+                    let r = &grid[Line(li)];
+                    let mut c = 0usize;
+                    while c < cols {
+                        if r[Column(c)].hyperlink().is_some_and(|h| h.uri() == raw_uri) {
+                            let sc = c;
+                            while c + 1 < cols
+                                && r[Column(c + 1)]
+                                    .hyperlink()
+                                    .is_some_and(|h| h.uri() == raw_uri)
+                            {
+                                c += 1;
+                            }
+                            if li != line_i || (col >= sc && col <= c) {
+                                spans.push((li, sc, c));
+                            }
+                        }
+                        c += 1;
+                    }
+                }
+                if !spans.is_empty() {
+                    return Some(HoveredUrl { target, spans });
+                }
             }
         }
 
@@ -491,6 +610,9 @@ impl TerminalView {
             for c in 0..cols {
                 let cell = &r[Column(c)];
                 if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    if li == line_i && c == col {
+                        target_idx = logical_chars.len().checked_sub(1);
+                    }
                     continue;
                 }
                 if li == line_i && c == col {
@@ -502,7 +624,22 @@ impl TerminalView {
 
         let idx = target_idx?;
         let chars_only: Vec<char> = logical_chars.iter().map(|(_, _, ch)| *ch).collect();
-        let (url, start_idx, end_idx) = extract_url_span_at_index(&chars_only, idx)?;
+        let known_files: Vec<String> = sess
+            .artifacts_snapshot()
+            .mentioned_files
+            .into_iter()
+            .map(|f| f.path)
+            .collect();
+
+        // 3) Check plain-text URLs (`https://`, `http://`, `file://`, `www.`, `localhost:port`)
+        //    first, then local file paths (quoted, git a/b/, relative, parent monorepo, bare filename)
+        let (target, start_idx, end_idx) =
+            if let Some((url, s, e)) = extract_url_span_at_index(&chars_only, idx) {
+                let t = parse_osc8_or_uri_target(&url, &cwd)?;
+                (t, s, e)
+            } else {
+                extract_local_file_span_at_index(&chars_only, idx, &cwd, &known_files)?
+            };
 
         // Group matched indices back into per-line (line_i, start_col, end_col) spans
         let mut spans: Vec<(i32, usize, usize)> = Vec::new();
@@ -516,7 +653,7 @@ impl TerminalView {
             spans.push((li, c, c));
         }
 
-        Some(HoveredUrl { url, spans })
+        Some(HoveredUrl { target, spans })
     }
 
     fn trigger_resume_if_stopped(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -588,17 +725,19 @@ impl TerminalView {
                         cx.stop_propagation();
                         return;
                     }
-                    if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                        let mode = sess.mode();
-                        if mode.contains(TermMode::BRACKETED_PASTE) {
-                            let safe = sanitize_bracketed_paste(&text);
-                            let mut payload = Vec::with_capacity(safe.len() + 12);
-                            payload.extend_from_slice(b"\x1b[200~");
-                            payload.extend_from_slice(safe.as_bytes());
-                            payload.extend_from_slice(b"\x1b[201~");
-                            sess.write_bytes(&payload);
-                        } else {
-                            sess.write_bytes(text.as_bytes());
+                    if let Some(item) = cx.read_from_clipboard() {
+                        if let Some(paste_str) = resolve_clipboard_paste_payload(&item) {
+                            let mode = sess.mode();
+                            if mode.contains(TermMode::BRACKETED_PASTE) {
+                                let safe = sanitize_bracketed_paste(&paste_str);
+                                let mut payload = Vec::with_capacity(safe.len() + 12);
+                                payload.extend_from_slice(b"\x1b[200~");
+                                payload.extend_from_slice(safe.as_bytes());
+                                payload.extend_from_slice(b"\x1b[201~");
+                                sess.write_bytes(&payload);
+                            } else {
+                                sess.write_bytes(paste_str.as_bytes());
+                            }
                         }
                     }
                     cx.stop_propagation();
@@ -648,6 +787,20 @@ impl TerminalView {
                     cx.stop_propagation();
                     return;
                 }
+                "home" => {
+                    sess.scroll_lines(100_000);
+                    self.hovered_url = None;
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                "end" => {
+                    sess.scroll_to_bottom();
+                    self.hovered_url = None;
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
                 _ => {
                     if cfg!(target_os = "macos") {
                         return;
@@ -686,6 +839,20 @@ impl TerminalView {
                 }
                 "pagedown" => {
                     sess.scroll_lines(-page_rows);
+                    self.hovered_url = None;
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                "home" => {
+                    sess.scroll_lines(100_000);
+                    self.hovered_url = None;
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                "end" => {
+                    sess.scroll_to_bottom();
                     self.hovered_url = None;
                     cx.notify();
                     cx.stop_propagation();
@@ -833,18 +1000,26 @@ impl TerminalView {
             } else {
                 event.modifiers.control
             };
-            // Cmd+Click (macOS) / Ctrl+Click (Windows & Linux) opens detected HTTP/HTTPS URL immediately
+            // Cmd+Click (macOS) / Ctrl+Click (Windows & Linux) opens detected URLs or local files immediately;
+            // hold Shift too (Cmd+Shift+Click) to open any local file straight in OS default app.
             if link_mod {
                 if let Some(h) = self.hovered_url_at_cell(col, row) {
-                    open_url_in_browser(&h.url);
+                    if event.modifiers.shift {
+                        match &h.target {
+                            HoveredLinkTarget::Url(u) => open_url_in_browser(u),
+                            HoveredLinkTarget::LocalFile { path, .. } => open_path_in_system(path),
+                        }
+                    } else {
+                        self.activate_link_target(&h.target, window, cx);
+                    }
                     cx.stop_propagation();
                     return;
                 }
             }
 
             // Forward mouse clicks to TUI apps (tmux, vim, lazygit, coding agents) when MOUSE_MODE is active
-            // unless Shift is held (Shift bypasses mouse reporting for local text selection).
-            if sess.is_live() && !event.modifiers.shift {
+            // unless Shift OR Option/Alt is held (matching macOS iTerm2 Option+Drag selection bypass!).
+            if sess.is_live() && !event.modifiers.shift && !event.modifiers.alt {
                 let mode = sess.mode();
                 if mode.intersects(TermMode::MOUSE_MODE) {
                     let seq = encode_mouse_button_event(
@@ -915,6 +1090,19 @@ impl TerminalView {
             return;
         }
         if self.selecting && event.pressed_button == Some(MouseButton::Left) {
+            let m = self
+                .metrics
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let top_y = f32::from(m.bounds.origin.y) + PADDING_Y;
+            let bot_y = f32::from(m.bounds.origin.y + m.bounds.size.height) - PADDING_Y;
+            let py = f32::from(event.position.y);
+            if py < top_y {
+                sess.scroll_lines(2);
+            } else if py > bot_y {
+                sess.scroll_lines(-2);
+            }
             if let Some((col, row, side)) = self.pixel_to_cell(event.position) {
                 sess.update_selection(col, row, side);
                 cx.notify();
@@ -937,6 +1125,57 @@ impl TerminalView {
             self.cmd_held = next_cmd;
             cx.notify();
         }
+    }
+
+    fn handle_modifiers_changed(
+        &mut self,
+        event: &ModifiersChangedEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next_cmd = if cfg!(target_os = "macos") {
+            event.modifiers.platform
+        } else {
+            event.modifiers.control
+        };
+        if next_cmd != self.cmd_held {
+            self.cmd_held = next_cmd;
+            if next_cmd {
+                if let Some((col, row)) = self.last_hover_cell {
+                    self.hovered_url = self.hovered_url_at_cell(col, row);
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    fn handle_external_paths_drop(
+        &mut self,
+        paths: &ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ref sess) = self.session else {
+            return;
+        };
+        if !sess.is_live() {
+            self.trigger_resume_if_stopped(window, cx);
+            return;
+        }
+        let escaped: Vec<String> = paths
+            .paths()
+            .iter()
+            .map(|p| shell_escape_dropped_path(&p.to_string_lossy()))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if escaped.is_empty() {
+            return;
+        }
+        let mut payload = escaped.join(" ");
+        payload.push(' ');
+        sess.write_bytes(payload.as_bytes());
+        self.focus_handle.focus(window, cx);
+        cx.stop_propagation();
     }
 
     fn handle_mouse_up(
@@ -993,12 +1232,16 @@ impl TerminalView {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .bounds;
-        let url = self
+        let link = self
             .pixel_to_cell(event.position)
             .and_then(|(col, row, _)| self.hovered_url_at_cell(col, row))
-            .map(|h| h.url);
-        let menu_w = 188.0;
-        let menu_h = if url.is_some() { 224.0 } else { 172.0 };
+            .map(|h| h.target);
+        let menu_w = 204.0;
+        let menu_h = match &link {
+            Some(HoveredLinkTarget::LocalFile { .. }) => 296.0,
+            Some(HoveredLinkTarget::Url(_)) => 252.0,
+            None => 172.0,
+        };
         let pane_w = f32::from(bounds.size.width);
         let pane_h = f32::from(bounds.size.height);
         let raw_x = f32::from(event.position.x - bounds.origin.x);
@@ -1014,7 +1257,7 @@ impl TerminalView {
         self.context_menu = Some(TerminalContextMenu {
             x: rel_x,
             y: rel_y,
-            url,
+            link,
         });
         cx.notify();
         cx.stop_propagation();
@@ -1811,6 +2054,8 @@ impl Render for TerminalView {
             .cursor(cursor_style)
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
+            .on_modifiers_changed(cx.listener(Self::handle_modifiers_changed))
+            .on_drop(cx.listener(Self::handle_external_paths_drop))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
             .on_mouse_down(
                 MouseButton::Right,
@@ -1968,15 +2213,17 @@ impl Render for TerminalView {
             );
         }
 
-        // Clickable hovered URL pill (works with either ⌘+Click in terminal OR single-click on pill!)
+        // Clickable hovered URL / Local File pill (works with either ⌘+Click in terminal OR 1-click on pill!)
         if let Some(ref h) = self.hovered_url {
-            let url_open = h.url.clone();
+            let target_open = h.target.clone();
+            let is_file = h.target.is_file();
+            let label_text = h.target.pill_label();
             container = container.child(
                 div()
                     .absolute()
                     .bottom(px(12.0))
                     .left(px(12.0))
-                    .max_w(px(560.0))
+                    .max_w(px(580.0))
                     .px_2p5()
                     .py(px(5.0))
                     .rounded(px(6.0))
@@ -1989,17 +2236,26 @@ impl Render for TerminalView {
                     .items_center()
                     .gap_1p5()
                     .hover(|s| s.bg(palette::surface_hover()))
-                    .on_mouse_down(MouseButton::Left, move |_, _w, cx| {
-                        open_url_in_browser(&url_open);
-                        cx.stop_propagation();
-                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            this.activate_link_target(&target_open, window, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .text_size(px(11.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette::accent())
+                            .text_color(if is_file {
+                                palette::folder_amber()
+                            } else {
+                                palette::accent()
+                            })
                             .child(format!(
-                                "↗ {}{}",
+                                "{} {}{}",
+                                if is_file { "📄" } else { "↗" },
                                 platform::secondary_shortcut_prefix(),
                                 lang.t("Click", "点击")
                             )),
@@ -2008,8 +2264,8 @@ impl Render for TerminalView {
                         div()
                             .text_size(px(11.0))
                             .text_color(palette::text_primary())
-                            .overflow_hidden()
-                            .child(h.url.clone()),
+                            .truncate()
+                            .child(label_text),
                     ),
             );
         }
@@ -2074,13 +2330,13 @@ impl Render for TerminalView {
             let sess_copy = Arc::clone(&sess);
             let sess_paste = Arc::clone(&sess);
             let sess_clear = Arc::clone(&sess);
-            let url_opt = cm.url.clone();
+            let link_opt = cm.link.clone();
 
             let mut menu = div()
                 .absolute()
                 .left(px(cm.x))
                 .top(px(cm.y))
-                .w(px(172.0))
+                .w(px(196.0))
                 .p_1()
                 .rounded(px(8.0))
                 .bg(palette::modal_bg())
@@ -2094,20 +2350,98 @@ impl Render for TerminalView {
 
             let pri = platform::primary_shortcut_prefix();
             let sec = platform::secondary_shortcut_prefix();
-            if let Some(url) = url_opt {
-                menu = menu
-                    .child(term_ctx_item(
-                        lang.t("Open Link", "打开链接"),
-                        format!("{sec}{}", lang.t("Click", "点击")),
-                        true,
-                        cx.listener(move |this, _, _w, cx| {
-                            open_url_in_browser(&url);
-                            this.context_menu = None;
-                            cx.notify();
-                            cx.stop_propagation();
-                        }),
-                    ))
-                    .child(div().my_1().h(px(1.0)).w_full().bg(palette::border()));
+            match link_opt {
+                Some(HoveredLinkTarget::Url(url)) => {
+                    let url_copy = url.clone();
+                    menu = menu
+                        .child(term_ctx_item(
+                            lang.t("Open Link", "打开链接"),
+                            format!("{sec}{}", lang.t("Click", "点击")),
+                            true,
+                            cx.listener(move |this, _, _w, cx| {
+                                open_url_in_browser(&url);
+                                this.context_menu = None;
+                                cx.notify();
+                                cx.stop_propagation();
+                            }),
+                        ))
+                        .child(term_ctx_item(
+                            lang.t("Copy Link", "复制链接"),
+                            String::new(),
+                            false,
+                            cx.listener(move |this, _, _w, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(url_copy.clone()));
+                                this.context_menu = None;
+                                cx.notify();
+                                cx.stop_propagation();
+                            }),
+                        ))
+                        .child(div().my_1().h(px(1.0)).w_full().bg(palette::border()));
+                }
+                Some(HoveredLinkTarget::LocalFile { path, .. }) => {
+                    let p_preview = path.clone();
+                    let p_open = path.clone();
+                    let p_reveal = path.clone();
+                    let p_copy = path;
+                    let fm = platform::file_manager_name();
+                    let reveal_label = if lang.is_zh() {
+                        format!("在 {fm} 中显示")
+                    } else {
+                        format!("Reveal in {fm}")
+                    };
+                    menu = menu
+                        .child(term_ctx_item(
+                            lang.t("Preview File", "预览文件"),
+                            format!("{sec}{}", lang.t("Click", "点击")),
+                            true,
+                            cx.listener(move |this, _, window, cx| {
+                                let target = HoveredLinkTarget::LocalFile {
+                                    path: p_preview.clone(),
+                                    display: p_preview.clone(),
+                                    line: None,
+                                };
+                                this.activate_link_target(&target, window, cx);
+                                this.context_menu = None;
+                                cx.notify();
+                                cx.stop_propagation();
+                            }),
+                        ))
+                        .child(term_ctx_item(
+                            lang.t("Open Externally", "用系统默认应用打开"),
+                            String::new(),
+                            false,
+                            cx.listener(move |this, _, _w, cx| {
+                                open_path_in_system(&p_open);
+                                this.context_menu = None;
+                                cx.notify();
+                                cx.stop_propagation();
+                            }),
+                        ))
+                        .child(term_ctx_item(
+                            reveal_label,
+                            String::new(),
+                            false,
+                            cx.listener(move |this, _, _w, cx| {
+                                reveal_in_finder(&p_reveal);
+                                this.context_menu = None;
+                                cx.notify();
+                                cx.stop_propagation();
+                            }),
+                        ))
+                        .child(term_ctx_item(
+                            lang.t("Copy Path", "复制路径"),
+                            String::new(),
+                            false,
+                            cx.listener(move |this, _, _w, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(p_copy.clone()));
+                                this.context_menu = None;
+                                cx.notify();
+                                cx.stop_propagation();
+                            }),
+                        ))
+                        .child(div().my_1().h(px(1.0)).w_full().bg(palette::border()));
+                }
+                None => {}
             }
 
             if has_selection {
@@ -2187,11 +2521,12 @@ impl Render for TerminalView {
 }
 
 fn term_ctx_item(
-    label: &'static str,
+    label: impl Into<SharedString>,
     shortcut: String,
     accent: bool,
     on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let label = label.into();
     div()
         .px_2()
         .py_1()
@@ -2323,46 +2658,509 @@ fn ctrl_key_byte(key: &str) -> Option<u8> {
     }
 }
 
+fn parse_line_anchor(uri: &str) -> Option<usize> {
+    let (_, frag) = uri.split_once('#')?;
+    let trimmed = frag.trim_start_matches('L').trim_start_matches('l');
+    let num_part = trimmed.split(['-', ':', ',']).next()?;
+    num_part.parse::<usize>().ok()
+}
+
+fn parse_osc8_or_uri_target(raw_uri: &str, cwd: &str) -> Option<HoveredLinkTarget> {
+    let uri = clean_url_edges(raw_uri);
+    if is_safe_http_url(&uri) {
+        return Some(HoveredLinkTarget::Url(uri));
+    }
+    if uri.starts_with("file://") || uri.starts_with("FILE://") {
+        let local_path = parse_file_uri(&uri)?;
+        let line = parse_line_anchor(&uri);
+        let abs = local_path.to_string_lossy().to_string();
+        let display = make_short_display_path(&local_path, cwd);
+        return Some(HoveredLinkTarget::LocalFile {
+            path: abs,
+            display,
+            line,
+        });
+    }
+    None
+}
+
+fn make_short_display_path(path: &std::path::Path, cwd: &str) -> String {
+    if !cwd.is_empty() {
+        let cwd_path = std::path::Path::new(cwd);
+        if let Ok(rel) = path.strip_prefix(cwd_path) {
+            let s = rel.to_string_lossy();
+            if !s.is_empty() {
+                return s.to_string();
+            }
+        }
+        if let Ok(canon_cwd) = platform::canonicalize_clean(cwd_path) {
+            if let Ok(rel) = path.strip_prefix(&canon_cwd) {
+                let s = rel.to_string_lossy();
+                if !s.is_empty() {
+                    return s.to_string();
+                }
+            }
+        }
+    }
+    platform::short_path_tail(&path.to_string_lossy())
+}
+
+/// Shell-escapes a file/folder path dropped or pasted from Finder/Explorer so spaces and
+/// shell metacharacters never break CLI or coding agent arguments.
+pub fn shell_escape_dropped_path(path: &str) -> String {
+    let clean = platform::strip_verbatim_prefix(path.trim());
+    if clean.is_empty() {
+        return String::new();
+    }
+    let needs_quoting = clean.chars().any(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '\'' | '"'
+                    | '\\'
+                    | '$'
+                    | '`'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '&'
+                    | '|'
+                    | ';'
+                    | '<'
+                    | '>'
+                    | '*'
+                    | '?'
+                    | '#'
+                    | '!'
+                    | '~'
+            )
+    });
+    if !needs_quoting {
+        return clean;
+    }
+    if cfg!(windows) {
+        format!("\"{}\"", clean.replace('"', "\\\""))
+    } else {
+        format!("'{}'", clean.replace('\'', "'\\''"))
+    }
+}
+
+/// Resolves clipboard paste into terminal input:
+/// 1) Plain text (`String`) -> verbatim string
+/// 2) Copied Finder files (`ExternalPaths`) -> shell-escaped paths
+/// 3) Copied screenshots (`Image`) -> temp file in private runtime dir + shell-escaped path
+fn resolve_clipboard_paste_payload(item: &ClipboardItem) -> Option<String> {
+    if let Some(txt) = item.text() {
+        if !txt.is_empty() {
+            return Some(txt);
+        }
+    }
+    for entry in item.entries() {
+        match entry {
+            ClipboardEntry::ExternalPaths(ext) => {
+                let joined: Vec<String> = ext
+                    .paths()
+                    .iter()
+                    .map(|p| shell_escape_dropped_path(&p.to_string_lossy()))
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !joined.is_empty() {
+                    return Some(joined.join(" "));
+                }
+            }
+            ClipboardEntry::Image(img) if !img.bytes.is_empty() => {
+                let ext = match img.format {
+                    ImageFormat::Png => "png",
+                    ImageFormat::Jpeg => "jpg",
+                    ImageFormat::Webp => "webp",
+                    ImageFormat::Gif => "gif",
+                    ImageFormat::Svg => "svg",
+                    _ => "png",
+                };
+                let dir = platform::runtime_dir().join("clipboard");
+                if platform::ensure_private_dir(&dir).is_ok() {
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0);
+                    let path = dir.join(format!("paste-{ts}.{ext}"));
+                    if platform::write_private_file(&path, &img.bytes).is_ok() {
+                        return Some(shell_escape_dropped_path(&path.to_string_lossy()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Scheme-based URL span extractor (`https://`, `http://`, `file://`, plus iTerm2-style bare
+/// `www.example.com/...`, `localhost:3000/...`, `127.0.0.1:8080/...`, and `github.com/...`).
+/// Handles Markdown `[label](https://...)`, CJK sentences (`链接：https://...，请看`),
+/// `key=https://...`, TUI box borders (`│https://...│`), and balanced `(parentheses)`.
 pub fn extract_url_span_at_index(row_chars: &[char], idx: usize) -> Option<(String, usize, usize)> {
     if idx >= row_chars.len() {
         return None;
     }
-    let is_url_char = |c: char| !c.is_whitespace() && !matches!(c, '"' | '\'' | '<' | '>' | '`');
-    if !is_url_char(row_chars[idx]) {
+    let line: String = row_chars.iter().collect();
+    // Map char indices -> byte offsets for exact span matching
+    let mut byte_to_char: Vec<(usize, usize)> = Vec::with_capacity(row_chars.len());
+    let mut b = 0usize;
+    for (ci, &ch) in row_chars.iter().enumerate() {
+        byte_to_char.push((b, ci));
+        b += ch.len_utf8();
+    }
+    let target_byte = byte_to_char.get(idx)?.0;
+
+    for (s_byte, e_byte, url) in extract_urls_from_text(&line) {
+        if target_byte >= s_byte && target_byte < e_byte {
+            let start_char = byte_to_char
+                .binary_search_by_key(&s_byte, |(bo, _)| *bo)
+                .ok()?;
+            let end_char = match byte_to_char.binary_search_by_key(&e_byte, |(bo, _)| *bo) {
+                Ok(pos) => pos.checked_sub(1)?,
+                Err(pos) => pos.checked_sub(1)?,
+            };
+            if start_char <= end_char {
+                return Some((url, start_char, end_char));
+            }
+        }
+    }
+
+    // Fallback: schemeless dev/web URLs (`www.foo.com`, `localhost:3000/api`, `127.0.0.1:8080`, `github.com/...`)
+    if !crate::artifacts::is_url_body_char(row_chars[idx]) {
         return None;
     }
-    let mut start = idx;
-    while start > 0 && is_url_char(row_chars[start - 1]) {
-        start -= 1;
+    let mut s = idx;
+    while s > 0 && crate::artifacts::is_url_body_char(row_chars[s - 1]) {
+        s -= 1;
     }
-    let mut end = idx;
-    while end + 1 < row_chars.len() && is_url_char(row_chars[end + 1]) {
-        end += 1;
+    let mut e = idx;
+    while e + 1 < row_chars.len() && crate::artifacts::is_url_body_char(row_chars[e + 1]) {
+        e += 1;
     }
-    while start <= end && matches!(row_chars[start], '(' | '[' | '{') {
-        start += 1;
+    while s <= e && matches!(row_chars[s], '(' | '[' | '{') {
+        s += 1;
     }
-    while end >= start
+    while e > s
         && matches!(
-            row_chars[end],
+            row_chars[e],
             ')' | ']' | '}' | '.' | ',' | ';' | ':' | '!' | '?'
         )
     {
-        if end == 0 {
-            break;
+        e -= 1;
+    }
+    if s > e || idx < s || idx > e {
+        return None;
+    }
+    let raw: String = row_chars[s..=e].iter().collect();
+    let cleaned = clean_url_edges(&raw);
+    let lower = cleaned.to_ascii_lowercase();
+    let normalized = if lower.starts_with("www.") && cleaned.len() > 7 && cleaned[4..].contains('.')
+    {
+        format!("https://{cleaned}")
+    } else if (lower.starts_with("localhost:") || lower.starts_with("127.0.0.1:"))
+        && cleaned
+            .split_once(':')
+            .and_then(|(_, rest)| rest.chars().next())
+            .is_some_and(|c| c.is_ascii_digit())
+    {
+        format!("http://{cleaned}")
+    } else if lower.starts_with("github.com/") && cleaned.len() > 14 {
+        format!("https://{cleaned}")
+    } else {
+        return None;
+    };
+    Some((normalized, s, e))
+}
+
+fn is_path_body_char(c: char) -> bool {
+    if c.is_whitespace() || c.is_control() {
+        return false;
+    }
+    if matches!(
+        c,
+        '"' | '\''
+            | '<'
+            | '>'
+            | '`'
+            | '('
+            | ')'
+            | '['
+            | ']'
+            | '{'
+            | '}'
+            | ','
+            | ';'
+            | '|'
+            | '*'
+            | '?'
+            | '，'
+            | '。'
+            | '；'
+            | '：'
+            | '！'
+            | '？'
+            | '、'
+            | '（'
+            | '）'
+            | '【'
+            | '】'
+            | '《'
+            | '》'
+            | '「'
+            | '」'
+            | '“'
+            | '”'
+    ) {
+        return false;
+    }
+    let code = c as u32;
+    !(0x2500..=0x259F).contains(&code)
+}
+
+fn try_resolve_existing_path(
+    raw_path: &str,
+    cwd: &str,
+    known_files: &[String],
+) -> Option<std::path::PathBuf> {
+    let mut candidates: Vec<&str> = vec![raw_path];
+    // Strip `git diff` a/ and b/ prefixes (`a/src/main.rs` -> `src/main.rs`)
+    if let Some(stripped) = raw_path
+        .strip_prefix("a/")
+        .or_else(|| raw_path.strip_prefix("b/"))
+    {
+        if !stripped.is_empty() {
+            candidates.push(stripped);
         }
+    }
+
+    for cand in candidates {
+        if let Some(rest) = cand.strip_prefix("~/") {
+            if let Some(home) = dirs::home_dir() {
+                let p = home.join(rest);
+                if p.exists() {
+                    return Some(p);
+                }
+            }
+            continue;
+        }
+        let cp = std::path::Path::new(cand);
+        if cp.is_absolute() {
+            if cp.exists() {
+                return Some(cp.to_path_buf());
+            }
+            continue;
+        }
+        if !cwd.is_empty() {
+            let base = std::path::Path::new(cwd);
+            let direct = base.join(cand);
+            if direct.exists() {
+                return Some(direct);
+            }
+            // Monorepo convenience: check 1-2 parent folders (e.g. `breso/src/main.rs` from inside `breso/`)
+            let mut ancestor = base.parent();
+            for _ in 0..2 {
+                if let Some(anc) = ancestor {
+                    let up = anc.join(cand);
+                    if up.exists() {
+                        return Some(up);
+                    }
+                    ancestor = anc.parent();
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    // Bare filename fallback against already-captured session files (e.g. `modals.rs` in agent prose)
+    if !raw_path.contains('/') && !raw_path.contains('\\') {
+        for kf in known_files {
+            let p = std::path::Path::new(kf);
+            if p.file_name()
+                .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(raw_path))
+                && p.exists()
+            {
+                return Some(p.to_path_buf());
+            }
+        }
+    }
+    None
+}
+
+fn strip_path_line_anchors(token: &str) -> (&str, Option<usize>) {
+    // 1) Handle `#L42` or `#L42-L50`
+    let (without_hash, hash_line) = if let Some((prefix, frag)) = token.split_once('#') {
+        let trimmed = frag.trim_start_matches(['L', 'l']);
+        let num = trimmed
+            .split(['-', ':', ','])
+            .next()
+            .and_then(|n| n.parse::<usize>().ok());
+        if num.is_some() {
+            (prefix, num)
+        } else {
+            (token, None)
+        }
+    } else {
+        (token, None)
+    };
+
+    // 2) Handle `:line` or `:line:col`
+    let mut path_str = without_hash;
+    let mut trailing_nums: Vec<usize> = Vec::new();
+    for _ in 0..2 {
+        if let Some((prefix, tail)) = path_str.rsplit_once(':') {
+            if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) {
+                if let Ok(n) = tail.parse::<usize>() {
+                    trailing_nums.push(n);
+                    path_str = prefix;
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+    let line_num = hash_line.or_else(|| trailing_nums.last().copied());
+    (path_str, line_num)
+}
+
+/// Detects a clickable local file/folder path under `idx` (iTerm2 Semantic History parity):
+/// - Quoted paths with spaces (`"/Users/heyu/My Docs/plan.md"`, `'./my file.png'`)
+/// - `git diff` `a/src/foo.rs` & `b/src/foo.rs`
+/// - Relative, absolute, `~/...`, monorepo parent paths, and bare filenames captured in session
+/// - Anchors: `:42`, `:42:10`, `#L42-L50`
+pub fn extract_local_file_span_at_index(
+    row_chars: &[char],
+    idx: usize,
+    cwd: &str,
+    known_files: &[String],
+) -> Option<(HoveredLinkTarget, usize, usize)> {
+    if idx >= row_chars.len() {
+        return None;
+    }
+
+    // 1) Check quoted path with spaces first (`"..."`, `'...'`, `` `...` ``)
+    for quote in ['"', '\'', '`'] {
+        let mut qs = idx;
+        let mut found_open = false;
+        while qs > 0 {
+            if row_chars[qs - 1] == quote {
+                found_open = true;
+                break;
+            }
+            if row_chars[qs - 1].is_control() {
+                break;
+            }
+            qs -= 1;
+        }
+        if found_open {
+            let mut qe = idx;
+            let mut found_close = false;
+            while qe + 1 < row_chars.len() {
+                if row_chars[qe + 1] == quote {
+                    found_close = true;
+                    break;
+                }
+                if row_chars[qe + 1].is_control() {
+                    break;
+                }
+                qe += 1;
+            }
+            if found_close && qs <= qe && qe - qs <= 260 {
+                let inner: String = row_chars[qs..=qe].iter().collect();
+                let trimmed = inner.trim();
+                if trimmed.len() >= 3 && !trimmed.contains("://") {
+                    let (p_str, line_num) = strip_path_line_anchors(trimmed);
+                    if let Some(resolved) = try_resolve_existing_path(p_str, cwd, known_files) {
+                        let canon = platform::canonicalize_clean(&resolved).unwrap_or(resolved);
+                        let abs = canon.to_string_lossy().to_string();
+                        let display = make_short_display_path(&canon, cwd);
+                        return Some((
+                            HoveredLinkTarget::LocalFile {
+                                path: abs,
+                                display,
+                                line: line_num,
+                            },
+                            qs,
+                            qe,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    if !is_path_body_char(row_chars[idx]) {
+        return None;
+    }
+    let mut start = idx;
+    while start > 0 && is_path_body_char(row_chars[start - 1]) {
+        start -= 1;
+    }
+    let mut end = idx;
+    while end + 1 < row_chars.len() && is_path_body_char(row_chars[end + 1]) {
+        end += 1;
+    }
+    while end > start && matches!(row_chars[end], '.' | ':' | '!') {
         end -= 1;
     }
     if start > end {
         return None;
     }
+
     let raw: String = row_chars[start..=end].iter().collect();
-    let cleaned = clean_url_edges(&raw);
-    if is_safe_http_url(&cleaned) && cleaned.len() > 10 {
-        Some((cleaned, start, end))
-    } else {
-        None
+    if raw.len() < 3 || raw.contains("://") {
+        return None;
     }
+
+    // Handle `key=path` (e.g. `--file=src/main.rs`)
+    let (token, adj_start) = if let Some(eq_pos) = raw.find('=') {
+        let after = &raw[eq_pos + 1..];
+        let char_shift = raw[..=eq_pos].chars().count();
+        if idx >= start + char_shift && !after.is_empty() {
+            (after, start + char_shift)
+        } else {
+            (raw.as_str(), start)
+        }
+    } else {
+        (raw.as_str(), start)
+    };
+
+    let (path_str, line_num) = strip_path_line_anchors(token);
+
+    // Quick plausibility filter before touching filesystem
+    let looks_like_path = path_str.starts_with('/')
+        || path_str.starts_with("~/")
+        || path_str.starts_with("./")
+        || path_str.starts_with("../")
+        || path_str.contains('/')
+        || path_str.contains('\\')
+        || (path_str.contains('.')
+            && path_str
+                .rsplit_once('.')
+                .is_some_and(|(stem, ext)| !stem.is_empty() && (1..=10).contains(&ext.len())));
+    if !looks_like_path {
+        return None;
+    }
+
+    let resolved = try_resolve_existing_path(path_str, cwd, known_files)?;
+    let canon = platform::canonicalize_clean(&resolved).unwrap_or(resolved);
+    let abs = canon.to_string_lossy().to_string();
+    let display = make_short_display_path(&canon, cwd);
+    Some((
+        HoveredLinkTarget::LocalFile {
+            path: abs,
+            display,
+            line: line_num,
+        },
+        adj_start,
+        end,
+    ))
 }
 
 #[cfg(test)]
@@ -2381,6 +3179,124 @@ mod tests {
         assert!(extract_url_span_at_index(&line, 0).is_none());
         assert!(!is_safe_http_url("file:///etc/passwd"));
         assert!(!is_safe_http_url("javascript:alert(1)"));
+    }
+
+    #[test]
+    fn extracts_urls_from_markdown_cjk_tui_boxes_and_balanced_parens() {
+        // Markdown `[Docs](url)`
+        let md: Vec<char> = "See [Docs](https://github.com/fulcrel/breso) now."
+            .chars()
+            .collect();
+        let (url, _, _) = extract_url_span_at_index(&md, 15).expect("markdown url");
+        assert_eq!(url, "https://github.com/fulcrel/breso");
+
+        // CJK punctuation directly hugging URL
+        let cjk: Vec<char> = "链接：https://iam.piaoquantv.com/docs，请查看"
+            .chars()
+            .collect();
+        let (url2, _, _) = extract_url_span_at_index(&cjk, 8).expect("cjk url");
+        assert_eq!(url2, "https://iam.piaoquantv.com/docs");
+
+        // TUI box borders directly hugging URL
+        let tui: Vec<char> = "│https://example.com/a/b│".chars().collect();
+        let (url3, _, _) = extract_url_span_at_index(&tui, 6).expect("tui box url");
+        assert_eq!(url3, "https://example.com/a/b");
+
+        // Balanced parentheses in URL
+        let wiki: Vec<char> = "Ref: (https://en.wikipedia.org/wiki/Rust_(programming_language))."
+            .chars()
+            .collect();
+        let (url4, _, _) = extract_url_span_at_index(&wiki, 15).expect("wiki balanced url");
+        assert_eq!(
+            url4,
+            "https://en.wikipedia.org/wiki/Rust_(programming_language)"
+        );
+
+        // file:// URI with line anchor
+        let furi: Vec<char> = "Open file:///tmp/demo.rs#L42-L50 now".chars().collect();
+        let (u5, _, _) = extract_url_span_at_index(&furi, 10).expect("file uri");
+        assert_eq!(u5, "file:///tmp/demo.rs#L42-L50");
+        match parse_osc8_or_uri_target(&u5, "/tmp") {
+            Some(HoveredLinkTarget::LocalFile { line, .. }) => assert_eq!(line, Some(42)),
+            other => panic!("expected LocalFile, got {other:?}"),
+        }
+
+        // Schemeless dev & web URLs (iTerm2 parity)
+        let dev: Vec<char> = "Server ready on localhost:3000/api/health now"
+            .chars()
+            .collect();
+        let (u6, _, _) = extract_url_span_at_index(&dev, 20).expect("localhost url");
+        assert_eq!(u6, "http://localhost:3000/api/health");
+
+        let www: Vec<char> = "Visit www.rust-lang.org/learn today".chars().collect();
+        let (u7, _, _) = extract_url_span_at_index(&www, 10).expect("www url");
+        assert_eq!(u7, "https://www.rust-lang.org/learn");
+    }
+
+    #[test]
+    fn extracts_existing_local_file_with_line_number_git_diff_and_spaces() {
+        let dir = std::env::temp_dir().join(format!("breso_term_link_{}", std::process::id()));
+        let sub = dir.join("src");
+        let _ = std::fs::create_dir_all(&sub);
+        let file = sub.join("sample.rs");
+        let spaced = dir.join("my design doc.md");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+        std::fs::write(&spaced, "# Hi\n").unwrap();
+        let cwd = dir.to_string_lossy().to_string();
+
+        // Standard relative path with :line:col
+        let line: Vec<char> = "error at src/sample.rs:12:4 failed".chars().collect();
+        let (target, _, _) =
+            extract_local_file_span_at_index(&line, 14, &cwd, &[]).expect("finds local file");
+        match target {
+            HoveredLinkTarget::LocalFile { display, line, .. } => {
+                assert_eq!(display, "src/sample.rs");
+                assert_eq!(line, Some(12));
+            }
+            other => panic!("expected LocalFile, got {other:?}"),
+        }
+
+        // Git diff `b/src/sample.rs#L9-L20`
+        let gline: Vec<char> = "+++ b/src/sample.rs#L9-L20".chars().collect();
+        let (t2, _, _) =
+            extract_local_file_span_at_index(&gline, 10, &cwd, &[]).expect("finds git b/ path");
+        match t2 {
+            HoveredLinkTarget::LocalFile { display, line, .. } => {
+                assert_eq!(display, "src/sample.rs");
+                assert_eq!(line, Some(9));
+            }
+            other => panic!("expected LocalFile, got {other:?}"),
+        }
+
+        // Quoted path with spaces
+        let qline: Vec<char> = "See \"my design doc.md\" for details".chars().collect();
+        let (t3, _, _) = extract_local_file_span_at_index(&qline, 9, &cwd, &[])
+            .expect("finds quoted spaced path");
+        match t3 {
+            HoveredLinkTarget::LocalFile { display, .. } => assert_eq!(display, "my design doc.md"),
+            other => panic!("expected LocalFile, got {other:?}"),
+        }
+
+        // Bare filename resolved from captured session files
+        let known = vec![file.to_string_lossy().to_string()];
+        let bline: Vec<char> = "Updated sample.rs cleanly".chars().collect();
+        let (t4, _, _) = extract_local_file_span_at_index(&bline, 10, &cwd, &known)
+            .expect("resolves bare filename from session artifacts");
+        match t4 {
+            HoveredLinkTarget::LocalFile { display, .. } => assert_eq!(display, "src/sample.rs"),
+            other => panic!("expected LocalFile, got {other:?}"),
+        }
+
+        assert_eq!(
+            shell_escape_dropped_path("/tmp/a b/c.png"),
+            "'/tmp/a b/c.png'"
+        );
+        assert_eq!(
+            shell_escape_dropped_path("/tmp/simple.rs"),
+            "/tmp/simple.rs"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

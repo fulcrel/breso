@@ -364,8 +364,12 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 pub fn open_url_in_browser(url: &str) {
     // Win32 ShellExecuteW opens URLs directly via the OS handler — NEVER via `cmd /C start`,
     // eliminating `&`/`|` command injection and console flashes.
+    let encoded = super::encode_url_for_os_open(url);
+    if encoded.is_empty() {
+        return;
+    }
     let op = to_wide_null("open");
-    let target = to_wide_null(url);
+    let target = to_wide_null(&encoded);
     unsafe {
         ShellExecuteW(
             std::ptr::null_mut(),
@@ -401,8 +405,8 @@ pub fn reveal_in_file_manager(path: &str) {
 const WIN_CRED_PREFIX: &str = "Breso:SSH:";
 
 pub fn store_secret(account: &str, secret: &str) -> Result<(), String> {
-    let mut target_w = to_wide(&format!("{WIN_CRED_PREFIX}{account}"));
-    let mut user_w = to_wide(account);
+    let mut target_w = to_wide_null(&format!("{WIN_CRED_PREFIX}{account}"));
+    let mut user_w = to_wide_null(account);
     let mut blob = secret.as_bytes().to_vec();
     let cred = CREDENTIALW {
         Flags: 0,
@@ -429,7 +433,7 @@ pub fn store_secret(account: &str, secret: &str) -> Result<(), String> {
 }
 
 pub fn load_secret(account: &str) -> Result<Option<String>, String> {
-    let target_w = to_wide(&format!("{WIN_CRED_PREFIX}{account}"));
+    let target_w = to_wide_null(&format!("{WIN_CRED_PREFIX}{account}"));
     let mut cred_ptr: *mut CREDENTIALW = std::ptr::null_mut();
     let ok = unsafe { CredReadW(target_w.as_ptr(), CRED_TYPE_GENERIC, 0, &mut cred_ptr) };
     if ok == 0 || cred_ptr.is_null() {
@@ -452,7 +456,7 @@ pub fn load_secret(account: &str) -> Result<Option<String>, String> {
 }
 
 pub fn delete_secret(account: &str) -> Result<(), String> {
-    let target_w = to_wide(&format!("{WIN_CRED_PREFIX}{account}"));
+    let target_w = to_wide_null(&format!("{WIN_CRED_PREFIX}{account}"));
     let _ = unsafe { CredDeleteW(target_w.as_ptr(), CRED_TYPE_GENERIC, 0) };
     Ok(())
 }

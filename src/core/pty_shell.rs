@@ -94,7 +94,7 @@ pub fn write_session_hook_plan(
     hook_endpoint: Option<(u16, &str)>,
     is_wsl: bool,
 ) -> SessionHookPlan {
-    let Some((port, _token)) = hook_endpoint else {
+    let Some((port, token)) = hook_endpoint else {
         return SessionHookPlan {
             extra_args: Vec::new(),
             working_wired: false,
@@ -114,14 +114,29 @@ pub fn write_session_hook_plan(
 
     let exe = breso_exe_for_hooks();
     let hook_kind = effective_hook_kind(agent);
+    // Write a 0600 per-session token file so agent subprocesses that strip custom env vars
+    // (such as Codex `notify`) can still authenticate `--emit-hook` without leaking secrets in argv.
+    let token_file_path = run_dir.join("hook.token");
+    let token_file_arg = if platform::write_private_file(&token_file_path, token.as_bytes()).is_ok()
+    {
+        Some(platform::strip_verbatim_prefix(
+            &token_file_path.to_string_lossy(),
+        ))
+    } else {
+        None
+    };
 
     match hook_kind {
         AgentHookKind::ClaudeSettings => {
             let make_cmd = |state: &str| {
                 // Double-quoted executable path works identically across POSIX sh/zsh/bash and Windows cmd.exe/pwsh
                 let escaped_exe = exe.replace('"', "\\\"");
+                let tf = token_file_arg
+                    .as_deref()
+                    .map(|p| format!(" --token-file \"{}\"", p.replace('"', "\\\"")))
+                    .unwrap_or_default();
                 format!(
-                    "\"{escaped_exe}\" --emit-hook --port {port} --sid {session_id} --run {run_id} --state {state}"
+                    "\"{escaped_exe}\" --emit-hook --port {port} --sid {session_id} --run {run_id} --state {state}{tf}"
                 )
             };
             let settings_json = serde_json::json!({
@@ -163,18 +178,24 @@ pub fn write_session_hook_plan(
         AgentHookKind::CodexNotify => {
             // Codex `notify=[...]` executes argv directly and appends a JSON payload arg at the end;
             // `Breso --emit-hook` cleanly ignores trailing positional args on all OSes.
-            let notify_argv = [
+            let port_str = port.to_string();
+            let run_str = run_id.to_string();
+            let mut notify_argv: Vec<&str> = vec![
                 exe.as_str(),
                 "--emit-hook",
                 "--port",
-                &port.to_string(),
+                &port_str,
                 "--sid",
                 session_id,
                 "--run",
-                &run_id.to_string(),
+                &run_str,
                 "--state",
                 "done",
             ];
+            if let Some(ref tf) = token_file_arg {
+                notify_argv.push("--token-file");
+                notify_argv.push(tf.as_str());
+            }
             let toml_array = notify_argv
                 .iter()
                 .map(|s| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")))
@@ -1646,7 +1667,12 @@ mod tests {
         assert_eq!(codex_plan.extra_args[0], "-c");
         assert!(codex_plan.extra_args[1].contains("\"--emit-hook\""));
         assert!(codex_plan.extra_args[1].contains("\"sess-2\""));
+        assert!(codex_plan.extra_args[1].contains("\"--token-file\""));
         assert!(!codex_plan.extra_args[1].contains("tok-xyz"));
+        assert_eq!(
+            fs::read_to_string(dir.join("hook.token")).unwrap(),
+            "tok-xyz"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

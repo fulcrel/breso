@@ -10,7 +10,7 @@ fn main() {
 
 #[cfg(target_os = "windows")]
 fn compile_windows_resources() {
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::process::Command;
 
     let out_dir = match std::env::var("OUT_DIR") {

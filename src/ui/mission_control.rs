@@ -52,10 +52,20 @@ impl BresoWorkspace {
             .count();
         let mode = self.view_mode;
 
+        // Plan A seamless 38px top-left titlebar zone: matches adjacent Sidebar (or Topbar when collapsed)
+        // with NO vertical seam slicing macOS traffic lights, and a continuous 1px bottom baseline.
+        let top_header_bg = if self.sidebar_open {
+            chrome.sidebar_bg
+        } else {
+            chrome.topbar_bg
+        };
         let top_drag = div()
             .flex_shrink_0()
             .h(px(38.0))
             .w_full()
+            .bg(top_header_bg)
+            .border_b_1()
+            .border_color(chrome.border)
             .window_control_area(WindowControlArea::Drag)
             .on_mouse_down(MouseButton::Left, |ev: &MouseDownEvent, window, cx| {
                 if ev.click_count == 2 {
@@ -64,12 +74,63 @@ impl BresoWorkspace {
                 }
             });
 
+        // Crisp Breso brand mark (`>_` with emerald cursor bar) anchored at the top of the Left Rail
+        let brand_bg = if chrome.is_light {
+            rgba(0x111419ff)
+        } else {
+            rgba(0x161922ff)
+        };
+        let brand_border = if chrome.is_light {
+            rgba(0x00000028)
+        } else {
+            rgba(0xffffff1a)
+        };
+        let brand_mark = div()
+            .w(px(28.0))
+            .h(px(28.0))
+            .rounded(px(8.0))
+            .bg(brand_bg)
+            .border_1()
+            .border_color(brand_border)
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(1.0))
+            .cursor_pointer()
+            .hover(|s| s.border_color(rgba(0x22c55e99)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _w, cx| {
+                    this.view_mode = WorkspaceViewMode::Terminal;
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgba(0xf8fafcff))
+                    .line_height(px(12.0))
+                    .child(">"),
+            )
+            .child(
+                div()
+                    .w(px(6.0))
+                    .h(px(2.5))
+                    .mt(px(6.0))
+                    .rounded(px(1.0))
+                    .bg(rgba(0x22c55eff)),
+            );
+
         let nav_top = div()
             .flex()
             .flex_col()
             .items_center()
             .gap_1p5()
-            .pt_2()
+            .pt_2p5()
+            .child(brand_mark)
+            .child(div().w(px(20.0)).h(px(1.0)).my(px(2.0)).bg(chrome.border))
             .child(rail_nav_btn(
                 IconKind::Terminal,
                 mode == WorkspaceViewMode::Terminal,
@@ -168,23 +229,23 @@ impl BresoWorkspace {
             .flex_shrink_0()
             .w(px(48.0))
             .h_full()
-            .bg(chrome.rail_bg)
-            .border_r_1()
-            .border_color(chrome.border)
             .flex()
             .flex_col()
-            .items_center()
-            .justify_between()
+            .child(top_drag)
             .child(
                 div()
+                    .flex_1()
                     .w_full()
+                    .bg(chrome.rail_bg)
+                    .border_r_1()
+                    .border_color(chrome.border)
                     .flex()
                     .flex_col()
                     .items_center()
-                    .child(top_drag)
-                    .child(nav_top),
+                    .justify_between()
+                    .child(nav_top)
+                    .child(nav_bottom),
             )
-            .child(nav_bottom)
     }
 
     /// Live Multi-Agent Parallel Bento Grid (Mission Control) or focused Waiting Inbox.

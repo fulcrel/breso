@@ -16,12 +16,16 @@ use crate::iterm_profile::{load_iterm2_default_visual_profile, ItermVisualProfil
 use crate::models::{
     AgentHookKind, AgentPreset, AppConfig, AppSkin, DetectedAgent, DetectedEnvironment,
     ExternalTerminalKind, LaunchMode, PersistedTask, Project, ProjectGroup, ProxyMode,
-    ProxyProbeResult, ProxyProfile, SessionInfo, SessionStatus, UiLanguage, WorkspaceTarget,
+    ProxyProbeResult, ProxyProfile, RemoteAccessMode, RemoteTransportKind, SessionInfo,
+    SessionStatus, UiLanguage, WorkspaceTarget,
 };
 use crate::notifications;
 use crate::platform;
 use crate::proxy_router::{resolve_route_policy, ProxyRouterManager, RoutePolicy};
 use crate::pty_shell::{probe_agent_folder_history, FolderHistoryState};
+use crate::remote_control::{
+    detect_remote_tools, RemoteAction, RemoteControlHandle, RemoteToolAvailability,
+};
 use crate::remote_ssh::{self, SshConfigHost};
 use crate::session_manager::{LiveTerminalSession, SessionManager, SpawnSessionRequest};
 use crate::task_store;
@@ -150,8 +154,12 @@ pub enum ActiveModal {
         worktree_branch: Option<String>,
         worktree_dirty: bool,
     },
-    FilePreview(FilePreview),
+    FilePreview {
+        preview: FilePreview,
+        pretty_mode: bool,
+    },
     FileDiff(FileDiffPreview),
+    RemoteControl,
 }
 
 #[derive(Clone, Debug)]
@@ -300,6 +308,12 @@ pub struct BresoWorkspace {
     pub agent_resume_input: Entity<TextInput>,
     pub agent_hook_kind: AgentHookKind,
 
+    // Mobile Remote Control (zero-server embedded PWA + Cloudflare / Tailscale / LAN)
+    pub remote_control: Option<RemoteControlHandle>,
+    pub remote_tools: RemoteToolAvailability,
+    pub remote_custom_url_input: Entity<TextInput>,
+    last_remote_devices_gen: u64,
+
     // Font family, local iTerm2 visual profile & discovered system monospace/Nerd fonts
     pub iterm_profile: Option<ItermVisualProfile>,
     pub font_family: String,
@@ -387,6 +401,7 @@ impl BresoWorkspace {
                 .map(|p| p.vertical_spacing)
                 .unwrap_or(1.0)
         });
+        let weak_open_file = cx.weak_entity();
         let terminal_view = cx.new(|cx| {
             TerminalView::new(
                 TerminalAppearance {
@@ -410,8 +425,14 @@ impl BresoWorkspace {
                 },
                 cx,
             )
+            .with_on_open_file(move |path, _window, cx| {
+                let _ = weak_open_file.update(cx, |this, cx| {
+                    this.open_file_preview(&path, cx);
+                });
+            })
         });
 
+        let weak_comp_open_file = cx.weak_entity();
         let companion_terminal_view = cx.new(|cx| {
             TerminalView::new(
                 TerminalAppearance {
@@ -426,6 +447,11 @@ impl BresoWorkspace {
                 |_new_sz, _cx| {},
                 cx,
             )
+            .with_on_open_file(move |path, _window, cx| {
+                let _ = weak_comp_open_file.update(cx, |this, cx| {
+                    this.open_file_preview(&path, cx);
+                });
+            })
         });
 
         let weak_filter = cx.weak_entity();
@@ -690,6 +716,15 @@ impl BresoWorkspace {
                     this.last_ui_version = current_ver;
                     this.check_and_send_attention_notifications(cx);
                     dirty = true;
+                }
+                if let Some(ref rc) = this.remote_control {
+                    let snap = rc.snapshot();
+                    if snap.devices_dirty_gen != this.last_remote_devices_gen {
+                        this.last_remote_devices_gen = snap.devices_dirty_gen;
+                        this.config.remote_control.paired_devices = snap.paired_devices;
+                        this.save_config_now(cx);
+                        dirty = true;
+                    }
                 }
                 // Tick living glyph equalizer ONLY when at least one session is actively Running (0% idle CPU)
                 if this
@@ -956,6 +991,19 @@ impl BresoWorkspace {
                 })
         });
 
+        let initial_custom_remote = config
+            .remote_control
+            .custom_public_url
+            .clone()
+            .unwrap_or_default();
+        let remote_custom_url_input = cx.new(|cx| {
+            let mut ti = TextInput::new("https://breso.yourdomain.com", cx).with_font_size(11.5);
+            if !initial_custom_remote.is_empty() {
+                ti.set_text(initial_custom_remote, cx);
+            }
+            ti
+        });
+
         let first_session_id = tasks.first().map(|t| t.id.clone());
         let mut ws = Self {
             runtime,
@@ -1046,6 +1094,10 @@ impl BresoWorkspace {
             agent_args_input,
             agent_resume_input,
             agent_hook_kind: AgentHookKind::None,
+            remote_control: None,
+            remote_tools: RemoteToolAvailability::default(),
+            remote_custom_url_input,
+            last_remote_devices_gen: 0,
             iterm_profile,
             font_family,
             available_mono_fonts,
@@ -1081,6 +1133,9 @@ impl BresoWorkspace {
             .update(cx, |tv, cx| tv.set_language(language, cx));
         self.companion_terminal_view
             .update(cx, |tv, cx| tv.set_language(language, cx));
+        if let Some(ref rc) = self.remote_control {
+            rc.set_language(language);
+        }
         self.sync_input_placeholders(cx);
         let msg = language.t("Switched language to English", "界面语言已切换为简体中文");
         self.set_toast(msg, false, cx);
@@ -3590,6 +3645,482 @@ impl BresoWorkspace {
             .map(|s| s.id.clone())
     }
 
+    pub fn open_remote_control_modal(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.open_context_menu = None;
+        self.proxy_menu_open = false;
+        self.external_menu_open = false;
+        self.modal = ActiveModal::RemoteControl;
+        cx.spawn(async move |weak, cx| {
+            let tools = cx
+                .background_executor()
+                .spawn(async move { detect_remote_tools() })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.remote_tools = tools;
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn start_remote_control(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.remote_control.is_some() {
+            return;
+        }
+        let custom_txt = self
+            .remote_custom_url_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        self.config.remote_control.custom_public_url = if custom_txt.is_empty() {
+            None
+        } else {
+            Some(custom_txt)
+        };
+        self.save_config_now(cx);
+
+        match RemoteControlHandle::start(
+            &self.runtime,
+            &self.config.remote_control,
+            self.config.language,
+            Arc::clone(&self.sessions),
+            Arc::clone(&self.sessions.ui_version),
+        ) {
+            Ok((handle, action_rx)) => {
+                self.last_remote_devices_gen = 0;
+                self.remote_control = Some(handle);
+                let weak_rc = cx.weak_entity();
+                window
+                    .spawn(cx, async move |cx| loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(35))
+                            .await;
+                        let mut batch = Vec::new();
+                        let mut disconnected = false;
+                        loop {
+                            match action_rx.try_recv() {
+                                Ok(env) => batch.push(env),
+                                Err(mpsc::TryRecvError::Empty) => break,
+                                Err(mpsc::TryRecvError::Disconnected) => {
+                                    disconnected = true;
+                                    break;
+                                }
+                            }
+                        }
+                        for env in batch {
+                            let _ = cx.update(|window, app| {
+                                let resp = weak_rc
+                                    .update(app, |this, cx| {
+                                        this.handle_remote_action(env.action, window, cx)
+                                    })
+                                    .unwrap_or_else(|_| {
+                                        serde_json::json!({ "ok": false, "error": "Workspace closed" })
+                                    });
+                                let _ = env.reply.send(resp);
+                            });
+                        }
+                        if disconnected {
+                            break;
+                        }
+                    })
+                    .detach();
+                let msg = self
+                    .t("Starting Mobile Remote Control...", "正在启动手机远程控制…")
+                    .to_string();
+                self.set_toast(msg, false, cx);
+                cx.notify();
+            }
+            Err(e) => {
+                self.set_toast(e, true, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn stop_remote_control(&mut self, cx: &mut Context<Self>) {
+        if let Some(rc) = self.remote_control.take() {
+            rc.shutdown();
+            let msg = self
+                .t("Mobile Remote Control stopped", "手机远程控制已停止")
+                .to_string();
+            self.set_toast(msg, false, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn set_remote_transport(
+        &mut self,
+        transport: RemoteTransportKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let was_running = self.remote_control.is_some();
+        self.config.remote_control.preferred_transport = transport;
+        self.save_config_now(cx);
+        if was_running {
+            self.stop_remote_control(cx);
+            self.start_remote_control(window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub fn set_remote_default_access_mode(
+        &mut self,
+        mode: RemoteAccessMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.config.remote_control.default_access_mode = mode;
+        if let Some(ref rc) = self.remote_control {
+            rc.set_default_access_mode(mode);
+        }
+        self.save_config_now(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_remote_prevent_sleep(&mut self, cx: &mut Context<Self>) {
+        self.config.remote_control.prevent_sleep_while_active =
+            !self.config.remote_control.prevent_sleep_while_active;
+        self.save_config_now(cx);
+        cx.notify();
+    }
+
+    pub fn set_paired_device_mode(
+        &mut self,
+        device_id: &str,
+        mode: RemoteAccessMode,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ref rc) = self.remote_control {
+            rc.set_device_access_mode(device_id, mode);
+        }
+        if let Some(d) = self
+            .config
+            .remote_control
+            .paired_devices
+            .iter_mut()
+            .find(|d| d.id == device_id)
+        {
+            d.access_mode = mode;
+        }
+        self.save_config_now(cx);
+        cx.notify();
+    }
+
+    pub fn revoke_paired_device(&mut self, device_id: &str, cx: &mut Context<Self>) {
+        if let Some(ref rc) = self.remote_control {
+            rc.revoke_device(device_id);
+        }
+        self.config
+            .remote_control
+            .paired_devices
+            .retain(|d| d.id != device_id);
+        self.save_config_now(cx);
+        let msg = self
+            .t("Device revoked & disconnected", "已吊销并断开该设备")
+            .to_string();
+        self.set_toast(msg, false, cx);
+        cx.notify();
+    }
+
+    pub fn revoke_all_paired_devices(&mut self, cx: &mut Context<Self>) {
+        if let Some(ref rc) = self.remote_control {
+            rc.revoke_all_devices();
+        }
+        self.config.remote_control.paired_devices.clear();
+        self.save_config_now(cx);
+        let msg = self
+            .t("All mobile devices revoked", "已断开并吊销所有手机设备")
+            .to_string();
+        self.set_toast(msg, false, cx);
+        cx.notify();
+    }
+
+    fn handle_remote_action(
+        &mut self,
+        action: RemoteAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> serde_json::Value {
+        match action {
+            RemoteAction::GetState {
+                device_name,
+                access_mode,
+            } => {
+                let proj_names: HashMap<&str, &str> = self
+                    .config
+                    .projects
+                    .iter()
+                    .map(|p| (p.id.as_str(), p.name.as_str()))
+                    .collect();
+                let projects: Vec<serde_json::Value> = self
+                    .config
+                    .projects
+                    .iter()
+                    .map(|p| {
+                        serde_json::json!({
+                            "id": p.id,
+                            "name": p.name,
+                            "path": p.path,
+                            "is_ssh": p.target.is_ssh(),
+                            "default_agent_id": p.default_agent_id,
+                        })
+                    })
+                    .collect();
+                let agents: Vec<serde_json::Value> = self
+                    .config
+                    .agents
+                    .iter()
+                    .map(|a| serde_json::json!({ "id": a.id, "name": a.name }))
+                    .collect();
+                let sessions: Vec<serde_json::Value> = self
+                    .all_session_infos()
+                    .into_iter()
+                    .map(|s| {
+                        let status_str = match s.status {
+                            SessionStatus::Starting => "starting",
+                            SessionStatus::Running => "running",
+                            SessionStatus::Idle => "idle",
+                            SessionStatus::Attention => "attention",
+                            SessionStatus::Stopped => "stopped",
+                            SessionStatus::Exited => "exited",
+                        };
+                        let (tail_preview, artifacts_count, started_at) = self
+                            .sessions
+                            .get(&s.id)
+                            .map(|live| {
+                                (
+                                    live.tail_plain_text(4),
+                                    live.artifacts_count(),
+                                    live.started_at_secs(),
+                                )
+                            })
+                            .unwrap_or_default();
+                        serde_json::json!({
+                            "id": s.id,
+                            "project_id": s.project_id,
+                            "project_name": proj_names.get(s.project_id.as_str()).copied().unwrap_or("Workspace"),
+                            "title": s.title,
+                            "agent_id": s.agent_id,
+                            "agent_name": s.agent_name,
+                            "status": status_str,
+                            "cwd": s.cwd,
+                            "git_branch": s.git_branch,
+                            "worktree_branch": s.worktree_branch,
+                            "is_live": s.is_live,
+                            "is_ssh": s.target.is_ssh(),
+                            "is_active": self.active_session_id.as_deref() == Some(s.id.as_str()),
+                            "tail_preview": tail_preview,
+                            "artifacts_count": artifacts_count,
+                            "last_active_at": started_at,
+                        })
+                    })
+                    .collect();
+                let lang_str = if self.config.language.is_zh() {
+                    "zh-CN"
+                } else {
+                    "en"
+                };
+                serde_json::json!({
+                    "ok": true,
+                    "language": lang_str,
+                    "device_name": device_name,
+                    "access_mode": access_mode,
+                    "projects": projects,
+                    "agents": agents,
+                    "sessions": sessions,
+                })
+            }
+            RemoteAction::GetSessionArtifacts { session_id } => {
+                let Some(sess) = self.sessions.get(&session_id) else {
+                    return serde_json::json!({ "ok": false, "error": "Session not found" });
+                };
+                let info = sess.info_snapshot();
+                let snap = sess.artifacts_snapshot();
+                let git_changes: Vec<serde_json::Value> = if !info.target.is_ssh() {
+                    let act = read_workspace_file_activity(&info.cwd, sess.started_at_secs());
+                    act.git_changes
+                        .into_iter()
+                        .map(|c| {
+                            let kind_code = match c.kind {
+                                ChangeKind::Added => "A",
+                                ChangeKind::Modified => "M",
+                                ChangeKind::Deleted => "D",
+                                ChangeKind::Renamed => "R",
+                            };
+                            serde_json::json!({
+                                "filename": c.filename,
+                                "rel_path": c.rel_path,
+                                "abs_path": c.abs_path,
+                                "status": c.status,
+                                "kind_code": kind_code,
+                            })
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let links: Vec<serde_json::Value> = snap
+                    .links
+                    .into_iter()
+                    .take(80)
+                    .map(|l| {
+                        serde_json::json!({
+                            "url": l.url,
+                            "host": l.host,
+                            "path_summary": l.path_summary,
+                        })
+                    })
+                    .collect();
+                let files: Vec<serde_json::Value> = snap
+                    .mentioned_files
+                    .into_iter()
+                    .take(80)
+                    .map(|f| {
+                        serde_json::json!({
+                            "path": f.path,
+                            "filename": f.filename,
+                            "display": f.display,
+                        })
+                    })
+                    .collect();
+                serde_json::json!({
+                    "ok": true,
+                    "git_changes": git_changes,
+                    "links": links,
+                    "files": files,
+                })
+            }
+            RemoteAction::GetSessionDiff {
+                session_id,
+                rel_path,
+                abs_path,
+                kind_code,
+            } => {
+                let Some(sess) = self.sessions.get(&session_id) else {
+                    return serde_json::json!({ "ok": false, "error": "Session not found" });
+                };
+                let info = sess.info_snapshot();
+                let kind = match kind_code.as_str() {
+                    "A" => ChangeKind::Added,
+                    "D" => ChangeKind::Deleted,
+                    "R" => ChangeKind::Renamed,
+                    _ => ChangeKind::Modified,
+                };
+                let res = if info.target.is_ssh() {
+                    remote_ssh::read_remote_git_file_diff(&info.target, &rel_path, &abs_path, kind)
+                } else {
+                    read_git_file_diff(&info.cwd, &rel_path, &abs_path, kind)
+                };
+                match res {
+                    Ok(diff) => {
+                        let lines: Vec<serde_json::Value> = diff
+                            .lines
+                            .into_iter()
+                            .take(600)
+                            .map(|l| {
+                                let k = match l.kind {
+                                    crate::artifacts::DiffLineKind::Added => "added",
+                                    crate::artifacts::DiffLineKind::Removed => "removed",
+                                    crate::artifacts::DiffLineKind::Hunk => "hunk",
+                                    crate::artifacts::DiffLineKind::Header => "header",
+                                    crate::artifacts::DiffLineKind::Context => "context",
+                                };
+                                serde_json::json!({ "kind": k, "text": l.text })
+                            })
+                            .collect();
+                        serde_json::json!({
+                            "ok": true,
+                            "name": diff.name,
+                            "rel_path": diff.rel_path,
+                            "additions": diff.additions,
+                            "deletions": diff.deletions,
+                            "lines": lines,
+                        })
+                    }
+                    Err(e) => serde_json::json!({ "ok": false, "error": e }),
+                }
+            }
+            RemoteAction::GetSessionFile { session_id, path } => {
+                let Some(sess) = self.sessions.get(&session_id) else {
+                    return serde_json::json!({ "ok": false, "error": "Session not found" });
+                };
+                let info = sess.info_snapshot();
+                let res = if info.target.is_ssh() {
+                    remote_ssh::read_remote_file_preview(&info.target, &path)
+                } else {
+                    // Scope guard: only allow reading files inside the session cwd or captured artifacts
+                    let canon_cwd = platform::canonicalize_clean(std::path::Path::new(&info.cwd))
+                        .unwrap_or_else(|_| PathBuf::from(&info.cwd));
+                    let canon_target = platform::canonicalize_clean(std::path::Path::new(&path))
+                        .unwrap_or_else(|_| PathBuf::from(&path));
+                    let in_artifacts = sess
+                        .artifacts_snapshot()
+                        .mentioned_files
+                        .iter()
+                        .any(|f| f.path == path);
+                    if !canon_target.starts_with(&canon_cwd) && !in_artifacts {
+                        Err("Access restricted to workspace files".to_string())
+                    } else {
+                        read_file_preview(&canon_target)
+                    }
+                };
+                match res {
+                    Ok(preview) => serde_json::json!({
+                        "ok": true,
+                        "name": preview.name,
+                        "path": preview.path,
+                        "content": preview.content,
+                        "truncated": preview.truncated,
+                    }),
+                    Err(e) => serde_json::json!({ "ok": false, "error": e }),
+                }
+            }
+            RemoteAction::ResumeSession { session_id } => {
+                self.resume_session(&session_id, false, window, cx);
+                serde_json::json!({ "ok": true })
+            }
+            RemoteAction::FocusSession { session_id } => {
+                self.select_session(&session_id, window, cx);
+                serde_json::json!({ "ok": true })
+            }
+            RemoteAction::NewTask {
+                project_id,
+                agent_id,
+                use_worktree,
+                prompt,
+            } => {
+                let Some(proj) = self
+                    .config
+                    .projects
+                    .iter()
+                    .find(|p| p.id == project_id)
+                    .cloned()
+                else {
+                    return serde_json::json!({ "ok": false, "error": "Project not found" });
+                };
+                let wt = use_worktree
+                    && !proj.target.is_ssh()
+                    && git_worktree::is_git_repo(std::path::Path::new(&proj.path));
+                match self.create_task_session(
+                    &proj.id,
+                    &agent_id,
+                    LaunchMode::Fresh,
+                    None,
+                    prompt,
+                    wt,
+                    window,
+                    cx,
+                ) {
+                    Some(sid) => serde_json::json!({ "ok": true, "session_id": sid }),
+                    None => serde_json::json!({ "ok": false, "error": "Failed starting task" }),
+                }
+            }
+        }
+    }
+
     fn handle_ipc_command(
         &mut self,
         cmd: IpcCommand,
@@ -4137,7 +4668,10 @@ impl BresoWorkspace {
                     .await;
                 let _ = weak.update(cx, |this, cx| match res {
                     Ok(preview) => {
-                        this.modal = ActiveModal::FilePreview(preview);
+                        this.modal = ActiveModal::FilePreview {
+                            preview,
+                            pretty_mode: true,
+                        };
                         cx.notify();
                     }
                     Err(e) => {
@@ -4149,10 +4683,51 @@ impl BresoWorkspace {
             return;
         }
 
-        match read_file_preview(std::path::Path::new(path)) {
+        let target_path = std::path::Path::new(path);
+        if !target_path.exists() {
+            let msg = if self.config.language.is_zh() {
+                format!("文件不存在: {path}")
+            } else {
+                format!("File not found: {path}")
+            };
+            self.set_toast(msg, true, cx);
+            return;
+        }
+        if target_path.is_dir() {
+            crate::artifacts::open_path_in_system(path);
+            let name = target_path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.to_string());
+            let msg = if self.config.language.is_zh() {
+                format!("已在系统中打开目录 {name}")
+            } else {
+                format!("Opened folder {name} in system")
+            };
+            self.set_toast(msg, false, cx);
+            return;
+        }
+
+        match read_file_preview(target_path) {
             Ok(preview) => {
-                self.modal = ActiveModal::FilePreview(preview);
+                self.modal = ActiveModal::FilePreview {
+                    preview,
+                    pretty_mode: true,
+                };
                 cx.notify();
+            }
+            Err(e) if e.contains("Binary file") => {
+                crate::artifacts::open_path_in_system(path);
+                let name = target_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| path.to_string());
+                let msg = if self.config.language.is_zh() {
+                    format!("已在系统默认应用中打开 {name}")
+                } else {
+                    format!("Opened {name} in default app")
+                };
+                self.set_toast(msg, false, cx);
             }
             Err(e) => {
                 self.set_toast(e, true, cx);
@@ -4199,6 +4774,19 @@ impl BresoWorkspace {
             Ok(diff) => {
                 self.modal = ActiveModal::FileDiff(diff);
                 cx.notify();
+            }
+            Err(e) if e.contains("Binary file") && std::path::Path::new(abs_path).exists() => {
+                crate::artifacts::open_path_in_system(abs_path);
+                let name = std::path::Path::new(abs_path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| rel_path.to_string());
+                let msg = if self.config.language.is_zh() {
+                    format!("二进制文件已在系统默认应用中打开: {name}")
+                } else {
+                    format!("Opened binary file {name} in default app")
+                };
+                self.set_toast(msg, false, cx);
             }
             Err(e) => {
                 self.set_toast(e, true, cx);
@@ -4663,6 +5251,14 @@ impl BresoWorkspace {
             return;
         }
 
+        // Cmd+Shift+G (macOS) / Ctrl+Shift+G (Windows/Linux): Previous terminal search match
+        if key == "g" && ks.modifiers.shift {
+            self.terminal_view
+                .update(cx, |tv, cx| tv.search_step(false, cx));
+            cx.stop_propagation();
+            return;
+        }
+
         // Cmd+Shift+\ (macOS) / Ctrl+Shift+J (Windows/Linux): Toggle in-task companion shell split
         if (mac_cmd && ks.modifiers.shift && key == "\\") || (non_mac_ws && key == "j") {
             self.toggle_companion_shell(window, cx);
@@ -4683,6 +5279,15 @@ impl BresoWorkspace {
             "f" => {
                 self.terminal_view
                     .update(cx, |tv, cx| tv.open_search(window, cx));
+                cx.stop_propagation();
+            }
+            "g" => {
+                self.terminal_view
+                    .update(cx, |tv, cx| tv.search_step(true, cx));
+                cx.stop_propagation();
+            }
+            "d" if mac_cmd => {
+                self.toggle_companion_shell(window, cx);
                 cx.stop_propagation();
             }
             "t" => {

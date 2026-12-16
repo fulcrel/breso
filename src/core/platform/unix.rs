@@ -1,3 +1,4 @@
+#[cfg(target_os = "macos")]
 use crate::env_probe::parse_scutil_proxy;
 use crate::models::{AgentPreset, ExternalTerminalKind, SystemProxyInfo};
 use crate::pty_shell::match_foreground_agent;
@@ -252,24 +253,32 @@ pub fn detect_foreground_agent(
 }
 
 pub fn open_url_in_browser(url: &str) {
+    let encoded = super::encode_url_for_os_open(url);
+    if encoded.is_empty() {
+        return;
+    }
     #[cfg(target_os = "macos")]
     {
-        let _ = Command::new("/usr/bin/open").arg(url).spawn();
+        let _ = Command::new("/usr/bin/open").arg(&encoded).spawn();
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = Command::new("xdg-open").arg(url).spawn();
+        let _ = Command::new("xdg-open").arg(&encoded).spawn();
     }
 }
 
 pub fn open_path_in_system(path: &str) {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return;
+    }
     #[cfg(target_os = "macos")]
     {
-        let _ = Command::new("/usr/bin/open").arg(path).spawn();
+        let _ = Command::new("/usr/bin/open").arg(trimmed).spawn();
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = Command::new("xdg-open").arg(path).spawn();
+        let _ = Command::new("xdg-open").arg(trimmed).spawn();
     }
 }
 

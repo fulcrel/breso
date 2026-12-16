@@ -347,6 +347,69 @@ impl AppSkin {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteAccessMode {
+    #[default]
+    FullControl,
+    ReadOnly,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteTransportKind {
+    /// Zero-server 4G/5G HTTPS tunnel via `cloudflared` (phone needs zero apps installed)
+    #[default]
+    CloudflareTunnel,
+    /// WireGuard E2EE HTTPS via local Tailscale (`tailscale serve` or 100.x IP)
+    Tailscale,
+    /// Direct same-Wi-Fi LAN connection
+    LanDirect,
+    /// User-supplied custom reverse-proxy / frp / Caddy URL
+    CustomUrl,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PairedMobileDevice {
+    pub id: String,
+    pub name: String,
+    /// Hex-encoded SHA-256 hash of the 256-bit device bearer token (plaintext is NEVER stored)
+    pub token_hash: String,
+    #[serde(default)]
+    pub access_mode: RemoteAccessMode,
+    pub created_at: u64,
+    #[serde(default)]
+    pub last_seen_at: u64,
+    #[serde(default)]
+    pub last_ip: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteControlConfig {
+    #[serde(default)]
+    pub preferred_transport: RemoteTransportKind,
+    #[serde(default)]
+    pub custom_public_url: Option<String>,
+    #[serde(default)]
+    pub default_access_mode: RemoteAccessMode,
+    #[serde(default = "default_true")]
+    pub prevent_sleep_while_active: bool,
+    #[serde(default)]
+    pub paired_devices: Vec<PairedMobileDevice>,
+}
+
+impl Default for RemoteControlConfig {
+    fn default() -> Self {
+        Self {
+            preferred_transport: RemoteTransportKind::CloudflareTunnel,
+            custom_public_url: None,
+            default_access_mode: RemoteAccessMode::FullControl,
+            prevent_sleep_while_active: true,
+            paired_devices: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default = "default_schema_version")]
@@ -389,6 +452,9 @@ pub struct AppConfig {
     /// Send native OS desktop notifications when background tasks need attention
     #[serde(default = "default_true")]
     pub desktop_notifications: bool,
+    /// Mobile remote control configuration (paired devices store SHA-256 token hashes only)
+    #[serde(default)]
+    pub remote_control: RemoteControlConfig,
 }
 
 pub fn default_terminal_theme() -> String {
@@ -433,6 +499,7 @@ impl Default for AppConfig {
             sidebar_density: default_sidebar_density(),
             default_git_worktree: false,
             desktop_notifications: true,
+            remote_control: RemoteControlConfig::default(),
         }
     }
 }

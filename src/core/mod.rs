@@ -14,6 +14,8 @@ pub mod platform;
 pub mod proxy_router;
 pub mod pty_protocol;
 pub mod pty_shell;
+pub mod qr_code;
+pub mod remote_control;
 pub mod remote_ssh;
 pub mod session_manager;
 pub mod task_store;

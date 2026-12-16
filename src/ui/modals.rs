@@ -1,5 +1,6 @@
 use crate::artifacts::{
-    open_path_in_system, reveal_in_finder, ChangeKind, DiffLineKind, FileDiffPreview, FilePreview,
+    is_safe_http_url, open_path_in_system, open_url_in_browser, parse_file_uri, reveal_in_finder,
+    ChangeKind, DiffLineKind, FileDiffPreview, FilePreview,
 };
 use crate::models::{
     AgentHookKind, AppSkin, ExternalTerminalKind, LaunchMode, ProxyMode, SessionStatus, UiLanguage,
@@ -7,11 +8,14 @@ use crate::models::{
 use crate::platform;
 use crate::pty_shell::FolderHistoryState;
 use crate::themes;
+use crate::ui::code_highlight::{
+    format_json_pretty, highlight_code_line, parse_markdown_blocks, CodeLanguage, MdBlock, MdInline,
+};
 use crate::ui::workspace::{
     external_kind_label, ActiveModal, BresoWorkspace, QuickSwitchItem, RemoteAgentProbeState,
     SettingsTab,
 };
-use crate::ui::{agent_badge_colors_with_accent, palette, ThemeChrome};
+use crate::ui::{agent_badge_colors_with_accent, file_type_color, palette, ThemeChrome};
 use gpui::{
     div, prelude::*, px, AnyElement, ClipboardItem, Context, Focusable, FontWeight, IntoElement,
     MouseButton, Pixels, Window,
@@ -91,11 +95,17 @@ impl BresoWorkspace {
                     cx,
                 )
                 .into_any_element(),
-            ActiveModal::FilePreview(preview) => self
-                .render_file_preview_modal(&preview, max_w, max_h, cx)
+            ActiveModal::FilePreview {
+                preview,
+                pretty_mode,
+            } => self
+                .render_file_preview_modal(&preview, pretty_mode, max_w, max_h, cx)
                 .into_any_element(),
             ActiveModal::FileDiff(diff) => self
                 .render_file_diff_modal(&diff, max_w, max_h, cx)
+                .into_any_element(),
+            ActiveModal::RemoteControl => self
+                .render_remote_control_modal(max_w, max_h, cx)
                 .into_any_element(),
         };
 
@@ -2821,84 +2831,290 @@ impl BresoWorkspace {
     fn render_file_preview_modal(
         &self,
         preview: &FilePreview,
+        pretty_mode: bool,
         max_w: Pixels,
         max_h: Pixels,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let lang = self.config.language;
+        let chrome = self.chrome();
         let is_remote_preview = self
             .active_session_info()
             .is_some_and(|s| s.target.is_ssh());
+        let code_lang = CodeLanguage::detect(&preview.name, &preview.content);
+        let ft_color = file_type_color(&preview.name);
+        let formatted_json = if code_lang.supports_json_format() {
+            format_json_pretty(&preview.content)
+        } else {
+            None
+        };
+        let is_md_preview = code_lang.supports_markdown_preview() && pretty_mode;
+        let is_json_formatted = formatted_json.is_some() && pretty_mode;
+        let can_toggle_mode = code_lang.supports_markdown_preview() || formatted_json.is_some();
+
+        let displayed_source: &str = if is_json_formatted {
+            formatted_json.as_deref().unwrap_or(&preview.content)
+        } else {
+            &preview.content
+        };
+        let total_lines = displayed_source.lines().count();
+        let size_label = format_bytes_short(preview.total_bytes);
+
+        let content_copy = displayed_source.to_string();
         let path_copy = preview.path.clone();
         let path_open = preview.path.clone();
         let path_finder = preview.path.clone();
+        let base_dir = std::path::Path::new(&preview.path)
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
 
-        let mut lines_box = div()
+        let code_canvas_bg = if chrome.is_light {
+            gpui::rgba(0xfafbfdff)
+        } else {
+            chrome.app_bg
+        };
+
+        let mut body_scroll = div()
             .id("file-preview-scroll")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .p_3()
-            .rounded(px(8.0))
-            .bg(palette::app_bg())
+            .rounded(px(10.0))
+            .bg(code_canvas_bg)
             .border_1()
-            .border_color(palette::border())
+            .border_color(chrome.border)
             .flex()
-            .flex_col()
-            .gap(px(2.0));
+            .flex_col();
 
-        for (idx, line) in preview.content.lines().take(600).enumerate() {
-            lines_box = lines_box.child(
-                div()
-                    .flex()
-                    .gap_3()
-                    .font_family(self.font_family.clone())
-                    .text_size(px(12.0))
-                    .child(
-                        div()
-                            .w(px(36.0))
-                            .text_color(palette::text_muted())
-                            .child(format!("{:>4}", idx + 1)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_color(palette::text_primary())
-                            .child(line.to_string()),
-                    ),
-            );
+        if is_md_preview {
+            body_scroll = body_scroll.p_5().gap_2p5();
+            let blocks = parse_markdown_blocks(&preview.content);
+            for block in blocks {
+                body_scroll =
+                    body_scroll.child(self.render_markdown_block(block, &base_dir, chrome, cx));
+            }
+        } else {
+            body_scroll = body_scroll.py_2p5().px_1().gap(px(1.5));
+            let highlight_lang = if is_json_formatted {
+                CodeLanguage::Json
+            } else {
+                code_lang
+            };
+            let max_render_lines = 1200usize;
+            for (idx, line) in displayed_source.lines().take(max_render_lines).enumerate() {
+                let spans = highlight_code_line(line, highlight_lang, chrome.is_light);
+                let mut code_row = div().flex_1().min_w_0().flex().flex_wrap().items_baseline();
+                for (text, color) in spans {
+                    code_row = code_row.child(div().text_color(color).child(text));
+                }
+                body_scroll = body_scroll.child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap_3()
+                        .px_2p5()
+                        .py(px(0.5))
+                        .rounded(px(3.0))
+                        .hover(|s| s.bg(chrome.surface_hover))
+                        .font_family(self.font_family.clone())
+                        .text_size(px(12.0))
+                        .line_height(px(18.5))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .w(px(40.0))
+                                .pr_2()
+                                .border_r_1()
+                                .border_color(chrome.border)
+                                .text_color(chrome.text_muted)
+                                .text_size(px(11.0))
+                                .child(format!("{:>4}", idx + 1)),
+                        )
+                        .child(code_row),
+                );
+            }
+            if total_lines > max_render_lines {
+                body_scroll = body_scroll.child(
+                    div()
+                        .px_3()
+                        .pt_2()
+                        .text_size(px(11.0))
+                        .text_color(palette::status_warn())
+                        .child(if lang.is_zh() {
+                            format!(
+                                "已渲染前 {max_render_lines} 行（共 {total_lines} 行）— 点击「打开 ↗」查看完整文件。"
+                            )
+                        } else {
+                            format!(
+                                "Showing first {max_render_lines} of {total_lines} lines — click Open ↗ to view full file."
+                            )
+                        }),
+                );
+            }
         }
 
         if preview.truncated {
-            lines_box = lines_box.child(
+            body_scroll = body_scroll.child(
                 div()
+                    .px_3()
                     .pt_2()
                     .text_size(px(11.0))
                     .text_color(palette::status_warn())
                     .child(if lang.is_zh() {
-                        format!(
-                            "仅显示前 64 KiB（共 {} 字节）— 点击「打开 ↗」查看完整文件。",
-                            preview.total_bytes
-                        )
+                        format!("仅加载前 256 KiB（共 {size_label}）— 点击「打开 ↗」查看完整文件。")
                     } else {
                         format!(
-                            "Showing first 64 KiB of {} bytes — click Open to view full file.",
-                            preview.total_bytes
+                            "Loaded first 256 KiB of {size_label} — click Open ↗ to view full file."
                         )
                     }),
             );
         }
 
+        let lang_badge = if is_json_formatted {
+            if lang.is_zh() {
+                "JSON · 已格式化"
+            } else {
+                "JSON · FORMATTED"
+            }
+        } else if is_md_preview {
+            if lang.is_zh() {
+                "MARKDOWN · 预览"
+            } else {
+                "MARKDOWN · PREVIEW"
+            }
+        } else {
+            code_lang.badge_label()
+        };
+
+        let mut right_actions = div().flex_shrink_0().flex().items_center().gap_1p5();
+
+        if can_toggle_mode {
+            let (pretty_lbl, raw_lbl) = if code_lang.supports_markdown_preview() {
+                (lang.t("Preview", "预览"), lang.t("Source", "源码"))
+            } else {
+                (lang.t("Formatted", "格式化"), lang.t("Raw", "原始"))
+            };
+            right_actions = right_actions.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .p(px(2.0))
+                    .rounded(px(7.0))
+                    .bg(chrome.surface)
+                    .border_1()
+                    .border_color(chrome.border)
+                    .gap(px(2.0))
+                    .child(preview_seg_btn(
+                        pretty_lbl,
+                        pretty_mode,
+                        chrome,
+                        cx.listener(|this, _, _w, cx| {
+                            if let ActiveModal::FilePreview {
+                                ref mut pretty_mode,
+                                ..
+                            } = this.modal
+                            {
+                                *pretty_mode = true;
+                                cx.notify();
+                            }
+                            cx.stop_propagation();
+                        }),
+                    ))
+                    .child(preview_seg_btn(
+                        raw_lbl,
+                        !pretty_mode,
+                        chrome,
+                        cx.listener(|this, _, _w, cx| {
+                            if let ActiveModal::FilePreview {
+                                ref mut pretty_mode,
+                                ..
+                            } = this.modal
+                            {
+                                *pretty_mode = false;
+                                cx.notify();
+                            }
+                            cx.stop_propagation();
+                        }),
+                    )),
+            );
+        }
+
+        right_actions = right_actions
+            .child(preview_action_btn(
+                lang.t("Copy", "复制内容"),
+                false,
+                chrome,
+                cx.listener(move |this, _, _w, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(content_copy.clone()));
+                    let msg = this.t("Content copied", "已复制文件内容");
+                    this.set_toast(msg, false, cx);
+                    cx.stop_propagation();
+                }),
+            ))
+            .child(preview_action_btn(
+                lang.t("Copy Path", "复制路径"),
+                false,
+                chrome,
+                cx.listener(move |this, _, _w, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(path_copy.clone()));
+                    let msg = this.t("Path copied", "已复制路径");
+                    this.set_toast(msg, false, cx);
+                    cx.stop_propagation();
+                }),
+            ))
+            .when(!is_remote_preview, |d| {
+                d.child(preview_action_btn(
+                    platform::file_manager_name(),
+                    false,
+                    chrome,
+                    move |_, _w, cx| {
+                        reveal_in_finder(&path_finder);
+                        cx.stop_propagation();
+                    },
+                ))
+                .child(preview_action_btn(
+                    lang.t("Open ↗", "打开 ↗"),
+                    true,
+                    chrome,
+                    move |_, _w, cx| {
+                        open_path_in_system(&path_open);
+                        cx.stop_propagation();
+                    },
+                ))
+            })
+            .child(
+                div()
+                    .w(px(24.0))
+                    .h(px(24.0))
+                    .rounded(px(6.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_size(px(12.0))
+                    .text_color(chrome.text_muted)
+                    .hover(|s| s.bg(chrome.surface_hover).text_color(chrome.text_primary))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.close_modal(window, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child("✕"),
+            );
+
         div()
-            .w(px(760.0))
+            .w(px(900.0))
             .max_w(max_w)
-            .h(px(580.0))
+            .h(px(660.0))
             .max_h(max_h)
             .p_4()
-            .rounded(px(12.0))
-            .bg(palette::modal_bg())
+            .rounded(px(14.0))
+            .bg(chrome.surface_raised)
             .border_1()
-            .border_color(palette::border_strong())
+            .border_color(chrome.border_strong)
             .shadow_lg()
             .flex()
             .flex_col()
@@ -2909,83 +3125,430 @@ impl BresoWorkspace {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_2()
+                    .gap_3()
+                    .pb_2p5()
+                    .border_b_1()
+                    .border_color(chrome.border)
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .min_w_0()
+                            .flex_1()
+                            .gap_0p5()
                             .child(
                                 div()
-                                    .text_size(px(14.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(palette::text_primary())
-                                    .child(preview.name.clone()),
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .w(px(8.0))
+                                            .h(px(8.0))
+                                            .rounded(px(99.0))
+                                            .bg(ft_color),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(14.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(chrome.text_primary)
+                                            .truncate()
+                                            .child(preview.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px_1p5()
+                                            .py(px(1.5))
+                                            .rounded(px(5.0))
+                                            .bg(chrome.accent_soft)
+                                            .border_1()
+                                            .border_color(chrome.accent_border)
+                                            .text_size(px(9.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(chrome.accent)
+                                            .child(lang_badge),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(px(10.5))
+                                            .text_color(chrome.text_muted)
+                                            .child(format!("{total_lines} lines · {size_label}")),
+                                    ),
                             )
                             .child(
                                 div()
                                     .text_size(px(10.5))
-                                    .text_color(palette::text_muted())
-                                    .overflow_hidden()
+                                    .text_color(chrome.text_muted)
+                                    .truncate()
                                     .child(preview.path.clone()),
                             ),
                     )
+                    .child(right_actions),
+            )
+            .child(body_scroll)
+    }
+
+    fn render_markdown_block(
+        &self,
+        block: MdBlock,
+        base_dir: &str,
+        chrome: ThemeChrome,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match block {
+            MdBlock::Heading { level, spans } => {
+                let (size_px, pt_px, show_rule) = match level {
+                    1 => (20.0, 4.0, true),
+                    2 => (16.5, 10.0, true),
+                    3 => (14.0, 8.0, false),
+                    _ => (13.0, 6.0, false),
+                };
+                let mut h = div()
+                    .pt(px(pt_px))
+                    .pb(if show_rule { px(5.0) } else { px(1.0) })
+                    .when(show_rule, |d| d.border_b_1().border_color(chrome.border))
+                    .child(self.render_md_inline_row(
+                        spans,
+                        size_px,
+                        FontWeight::BOLD,
+                        if level >= 4 {
+                            chrome.accent
+                        } else {
+                            chrome.text_primary
+                        },
+                        base_dir,
+                        chrome,
+                        cx,
+                    ));
+                if level == 1 {
+                    h = h.mb_1();
+                }
+                h.into_any_element()
+            }
+            MdBlock::Paragraph(spans) => div()
+                .child(self.render_md_inline_row(
+                    spans,
+                    13.0,
+                    FontWeight::NORMAL,
+                    chrome.text_secondary,
+                    base_dir,
+                    chrome,
+                    cx,
+                ))
+                .into_any_element(),
+            MdBlock::ListItem {
+                indent,
+                marker,
+                spans,
+            } => {
+                let marker_col = if marker == "☑" {
+                    palette::status_running()
+                } else if marker == "☐" {
+                    chrome.text_muted
+                } else {
+                    chrome.accent
+                };
+                div()
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .pl(px(8.0 + (indent as f32) * 16.0))
                     .child(
                         div()
+                            .flex_shrink_0()
+                            .min_w(px(16.0))
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(marker_col)
+                            .child(marker),
+                    )
+                    .child(div().flex_1().min_w_0().child(self.render_md_inline_row(
+                        spans,
+                        13.0,
+                        FontWeight::NORMAL,
+                        chrome.text_secondary,
+                        base_dir,
+                        chrome,
+                        cx,
+                    )))
+                    .into_any_element()
+            }
+            MdBlock::Blockquote(spans) => div()
+                .my_0p5()
+                .pl_3()
+                .pr_3()
+                .py_2()
+                .rounded_r(px(6.0))
+                .bg(chrome.surface)
+                .border_l_2()
+                .border_color(chrome.accent)
+                .child(self.render_md_inline_row(
+                    spans,
+                    12.5,
+                    FontWeight::NORMAL,
+                    chrome.text_secondary,
+                    base_dir,
+                    chrome,
+                    cx,
+                ))
+                .into_any_element(),
+            MdBlock::HorizontalRule => div()
+                .my_2()
+                .h(px(1.0))
+                .w_full()
+                .bg(chrome.border_strong)
+                .into_any_element(),
+            MdBlock::CodeBlock {
+                lang,
+                lang_label,
+                lines,
+            } => {
+                let code_raw = lines.join("\n");
+                let mut code_body = div()
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.5))
+                    .font_family(self.font_family.clone())
+                    .text_size(px(12.0))
+                    .line_height(px(18.0));
+                for line in lines.iter().take(240) {
+                    let tokens = highlight_code_line(line, lang, chrome.is_light);
+                    let mut row = div().flex().flex_wrap().items_baseline();
+                    for (t, c) in tokens {
+                        row = row.child(div().text_color(c).child(t));
+                    }
+                    code_body = code_body.child(row);
+                }
+                div()
+                    .my_1()
+                    .rounded(px(8.0))
+                    .bg(chrome.surface)
+                    .border_1()
+                    .border_color(chrome.border)
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .px_3()
+                            .py_1()
+                            .bg(chrome.surface_raised)
+                            .border_b_1()
+                            .border_color(chrome.border)
                             .flex()
                             .items_center()
-                            .gap_1p5()
-                            .child(mode_pill(
-                                lang.t("Copy Path", "复制路径"),
-                                false,
-                                cx.listener(move |this, _, _w, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        path_copy.clone(),
-                                    ));
-                                    let msg = this.t("Path copied", "已复制路径");
-                                    this.set_toast(msg, false, cx);
-                                    cx.stop_propagation();
-                                }),
-                            ))
-                            .when(!is_remote_preview, |d| {
-                                d.child(mode_pill(
-                                    platform::file_manager_name(),
-                                    false,
-                                    move |_, _w, cx| {
-                                        reveal_in_finder(&path_finder);
-                                        cx.stop_propagation();
-                                    },
-                                ))
-                                .child(mode_pill(
-                                    lang.t("Open ↗", "打开 ↗"),
-                                    true,
-                                    move |_, _w, cx| {
-                                        open_path_in_system(&path_open);
-                                        cx.stop_propagation();
-                                    },
-                                ))
-                            })
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(chrome.text_muted)
+                                    .child(lang_label),
+                            )
                             .child(
                                 div()
                                     .px_1p5()
-                                    .py_0p5()
+                                    .py(px(1.0))
                                     .rounded(px(4.0))
                                     .cursor_pointer()
-                                    .text_size(px(12.0))
-                                    .text_color(palette::text_muted())
-                                    .hover(|s| s.bg(palette::surface_hover()))
+                                    .text_size(px(10.0))
+                                    .text_color(chrome.text_muted)
+                                    .hover(|s| {
+                                        s.bg(chrome.surface_hover).text_color(chrome.text_primary)
+                                    })
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(|this, _, window, cx| {
-                                            this.close_modal(window, cx);
+                                        cx.listener(move |this, _, _w, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                code_raw.clone(),
+                                            ));
+                                            let msg = this.t("Code copied", "已复制代码块");
+                                            this.set_toast(msg, false, cx);
                                             cx.stop_propagation();
                                         }),
                                     )
-                                    .child("✕"),
+                                    .child(self.t("Copy", "复制")),
                             ),
-                    ),
-            )
-            .child(lines_box)
+                    )
+                    .child(code_body)
+                    .into_any_element()
+            }
+            MdBlock::Table { headers, rows } => {
+                let mut header_row = div()
+                    .flex()
+                    .w_full()
+                    .bg(chrome.surface)
+                    .border_b_1()
+                    .border_color(chrome.border_strong);
+                for cell in headers {
+                    header_row =
+                        header_row.child(div().flex_1().min_w_0().px_2p5().py_1p5().child(
+                            self.render_md_inline_row(
+                                cell,
+                                12.0,
+                                FontWeight::SEMIBOLD,
+                                chrome.text_primary,
+                                base_dir,
+                                chrome,
+                                cx,
+                            ),
+                        ));
+                }
+                let mut table = div()
+                    .my_1()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(chrome.border)
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(header_row);
+
+                for (r_idx, r) in rows.into_iter().enumerate() {
+                    let mut row_div = div()
+                        .flex()
+                        .w_full()
+                        .when(r_idx % 2 == 1, |d| d.bg(chrome.surface))
+                        .border_t_1()
+                        .border_color(chrome.border);
+                    for cell in r {
+                        row_div = row_div.child(div().flex_1().min_w_0().px_2p5().py_1p5().child(
+                            self.render_md_inline_row(
+                                cell,
+                                12.0,
+                                FontWeight::NORMAL,
+                                chrome.text_secondary,
+                                base_dir,
+                                chrome,
+                                cx,
+                            ),
+                        ));
+                    }
+                    table = table.child(row_div);
+                }
+                table.into_any_element()
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_md_inline_row(
+        &self,
+        spans: Vec<MdInline>,
+        font_sz: f32,
+        base_weight: FontWeight,
+        base_color: gpui::Rgba,
+        base_dir: &str,
+        chrome: ThemeChrome,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .items_baseline()
+            .gap_y(px(2.0))
+            .text_size(px(font_sz))
+            .line_height(px((font_sz * 1.55).max(19.0)));
+
+        for span in spans {
+            match span {
+                MdInline::Plain(t) => {
+                    row = row.child(
+                        div()
+                            .font_weight(base_weight)
+                            .text_color(base_color)
+                            .child(t),
+                    );
+                }
+                MdInline::Bold(t) => {
+                    row = row.child(
+                        div()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(chrome.text_primary)
+                            .child(t),
+                    );
+                }
+                MdInline::Italic(t) => {
+                    row = row.child(
+                        div()
+                            .font_weight(base_weight)
+                            .text_color(chrome.text_muted)
+                            .child(t),
+                    );
+                }
+                MdInline::Code(t) => {
+                    let code_bg = if chrome.is_light {
+                        gpui::rgba(0xeef1f6ff)
+                    } else {
+                        gpui::rgba(0xffffff12)
+                    };
+                    row = row.child(
+                        div()
+                            .mx(px(2.0))
+                            .px_1p5()
+                            .py(px(0.5))
+                            .rounded(px(4.0))
+                            .bg(code_bg)
+                            .border_1()
+                            .border_color(chrome.border)
+                            .font_family(self.font_family.clone())
+                            .text_size(px((font_sz - 1.0).max(11.0)))
+                            .text_color(chrome.accent)
+                            .child(t),
+                    );
+                }
+                MdInline::Link { label, url } => {
+                    let url_click = url.clone();
+                    let base_dir_click = base_dir.to_string();
+                    let link_col = if chrome.is_light {
+                        gpui::rgba(0x0369a1ff)
+                    } else {
+                        palette::link_blue()
+                    };
+                    row = row.child(
+                        div()
+                            .cursor_pointer()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(link_col)
+                            .border_b_1()
+                            .border_color(link_col)
+                            .hover(|s| s.opacity(0.82))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _w, cx| {
+                                    if is_safe_http_url(&url_click) {
+                                        open_url_in_browser(&url_click);
+                                    } else if let Some(local) = parse_file_uri(&url_click) {
+                                        this.open_file_preview(&local.to_string_lossy(), cx);
+                                    } else if !url_click.starts_with('#')
+                                        && !base_dir_click.is_empty()
+                                    {
+                                        let target =
+                                            url_click.split('#').next().unwrap_or(&url_click);
+                                        let candidate =
+                                            std::path::Path::new(&base_dir_click).join(target);
+                                        if candidate.exists() {
+                                            this.open_file_preview(
+                                                &candidate.to_string_lossy(),
+                                                cx,
+                                            );
+                                        }
+                                    }
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(label),
+                    );
+                }
+            }
+        }
+        row
     }
 
     fn render_file_diff_modal(
@@ -2996,6 +3559,8 @@ impl BresoWorkspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let lang = self.config.language;
+        let chrome = self.chrome();
+        let code_lang = CodeLanguage::detect(&diff.name, "");
         let is_remote_diff = self
             .active_session_info()
             .is_some_and(|s| s.target.is_ssh());
@@ -3005,40 +3570,93 @@ impl BresoWorkspace {
         let path_finder = diff.abs_path.clone();
         let can_view_full = diff.kind != ChangeKind::Deleted;
 
+        let diff_canvas_bg = if chrome.is_light {
+            gpui::rgba(0xfafbfdff)
+        } else {
+            chrome.app_bg
+        };
+
         let mut lines_box = div()
             .id("file-diff-scroll")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .p_2p5()
-            .rounded(px(8.0))
-            .bg(palette::app_bg())
+            .rounded(px(10.0))
+            .bg(diff_canvas_bg)
             .border_1()
-            .border_color(palette::border())
+            .border_color(chrome.border)
             .flex()
             .flex_col()
             .gap(px(1.0));
 
         for line in &diff.lines {
-            let (row_bg, txt_col) = match line.kind {
-                DiffLineKind::Added => (gpui::rgba(0x22c55e1c), gpui::rgba(0x4ade80ff)),
-                DiffLineKind::Removed => (gpui::rgba(0xef44441e), gpui::rgba(0xf87171ff)),
-                DiffLineKind::Hunk => (gpui::rgba(0x38bdf818), gpui::rgba(0x38bdf8ff)),
-                DiffLineKind::Header => (gpui::rgba(0x00000000), palette::text_muted()),
-                DiffLineKind::Context => (gpui::rgba(0x00000000), palette::text_primary()),
+            let (row_bg, accent_bar, txt_col) = match line.kind {
+                DiffLineKind::Added => (
+                    if chrome.is_light {
+                        gpui::rgba(0x16a34a1a)
+                    } else {
+                        gpui::rgba(0x22c55e1c)
+                    },
+                    Some(gpui::rgba(0x22c55eff)),
+                    if chrome.is_light {
+                        gpui::rgba(0x15803dff)
+                    } else {
+                        gpui::rgba(0x4ade80ff)
+                    },
+                ),
+                DiffLineKind::Removed => (
+                    if chrome.is_light {
+                        gpui::rgba(0xdc26261a)
+                    } else {
+                        gpui::rgba(0xef44441e)
+                    },
+                    Some(gpui::rgba(0xef4444ff)),
+                    if chrome.is_light {
+                        gpui::rgba(0xb91c1cff)
+                    } else {
+                        gpui::rgba(0xf87171ff)
+                    },
+                ),
+                DiffLineKind::Hunk => (
+                    if chrome.is_light {
+                        gpui::rgba(0x0284c714)
+                    } else {
+                        gpui::rgba(0x38bdf818)
+                    },
+                    Some(gpui::rgba(0x38bdf8ff)),
+                    if chrome.is_light {
+                        gpui::rgba(0x0369a1ff)
+                    } else {
+                        gpui::rgba(0x38bdf8ff)
+                    },
+                ),
+                DiffLineKind::Header => (gpui::rgba(0x00000000), None, chrome.text_muted),
+                DiffLineKind::Context => (gpui::rgba(0x00000000), None, chrome.text_primary),
             };
-            lines_box = lines_box.child(
-                div()
-                    .w_full()
-                    .px_2()
-                    .py(px(1.0))
-                    .rounded(px(2.5))
-                    .bg(row_bg)
-                    .font_family(self.font_family.clone())
-                    .text_size(px(12.0))
-                    .text_color(txt_col)
-                    .child(line.text.clone()),
-            );
+            let mut row = div()
+                .w_full()
+                .px_2()
+                .py(px(1.0))
+                .rounded(px(3.0))
+                .bg(row_bg)
+                .when_some(accent_bar, |d, bar_col| {
+                    d.border_l_2().border_color(bar_col)
+                })
+                .font_family(self.font_family.clone())
+                .text_size(px(12.0))
+                .line_height(px(18.0));
+
+            if line.kind == DiffLineKind::Context && code_lang != CodeLanguage::Plain {
+                let mut inner = div().flex().flex_wrap().items_baseline();
+                for (tok, col) in highlight_code_line(&line.text, code_lang, chrome.is_light) {
+                    inner = inner.child(div().text_color(col).child(tok));
+                }
+                row = row.child(inner);
+            } else {
+                row = row.text_color(txt_col).child(line.text.clone());
+            }
+            lines_box = lines_box.child(row);
         }
 
         if diff.truncated {
@@ -3056,15 +3674,15 @@ impl BresoWorkspace {
         }
 
         div()
-            .w(px(800.0))
+            .w(px(900.0))
             .max_w(max_w)
-            .h(px(600.0))
+            .h(px(660.0))
             .max_h(max_h)
             .p_4()
-            .rounded(px(12.0))
-            .bg(palette::modal_bg())
+            .rounded(px(14.0))
+            .bg(chrome.surface_raised)
             .border_1()
-            .border_color(palette::border_strong())
+            .border_color(chrome.border_strong)
             .shadow_lg()
             .flex()
             .flex_col()
@@ -3076,6 +3694,9 @@ impl BresoWorkspace {
                     .items_center()
                     .justify_between()
                     .gap_2()
+                    .pb_2p5()
+                    .border_b_1()
+                    .border_color(chrome.border)
                     .child(
                         div()
                             .flex()
@@ -3088,10 +3709,23 @@ impl BresoWorkspace {
                                     .gap_2()
                                     .child(
                                         div()
-                                            .text_size(px(14.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(palette::text_primary())
+                                            .text_size(px(14.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(chrome.text_primary)
                                             .child(diff.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py(px(1.5))
+                                            .rounded(px(5.0))
+                                            .bg(chrome.surface)
+                                            .border_1()
+                                            .border_color(chrome.border)
+                                            .text_size(px(9.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(chrome.text_muted)
+                                            .child(code_lang.badge_label()),
                                     )
                                     .when(diff.additions > 0, |d| {
                                         d.child(
@@ -3102,7 +3736,7 @@ impl BresoWorkspace {
                                                 .bg(gpui::rgba(0x22c55e24))
                                                 .text_size(px(10.5))
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(gpui::rgba(0x4ade80ff))
+                                                .text_color(gpui::rgba(0x22c55eff))
                                                 .child(format!("+{}", diff.additions)),
                                         )
                                     })
@@ -3115,7 +3749,7 @@ impl BresoWorkspace {
                                                 .bg(gpui::rgba(0xef444424))
                                                 .text_size(px(10.5))
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(gpui::rgba(0xf87171ff))
+                                                .text_color(gpui::rgba(0xef4444ff))
                                                 .child(format!("-{}", diff.deletions)),
                                         )
                                     }),
@@ -3123,7 +3757,7 @@ impl BresoWorkspace {
                             .child(
                                 div()
                                     .text_size(px(10.5))
-                                    .text_color(palette::text_muted())
+                                    .text_color(chrome.text_muted)
                                     .truncate()
                                     .child(diff.rel_path.clone()),
                             ),
@@ -3135,18 +3769,20 @@ impl BresoWorkspace {
                             .items_center()
                             .gap_1p5()
                             .when(can_view_full, |d| {
-                                d.child(mode_pill(
+                                d.child(preview_action_btn(
                                     lang.t("Full File", "查看全文"),
                                     false,
+                                    chrome,
                                     cx.listener(move |this, _, _w, cx| {
                                         this.open_file_preview(&path_full, cx);
                                         cx.stop_propagation();
                                     }),
                                 ))
                             })
-                            .child(mode_pill(
+                            .child(preview_action_btn(
                                 lang.t("Copy Path", "复制路径"),
                                 false,
+                                chrome,
                                 cx.listener(move |this, _, _w, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(
                                         path_copy.clone(),
@@ -3157,17 +3793,19 @@ impl BresoWorkspace {
                                 }),
                             ))
                             .when(can_view_full && !is_remote_diff, |d| {
-                                d.child(mode_pill(
+                                d.child(preview_action_btn(
                                     platform::file_manager_name(),
                                     false,
+                                    chrome,
                                     move |_, _w, cx| {
                                         reveal_in_finder(&path_finder);
                                         cx.stop_propagation();
                                     },
                                 ))
-                                .child(mode_pill(
+                                .child(preview_action_btn(
                                     lang.t("Open ↗", "打开 ↗"),
                                     true,
+                                    chrome,
                                     move |_, _w, cx| {
                                         open_path_in_system(&path_open);
                                         cx.stop_propagation();
@@ -3176,13 +3814,18 @@ impl BresoWorkspace {
                             })
                             .child(
                                 div()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded(px(4.0))
+                                    .w(px(24.0))
+                                    .h(px(24.0))
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .cursor_pointer()
                                     .text_size(px(12.0))
-                                    .text_color(palette::text_muted())
-                                    .hover(|s| s.bg(palette::surface_hover()))
+                                    .text_color(chrome.text_muted)
+                                    .hover(|s| {
+                                        s.bg(chrome.surface_hover).text_color(chrome.text_primary)
+                                    })
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, window, cx| {
@@ -3196,6 +3839,98 @@ impl BresoWorkspace {
             )
             .child(lines_box)
     }
+}
+
+fn format_bytes_short(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", (bytes as f64) / 1024.0)
+    } else {
+        format!("{:.1} MB", (bytes as f64) / (1024.0 * 1024.0))
+    }
+}
+
+pub(crate) fn preview_seg_btn(
+    label: &'static str,
+    active: bool,
+    chrome: ThemeChrome,
+    on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .px_2()
+        .py(px(3.0))
+        .rounded(px(5.0))
+        .cursor_pointer()
+        .text_size(px(11.0))
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .bg(if active {
+            chrome.accent
+        } else {
+            gpui::rgba(0x00000000)
+        })
+        .text_color(if active {
+            chrome.accent_fg
+        } else {
+            chrome.text_secondary
+        })
+        .hover(move |s| {
+            if active {
+                s
+            } else {
+                s.bg(chrome.surface_hover).text_color(chrome.text_primary)
+            }
+        })
+        .on_mouse_down(MouseButton::Left, on_click)
+        .child(label)
+}
+
+pub(crate) fn preview_action_btn(
+    label: &'static str,
+    primary: bool,
+    chrome: ThemeChrome,
+    on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .px_2()
+        .py(px(4.0))
+        .rounded(px(6.0))
+        .cursor_pointer()
+        .text_size(px(11.0))
+        .font_weight(if primary {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .bg(if primary {
+            chrome.accent
+        } else {
+            chrome.surface
+        })
+        .border_1()
+        .border_color(if primary {
+            chrome.accent
+        } else {
+            chrome.border
+        })
+        .text_color(if primary {
+            chrome.accent_fg
+        } else {
+            chrome.text_secondary
+        })
+        .hover(move |s| {
+            if primary {
+                s.opacity(0.9)
+            } else {
+                s.bg(chrome.surface_hover).text_color(chrome.text_primary)
+            }
+        })
+        .on_mouse_down(MouseButton::Left, on_click)
+        .child(label)
 }
 
 fn mode_pill_owned(

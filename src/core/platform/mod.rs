@@ -153,6 +153,24 @@ pub fn detect_foreground_agent(
     imp::detect_foreground_agent(master, shell_pid, known_agents)
 }
 
+/// Percent-encodes spaces and non-ASCII characters (e.g. CJK wiki/doc URLs) so macOS `/usr/bin/open`,
+/// Linux `xdg-open`, and Windows `ShellExecuteW` never reject valid internationalized URLs.
+pub fn encode_url_for_os_open(url: &str) -> String {
+    let trimmed = url.trim();
+    let mut out = String::with_capacity(trimmed.len() + 16);
+    for ch in trimmed.chars() {
+        if ch.is_ascii() && !ch.is_ascii_control() && ch != ' ' {
+            out.push(ch);
+        } else {
+            let mut buf = [0u8; 4];
+            for b in ch.encode_utf8(&mut buf).as_bytes() {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+    }
+    out
+}
+
 /// Open an `http://` or `https://` URL safely in the user's default browser (never via `cmd /C start`).
 pub fn open_url_in_browser(url: &str) {
     imp::open_url_in_browser(url);
@@ -449,5 +467,17 @@ mod tests {
         assert_eq!(windows_path_to_wsl(r"\\?\D:\work\repo"), "/mnt/d/work/repo");
         assert_eq!(short_path_tail(r"C:\Users\Alice\Code\breso"), "Code/breso");
         assert_eq!(short_path_tail("/Users/heyu/Code/breso"), "Code/breso");
+    }
+
+    #[test]
+    fn encodes_spaces_and_cjk_urls_for_os_open() {
+        assert_eq!(
+            encode_url_for_os_open("https://example.com/docs/设计 方案?q=中文#节"),
+            "https://example.com/docs/%E8%AE%BE%E8%AE%A1%20%E6%96%B9%E6%A1%88?q=%E4%B8%AD%E6%96%87#%E8%8A%82"
+        );
+        assert_eq!(
+            encode_url_for_os_open("https://github.com/fulcrel/breso?a=1&b=2#readme"),
+            "https://github.com/fulcrel/breso?a=1&b=2#readme"
+        );
     }
 }

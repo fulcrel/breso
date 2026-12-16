@@ -178,6 +178,7 @@ pub fn probe_system_proxy() -> SystemProxyInfo {
     platform::probe_system_proxy()
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn parse_scutil_proxy(text: &str) -> SystemProxyInfo {
     let mut kv: HashMap<String, String> = HashMap::new();
     let mut exceptions: Vec<String> = Vec::new();

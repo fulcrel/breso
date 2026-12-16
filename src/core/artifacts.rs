@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const MAX_CAPTURED_LINKS: usize = 200;
 const MAX_CAPTURED_FILES: usize = 150;
 const MAX_GIT_CHANGES: usize = 200;
-const MAX_PREVIEW_BYTES: usize = 64 * 1024;
+const MAX_PREVIEW_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinkCategory {
@@ -214,25 +214,30 @@ impl SessionArtifactTracker {
         let mut changed = false;
         let cwd_path = Path::new(cwd);
 
-        for raw_token in text.split_whitespace() {
-            let token = clean_token_edges(raw_token);
-            if token.len() < 4 {
-                continue;
-            }
-
-            if is_safe_http_url(token) {
-                if self.record_link(token) {
+        // 1) Scheme-based extraction catches URLs & file:// URIs embedded in Markdown `[label](url)`,
+        //    CJK sentences (`链接：https://...，请看`), `key=https://...`, and TUI box borders (`│url│`).
+        for (_s, _e, url) in extract_urls_from_text(text) {
+            if is_safe_http_url(&url) {
+                if self.record_link(&url) {
                     changed = true;
                 }
-                continue;
-            }
-
-            if token.starts_with("file://") {
-                if let Some(local_path) = parse_file_uri(token) {
+            } else if url.starts_with("file://") || url.starts_with("FILE://") {
+                if let Some(local_path) = parse_file_uri(&url) {
                     if self.record_verified_file(&local_path, cwd, true) {
                         changed = true;
                     }
                 }
+            }
+        }
+
+        // 2) Token scan for bare local file paths (relative or absolute, with optional :line:col)
+        for raw_token in text.split_whitespace() {
+            let token = clean_token_edges(raw_token);
+            if token.len() < 4
+                || is_safe_http_url(token)
+                || token.starts_with("file://")
+                || token.starts_with("FILE://")
+            {
                 continue;
             }
 
@@ -518,15 +523,105 @@ pub fn is_safe_http_url(raw: &str) -> bool {
 pub fn clean_url_edges(raw: &str) -> String {
     let mut s = raw
         .trim()
-        .trim_start_matches(['(', '[', '{', '<', '"', '\'', '`'])
-        .trim_end_matches([
-            ')', ']', '}', '>', '.', ',', ';', ':', '!', '?', '"', '\'', '`',
+        .trim_start_matches([
+            '(', '[', '{', '<', '"', '\'', '`', '（', '【', '《', '「', '『',
         ])
         .to_string();
-    while s.ends_with(')') && s.matches('(').count() < s.matches(')').count() {
-        s.pop();
+    while let Some(last) = s.chars().last() {
+        let should_strip = match last {
+            '.' | ',' | ';' | ':' | '!' | '?' | '"' | '\'' | '`' | '>' | '，' | '。' | '；'
+            | '：' | '！' | '？' | '、' | '）' | '】' | '》' | '」' | '』' => true,
+            ')' => s.matches(')').count() > s.matches('(').count(),
+            ']' => s.matches(']').count() > s.matches('[').count(),
+            '}' => s.matches('}').count() > s.matches('{').count(),
+            _ => false,
+        };
+        if should_strip {
+            s.pop();
+        } else {
+            break;
+        }
     }
     s
+}
+
+/// Returns `true` for characters that can legitimately appear inside an unquoted URL/URI body.
+/// Stops at whitespace, quotes, angle brackets, CJK full-width punctuation, and TUI box-drawing borders.
+pub fn is_url_body_char(c: char) -> bool {
+    if c.is_whitespace() || c.is_control() {
+        return false;
+    }
+    if matches!(
+        c,
+        '"' | '\''
+            | '<'
+            | '>'
+            | '`'
+            | '，'
+            | '。'
+            | '；'
+            | '：'
+            | '！'
+            | '？'
+            | '、'
+            | '（'
+            | '）'
+            | '【'
+            | '】'
+            | '《'
+            | '》'
+            | '「'
+            | '」'
+            | '『'
+            | '』'
+            | '“'
+            | '”'
+            | '‘'
+            | '’'
+    ) {
+        return false;
+    }
+    // Stop at Unicode box-drawing (`U+2500..=U+257F`) and block elements (`U+2580..=U+259F`) used by TUI panels
+    let code = c as u32;
+    !(0x2500..=0x259F).contains(&code)
+}
+
+/// Extract all `https://`, `http://`, and `file://` spans (`(byte_start, byte_end, cleaned_url)`)
+/// from arbitrary text — including Markdown `[label](url)`, CJK prose, `key=url`, and TUI box frames.
+pub fn extract_urls_from_text(text: &str) -> Vec<(usize, usize, String)> {
+    let mut results = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let rest = &text[i..];
+        let scheme_len = if rest.starts_with("https://") {
+            8
+        } else if rest.starts_with("http://") || rest.starts_with("file://") {
+            7
+        } else {
+            // Advance by one UTF-8 character
+            let ch_len = rest.chars().next().map_or(1, char::len_utf8);
+            i += ch_len;
+            continue;
+        };
+
+        let mut end = i + scheme_len;
+        for (rel_idx, ch) in text[i + scheme_len..].char_indices() {
+            if !is_url_body_char(ch) {
+                break;
+            }
+            end = i + scheme_len + rel_idx + ch.len_utf8();
+        }
+
+        let raw_slice = &text[i..end];
+        let cleaned = clean_url_edges(raw_slice);
+        let clean_end = i + cleaned.len();
+        if cleaned.len() > scheme_len + 2 {
+            results.push((i, clean_end, cleaned));
+        }
+        i = end.max(i + scheme_len);
+    }
+    results
 }
 
 fn clean_token_edges(raw: &str) -> &str {
@@ -1353,5 +1448,26 @@ mod tests {
         assert_eq!(snap.links[0].url, "https://github.com/fulcrel/breso/pull/9");
         tracker.clear_links();
         assert!(tracker.snapshot().links.is_empty());
+    }
+
+    #[test]
+    fn extracts_embedded_markdown_cjk_and_tui_urls() {
+        let mut tracker = SessionArtifactTracker::default();
+        tracker.ingest(
+            "请看[文档](https://github.com/fulcrel/breso/issues/1)，以及│https://iam.piaoquantv.com/docs?q=1│和(https://en.wikipedia.org/wiki/Rust_(programming_language)).\n"
+                .as_bytes(),
+            "/tmp",
+        );
+        let urls: Vec<String> = tracker
+            .snapshot()
+            .links
+            .into_iter()
+            .map(|l| l.url)
+            .collect();
+        assert!(urls.contains(&"https://github.com/fulcrel/breso/issues/1".to_string()));
+        assert!(urls.contains(&"https://iam.piaoquantv.com/docs?q=1".to_string()));
+        assert!(
+            urls.contains(&"https://en.wikipedia.org/wiki/Rust_(programming_language)".to_string())
+        );
     }
 }

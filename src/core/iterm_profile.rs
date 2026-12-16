@@ -1,5 +1,6 @@
 use alacritty_terminal::vte::ansi::Rgb;
 use serde_json::Value;
+#[cfg(target_os = "macos")]
 use std::process::Command;
 
 /// Visual-only subset of macOS iTerm2's default Bookmark profile.
@@ -46,6 +47,7 @@ pub fn load_iterm2_default_visual_profile() -> Option<ItermVisualProfile> {
     None
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn parse_iterm2_plist_json(json_str: &str) -> Option<ItermVisualProfile> {
     let root: Value = serde_json::from_str(json_str).ok()?;
     let default_guid = root.get("Default Bookmark Guid").and_then(Value::as_str);
@@ -114,6 +116,7 @@ pub fn parse_iterm2_plist_json(json_str: &str) -> Option<ItermVisualProfile> {
 }
 
 /// Parses iTerm2's `"Normal Font"` string (e.g. `"Monaco 12"`, `"MesloLGS-NF-Regular 13"`, `"JetBrainsMonoNF-Regular 13.5"`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn parse_iterm_font_spec(spec: &str) -> Option<(String, f32)> {
     let trimmed = spec.trim();
     let (raw_name, size_str) = trimmed.rsplit_once(' ')?;
@@ -125,6 +128,7 @@ pub fn parse_iterm_font_spec(spec: &str) -> Option<(String, f32)> {
     Some((family, size))
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn normalize_postscript_font_family(raw: &str) -> String {
     let cleaned = raw
         .strip_suffix("-Regular")
@@ -142,6 +146,7 @@ fn normalize_postscript_font_family(raw: &str) -> String {
     }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn parse_iterm_rgb(val: Option<&Value>) -> Option<Rgb> {
     let obj = val?.as_object()?;
     let r = obj.get("Red Component")?.as_f64()?;

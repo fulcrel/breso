@@ -23,6 +23,7 @@ pub enum IconKind {
     BentoGrid,
     Inbox,
     Plus,
+    Smartphone,
 }
 
 /// Renders a razor-sharp 16x16 Retina vector stroke icon directly on the GPU via GPUI PathBuilder.
@@ -306,6 +307,16 @@ pub fn icon(kind: IconKind, size_px: f32, color: Rgba) -> impl IntoElement {
                     pb.line_to(p(8.0, 12.8));
                     pb.move_to(p(3.2, 8.0));
                     pb.line_to(p(12.8, 8.0));
+                }
+                IconKind::Smartphone => {
+                    // Crisp smartphone bezel + bottom home indicator bar
+                    pb.move_to(p(4.6, 2.2));
+                    pb.line_to(p(11.4, 2.2));
+                    pb.line_to(p(11.4, 13.8));
+                    pb.line_to(p(4.6, 13.8));
+                    pb.line_to(p(4.6, 2.2));
+                    pb.move_to(p(6.8, 11.8));
+                    pb.line_to(p(9.2, 11.8));
                 }
             }
 
