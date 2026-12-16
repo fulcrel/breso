@@ -8,6 +8,7 @@ pub mod git_worktree;
 pub mod hook_server;
 pub mod ipc_server;
 pub mod iterm_profile;
+pub mod local_preview;
 pub mod models;
 pub mod notifications;
 pub mod platform;

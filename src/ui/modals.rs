@@ -2,6 +2,7 @@ use crate::artifacts::{
     is_safe_http_url, open_path_in_system, open_url_in_browser, parse_file_uri, reveal_in_finder,
     ChangeKind, DiffLineKind, FileDiffPreview, FilePreview,
 };
+use crate::local_preview::{is_browser_previewable_path, open_local_html_preview};
 use crate::models::{
     AgentHookKind, AppSkin, ExternalTerminalKind, LaunchMode, ProxyMode, SessionStatus, UiLanguage,
 };
@@ -3045,6 +3046,9 @@ impl BresoWorkspace {
             );
         }
 
+        let can_browser_preview = !is_remote_preview && is_browser_previewable_path(&preview.path);
+        let path_browser_preview = preview.path.clone();
+
         right_actions = right_actions
             .child(preview_action_btn(
                 lang.t("Copy", "复制内容"),
@@ -3078,9 +3082,33 @@ impl BresoWorkspace {
                         cx.stop_propagation();
                     },
                 ))
+                .when(can_browser_preview, |d2| {
+                    let p_prev = path_browser_preview.clone();
+                    d2.child(preview_action_btn(
+                        lang.t("Preview in Browser ↗", "浏览器预览 ↗"),
+                        true,
+                        chrome,
+                        cx.listener(move |this, _, _w, cx| {
+                            match open_local_html_preview(std::path::Path::new(&p_prev)) {
+                                Ok(url) => {
+                                    let msg = if this.config.language.is_zh() {
+                                        format!("已在浏览器打开本地静态预览：{url}")
+                                    } else {
+                                        format!("Opened live local preview: {url}")
+                                    };
+                                    this.set_toast(msg, false, cx);
+                                }
+                                Err(e) => {
+                                    this.set_toast(e, true, cx);
+                                }
+                            }
+                            cx.stop_propagation();
+                        }),
+                    ))
+                })
                 .child(preview_action_btn(
                     lang.t("Open ↗", "打开 ↗"),
-                    true,
+                    !can_browser_preview,
                     chrome,
                     move |_, _w, cx| {
                         open_path_in_system(&path_open);

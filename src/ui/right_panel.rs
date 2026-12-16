@@ -1,6 +1,6 @@
 use crate::artifacts::{
-    open_path_in_system, open_url_in_browser, reveal_in_finder, CapturedFile, CapturedLink,
-    ChangeKind, GitFileChange, LinkCategory, SessionArtifactsSnapshot,
+    is_local_dev_server_host, open_path_in_system, open_url_in_browser, reveal_in_finder,
+    CapturedFile, CapturedLink, ChangeKind, GitFileChange, LinkCategory, SessionArtifactsSnapshot,
 };
 use crate::git_ops;
 use crate::platform;
@@ -2131,10 +2131,62 @@ impl BresoWorkspace {
             col = col.child(div().my_0p5().h(px(1.0)).w_full().bg(chrome.border));
         }
 
-        let remaining: Vec<CapturedLink> = links
+        let unpinned: Vec<CapturedLink> = links
             .into_iter()
             .filter(|l| !self.pinned_links.contains(&l.url))
             .collect();
+        if unpinned.is_empty() {
+            return col;
+        }
+
+        // 2) Live Local Dev Servers (`localhost:*`, `127.0.0.1:*`, `0.0.0.0:*`, `*.local`) pinned prominently at top
+        let (dev_servers, remaining): (Vec<CapturedLink>, Vec<CapturedLink>) = unpinned
+            .into_iter()
+            .partition(|l| is_local_dev_server_host(&l.host));
+        if !dev_servers.is_empty() {
+            col = col.child(
+                div()
+                    .px_1p5()
+                    .py(px(2.5))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .w(px(6.0))
+                                    .h(px(6.0))
+                                    .rounded_full()
+                                    .bg(palette::status_running()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette::status_running())
+                                    .child(lang.t("Dev Server", "本地开发服务")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(palette::text_muted())
+                            .child(format!("{}", dev_servers.len())),
+                    ),
+            );
+            let mut dev_list = div().flex().flex_col().gap(px(2.0));
+            for link in &dev_servers {
+                dev_list = dev_list.child(self.render_link_card(link, false, chrome, cx));
+            }
+            col = col.child(dev_list);
+            if !remaining.is_empty() {
+                col = col.child(div().my_0p5().h(px(1.0)).w_full().bg(chrome.border));
+            }
+        }
         if remaining.is_empty() {
             return col;
         }

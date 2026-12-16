@@ -425,23 +425,47 @@ pub fn is_noise_url(host: &str, url: &str) -> bool {
         || h == "www.apple.com" && u.contains("/dtds/")
 }
 
+fn host_without_port(host: &str) -> String {
+    let trimmed = host.trim().to_ascii_lowercase();
+    if let Some(bracketed) = trimmed.strip_prefix('[') {
+        if let Some((ip, _)) = bracketed.split_once(']') {
+            return ip.to_string();
+        }
+    }
+    if let Some((h, port)) = trimmed.rsplit_once(':') {
+        if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) {
+            return h.to_string();
+        }
+    }
+    trimmed
+}
+
+/// Returns true for local development server hosts (`localhost:3000`, `127.0.0.1:5173`, `0.0.0.0:8080`, `[::1]:3000`, `*.local`).
+pub fn is_local_dev_server_host(host: &str) -> bool {
+    let h = host_without_port(host);
+    h == "localhost"
+        || h == "127.0.0.1"
+        || h == "0.0.0.0"
+        || h == "::1"
+        || h.ends_with(".localhost")
+        || h.ends_with(".local")
+}
+
 /// Classifies URLs into high-signal Deliverable/Output links (docs, PR/MR, local/preview apps)
 /// vs general reference citations.
 pub fn classify_link(url: &str, host: &str) -> LinkCategory {
-    let h = host.to_ascii_lowercase();
+    let h = host_without_port(host);
     let u = url.to_ascii_lowercase();
 
     // Local dev servers / preview deployments
-    if h == "localhost"
-        || h == "127.0.0.1"
-        || h == "0.0.0.0"
-        || h.ends_with(".local")
+    if is_local_dev_server_host(&h)
         || h.ends_with(".vercel.app")
         || h.ends_with(".netlify.app")
         || h.ends_with(".pages.dev")
         || h.ends_with(".aiforce.cloud")
         || h.ends_with(".ngrok.io")
         || h.ends_with(".ngrok-free.app")
+        || h.ends_with(".trycloudflare.com")
     {
         return LinkCategory::Output;
     }
@@ -1468,6 +1492,24 @@ mod tests {
         assert!(urls.contains(&"https://iam.piaoquantv.com/docs?q=1".to_string()));
         assert!(
             urls.contains(&"https://en.wikipedia.org/wiki/Rust_(programming_language)".to_string())
+        );
+    }
+
+    #[test]
+    fn detects_and_classifies_local_dev_server_hosts_with_ports() {
+        assert!(is_local_dev_server_host("localhost:3000"));
+        assert!(is_local_dev_server_host("127.0.0.1:5173"));
+        assert!(is_local_dev_server_host("0.0.0.0:8080"));
+        assert!(is_local_dev_server_host("[::1]:3000"));
+        assert!(is_local_dev_server_host("app.local:8443"));
+        assert!(!is_local_dev_server_host("docs.rs"));
+        assert_eq!(
+            classify_link("http://localhost:3000/dashboard", "localhost:3000"),
+            LinkCategory::Output
+        );
+        assert_eq!(
+            classify_link("http://127.0.0.1:5173", "127.0.0.1:5173"),
+            LinkCategory::Output
         );
     }
 }
