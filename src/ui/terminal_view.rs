@@ -603,7 +603,7 @@ impl TerminalView {
             }
         }
 
-        let mut logical_chars: Vec<(i32, usize, char)> = Vec::new();
+        let mut logical_chars: Vec<(i32, usize, usize, char)> = Vec::new();
         let mut target_idx: Option<usize> = None;
         for li in first_line..=last_line {
             let r = &grid[Line(li)];
@@ -618,12 +618,17 @@ impl TerminalView {
                 if li == line_i && c == col {
                     target_idx = Some(logical_chars.len());
                 }
-                logical_chars.push((li, c, cell.c));
+                let c_end = if cell.flags.contains(Flags::WIDE_CHAR) && c + 1 < cols {
+                    c + 1
+                } else {
+                    c
+                };
+                logical_chars.push((li, c, c_end, cell.c));
             }
         }
 
         let idx = target_idx?;
-        let chars_only: Vec<char> = logical_chars.iter().map(|(_, _, ch)| *ch).collect();
+        let chars_only: Vec<char> = logical_chars.iter().map(|(_, _, _, ch)| *ch).collect();
         let known_files: Vec<String> = sess
             .artifacts_snapshot()
             .mentioned_files
@@ -632,25 +637,33 @@ impl TerminalView {
             .collect();
 
         // 3) Check plain-text URLs (`https://`, `http://`, `file://`, `www.`, `localhost:port`)
-        //    first, then local file paths (quoted, git a/b/, relative, parent monorepo, bare filename)
-        let (target, start_idx, end_idx) =
-            if let Some((url, s, e)) = extract_url_span_at_index(&chars_only, idx) {
-                let t = parse_osc8_or_uri_target(&url, &cwd)?;
-                (t, s, e)
-            } else {
-                extract_local_file_span_at_index(&chars_only, idx, &cwd, &known_files)?
-            };
+        //    first, then local file paths (quoted, git a/b/, relative, spaced unquoted, monorepo, bare filename)
+        let url_match = extract_url_span_at_index(&chars_only, idx).and_then(|(url, s, e)| {
+            let t = parse_osc8_or_uri_target(&url, &cwd)?;
+            // If a plain-text `file://` URI broke at a space (e.g. `file:///Users/.../Nutstore Files/...`),
+            // only accept it if the resolved path exists; otherwise let the spaced-path detector handle it.
+            if let HoveredLinkTarget::LocalFile { ref path, .. } = t {
+                if !std::path::Path::new(path).exists() {
+                    return None;
+                }
+            }
+            Some((t, s, e))
+        });
+        let (target, start_idx, end_idx) = match url_match {
+            Some(m) => m,
+            None => extract_local_file_span_at_index(&chars_only, idx, &cwd, &known_files)?,
+        };
 
         // Group matched indices back into per-line (line_i, start_col, end_col) spans
         let mut spans: Vec<(i32, usize, usize)> = Vec::new();
-        for &(li, c, _) in &logical_chars[start_idx..=end_idx] {
+        for &(li, c, c_end, _) in &logical_chars[start_idx..=end_idx] {
             if let Some(last) = spans.last_mut() {
                 if last.0 == li {
-                    last.2 = c;
+                    last.2 = c_end;
                     continue;
                 }
             }
-            spans.push((li, c, c));
+            spans.push((li, c, c_end));
         }
 
         Some(HoveredUrl { target, spans })
@@ -3096,6 +3109,9 @@ pub fn extract_local_file_span_at_index(
     }
 
     if !is_path_body_char(row_chars[idx]) {
+        if row_chars[idx] == ' ' {
+            return extract_unquoted_spaced_path_at_index(row_chars, idx, cwd, known_files);
+        }
         return None;
     }
     let mut start = idx;
@@ -3110,12 +3126,18 @@ pub fn extract_local_file_span_at_index(
         end -= 1;
     }
     if start > end {
-        return None;
+        return extract_unquoted_spaced_path_at_index(row_chars, idx, cwd, known_files);
     }
 
     let raw: String = row_chars[start..=end].iter().collect();
-    if raw.len() < 3 || raw.contains("://") {
+    if raw.contains("://") {
+        if raw.starts_with("file://") || raw.starts_with("FILE://") {
+            return extract_unquoted_spaced_path_at_index(row_chars, idx, cwd, known_files);
+        }
         return None;
+    }
+    if raw.len() < 3 {
+        return extract_unquoted_spaced_path_at_index(row_chars, idx, cwd, known_files);
     }
 
     // Handle `key=path` (e.g. `--file=src/main.rs`)
@@ -3144,23 +3166,196 @@ pub fn extract_local_file_span_at_index(
             && path_str
                 .rsplit_once('.')
                 .is_some_and(|(stem, ext)| !stem.is_empty() && (1..=10).contains(&ext.len())));
-    if !looks_like_path {
+    if looks_like_path {
+        if let Some(resolved) = try_resolve_existing_path(path_str, cwd, known_files) {
+            let canon = platform::canonicalize_clean(&resolved).unwrap_or(resolved);
+            let abs = canon.to_string_lossy().to_string();
+            let display = make_short_display_path(&canon, cwd);
+            return Some((
+                HoveredLinkTarget::LocalFile {
+                    path: abs,
+                    display,
+                    line: line_num,
+                },
+                adj_start,
+                end,
+            ));
+        }
+    }
+
+    // Fallback: unquoted paths containing spaces (e.g. `/Users/heyu/Nutstore Files/Obsidian/个人/12周身心调整计划.md`)
+    extract_unquoted_spaced_path_at_index(row_chars, idx, cwd, known_files)
+}
+
+fn is_soft_path_span_char(c: char) -> bool {
+    c == ' ' || is_path_body_char(c)
+}
+
+/// Detects unquoted local paths containing spaces (such as `/Users/heyu/Nutstore Files/Obsidian/个人/计划.md`),
+/// even when preceded/followed by CJK or English prose and even when hovering directly on a space inside the path.
+fn extract_unquoted_spaced_path_at_index(
+    row_chars: &[char],
+    idx: usize,
+    cwd: &str,
+    known_files: &[String],
+) -> Option<(HoveredLinkTarget, usize, usize)> {
+    if idx >= row_chars.len() || !is_soft_path_span_char(row_chars[idx]) {
         return None;
     }
 
-    let resolved = try_resolve_existing_path(path_str, cwd, known_files)?;
-    let canon = platform::canonicalize_clean(&resolved).unwrap_or(resolved);
-    let abs = canon.to_string_lossy().to_string();
-    let display = make_short_display_path(&canon, cwd);
-    Some((
-        HoveredLinkTarget::LocalFile {
-            path: abs,
-            display,
-            line: line_num,
-        },
-        adj_start,
-        end,
-    ))
+    let mut seg_start = idx;
+    while seg_start > 0 && idx - seg_start < 260 && is_soft_path_span_char(row_chars[seg_start - 1])
+    {
+        seg_start -= 1;
+    }
+    let mut seg_end = idx;
+    while seg_end + 1 < row_chars.len()
+        && seg_end - idx < 260
+        && is_soft_path_span_char(row_chars[seg_end + 1])
+    {
+        seg_end += 1;
+    }
+    while seg_start <= seg_end && row_chars[seg_start] == ' ' {
+        seg_start += 1;
+    }
+    while seg_end > seg_start && row_chars[seg_end] == ' ' {
+        seg_end -= 1;
+    }
+    if seg_start > seg_end || idx < seg_start || idx > seg_end {
+        return None;
+    }
+
+    // Collect plausible path start positions <= idx (prioritize absolute `/`, `~/`, `./`, `../`, Windows `C:\`)
+    let mut starts: Vec<usize> = Vec::new();
+    for pos in seg_start..=idx {
+        let ch = row_chars[pos];
+        let prev_is_boundary = pos == seg_start
+            || row_chars[pos - 1] == ' '
+            || matches!(row_chars[pos - 1], '=' | ':')
+            || (!row_chars[pos - 1].is_ascii()
+                && (ch == '/'
+                    || (ch.is_ascii_alphabetic()
+                        && pos + 2 <= seg_end
+                        && row_chars[pos + 1] == ':'
+                        && matches!(row_chars[pos + 2], '\\' | '/'))));
+        if !prev_is_boundary {
+            continue;
+        }
+        let is_abs_or_rel_prefix = ch == '/'
+            || (ch == 'f'
+                && pos + 7 <= seg_end
+                && row_chars[pos..pos + 7] == ['f', 'i', 'l', 'e', ':', '/', '/'])
+            || (ch == '~' && pos < seg_end && row_chars[pos + 1] == '/')
+            || (ch == '.'
+                && pos < seg_end
+                && (row_chars[pos + 1] == '/'
+                    || (row_chars[pos + 1] == '.'
+                        && pos + 2 <= seg_end
+                        && row_chars[pos + 2] == '/')))
+            || (ch.is_ascii_alphabetic()
+                && pos + 2 <= seg_end
+                && row_chars[pos + 1] == ':'
+                && matches!(row_chars[pos + 2], '\\' | '/'));
+        if is_abs_or_rel_prefix {
+            starts.push(pos);
+        }
+    }
+    // Also allow relative paths with spaces starting at word boundaries if the segment contains `/`
+    if row_chars[seg_start..=seg_end].contains(&'/') {
+        let mut word_starts = Vec::new();
+        for pos in seg_start..=idx {
+            if (pos == seg_start || row_chars[pos - 1] == ' ')
+                && !starts.contains(&pos)
+                && row_chars[pos] != ' '
+            {
+                word_starts.push(pos);
+            }
+        }
+        for pos in word_starts.into_iter().take(4) {
+            starts.push(pos);
+        }
+    }
+    starts.truncate(8);
+
+    // Collect candidate end indices >= idx moving rightward from idx (so long trailing prose
+    // after the path cannot crowd out the real path end), then reverse so longest existing path wins.
+    let mut ends: Vec<usize> = Vec::new();
+    for pos in idx + 1..=seg_end {
+        if row_chars[pos] == ' ' {
+            let mut e = pos - 1;
+            while e > idx && row_chars[e] == ' ' {
+                e -= 1;
+            }
+            if !ends.contains(&e) {
+                ends.push(e);
+            }
+            if ends.len() >= 14 {
+                break;
+            }
+        }
+    }
+    if !ends.contains(&seg_end) {
+        ends.push(seg_end);
+    }
+    ends.reverse();
+
+    for s in starts {
+        let glued_to_non_ascii = s > seg_start && !row_chars[s - 1].is_ascii();
+        for &raw_e in &ends {
+            if raw_e < s || raw_e < idx {
+                continue;
+            }
+            let mut e = raw_e;
+            while e > s && matches!(row_chars[e], ' ' | '.' | ':' | '!') {
+                e -= 1;
+            }
+            if e <= s || e < idx {
+                continue;
+            }
+            let raw: String = row_chars[s..=e].iter().collect();
+            if raw.len() < 3 || (!raw.contains(' ') && !glued_to_non_ascii) {
+                continue;
+            }
+            if raw.starts_with("file://") || raw.starts_with("FILE://") {
+                if let Some(local) = parse_file_uri(&raw) {
+                    if local.exists() {
+                        let canon = platform::canonicalize_clean(&local).unwrap_or(local);
+                        let abs = canon.to_string_lossy().to_string();
+                        let display = make_short_display_path(&canon, cwd);
+                        return Some((
+                            HoveredLinkTarget::LocalFile {
+                                path: abs,
+                                display,
+                                line: parse_line_anchor(&raw),
+                            },
+                            s,
+                            e,
+                        ));
+                    }
+                }
+                continue;
+            }
+            if raw.contains("://") {
+                continue;
+            }
+            let (path_str, line_num) = strip_path_line_anchors(&raw);
+            if let Some(resolved) = try_resolve_existing_path(path_str, cwd, known_files) {
+                let canon = platform::canonicalize_clean(&resolved).unwrap_or(resolved);
+                let abs = canon.to_string_lossy().to_string();
+                let display = make_short_display_path(&canon, cwd);
+                return Some((
+                    HoveredLinkTarget::LocalFile {
+                        path: abs,
+                        display,
+                        line: line_num,
+                    },
+                    s,
+                    e,
+                ));
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -3287,14 +3482,87 @@ mod tests {
             other => panic!("expected LocalFile, got {other:?}"),
         }
 
+        let expected_escaped = if cfg!(windows) {
+            "\"/tmp/a b/c.png\""
+        } else {
+            "'/tmp/a b/c.png'"
+        };
         assert_eq!(
             shell_escape_dropped_path("/tmp/a b/c.png"),
-            "'/tmp/a b/c.png'"
+            expected_escaped
         );
         assert_eq!(
             shell_escape_dropped_path("/tmp/simple.rs"),
             "/tmp/simple.rs"
         );
+
+        // Unquoted absolute path containing spaces + CJK (e.g. `/.../Nutstore Files/Obsidian/个人/12周身心调整计划.md`)
+        let vault_dir = dir.join("Nutstore Files").join("Obsidian").join("个人");
+        std::fs::create_dir_all(&vault_dir).unwrap();
+        let cjk_md = vault_dir.join("12周身心调整计划.md");
+        std::fs::write(&cjk_md, "# 计划\n").unwrap();
+        let full_cjk_path = cjk_md.to_string_lossy().to_string();
+        let prose = format!("比如：{full_cjk_path} 已生成，请查看");
+        let prose_chars: Vec<char> = prose.chars().collect();
+        let space_pos = prose_chars
+            .iter()
+            .position(|&c| c == ' ')
+            .expect("space in Nutstore Files");
+        for probe_idx in [
+            space_pos - 2,
+            space_pos,
+            space_pos + 3,
+            prose_chars.len() - 10,
+        ] {
+            let (t_sp, _, _) =
+                extract_local_file_span_at_index(&prose_chars, probe_idx, "/tmp", &[])
+                    .expect("finds unquoted path with spaces and CJK");
+            match t_sp {
+                HoveredLinkTarget::LocalFile { path, .. } => {
+                    assert!(path.ends_with("12周身心调整计划.md"));
+                }
+                other => panic!("expected LocalFile, got {other:?}"),
+            }
+        }
+
+        // Long trailing prose (>12 words after path) and CJK directly glued before `/`
+        let long_trailing = format!(
+            "查看{full_cjk_path} one two three four five six seven eight nine ten eleven twelve thirteen"
+        );
+        let long_chars: Vec<char> = long_trailing.chars().collect();
+        let long_space = long_chars.iter().position(|&c| c == ' ').unwrap();
+        let (t_long, _, _) =
+            extract_local_file_span_at_index(&long_chars, long_space - 2, "/tmp", &[])
+                .expect("finds spaced path even with long trailing prose and glued CJK prefix");
+        match t_long {
+            HoveredLinkTarget::LocalFile { path, .. } => {
+                assert!(path.ends_with("12周身心调整计划.md"));
+            }
+            other => panic!("expected LocalFile, got {other:?}"),
+        }
+
+        // Plain-text `file://` URI with unencoded space
+        #[cfg(unix)]
+        {
+            let uri_line = format!("打开 file://{full_cjk_path} 查看");
+            let uri_chars: Vec<char> = uri_line.chars().collect();
+            let nut_space = uri_chars[10..]
+                .iter()
+                .position(|&c| c == ' ')
+                .map(|p| p + 10)
+                .unwrap();
+            for probe in [nut_space - 2, nut_space + 2] {
+                let (t_uri, _, _) =
+                    extract_local_file_span_at_index(&uri_chars, probe, "/tmp", &[])
+                        .expect("finds file:// URI with unencoded spaces");
+                match t_uri {
+                    HoveredLinkTarget::LocalFile { path, .. } => {
+                        assert!(path.ends_with("12周身心调整计划.md"));
+                    }
+                    other => panic!("expected LocalFile, got {other:?}"),
+                }
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -228,41 +228,86 @@ fn effective_hook_kind(agent: &AgentPreset) -> AgentHookKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FolderHistoryState {
-    /// Verified this exact folder has a resumable conversation for this agent.
+    /// Verified this exact folder strictly owns a resumable conversation for this agent.
     HasHistory,
-    /// Verified this exact folder has NO resumable conversation -> launch fresh directly.
+    /// Verified this exact folder has NO strictly-owned resumable conversation -> launch fresh directly.
     NoHistory,
-    /// Agent handles empty folders natively (e.g. Codex / OpenCode) or is a custom/remote CLI.
+    /// Custom/remote CLI whose local storage isn't known.
     Unknown,
 }
 
-/// Unified folder-history probe across built-in agents so opening a folder without prior history
-/// never fails with "No conversation found to continue" or "No previous sessions found".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FolderResumePlan {
+    /// Verified this exact folder strictly owns a resumable session; launch with these exact args
+    /// (e.g. `agy --conversation <id>`, `codex resume <id>`, `opencode --session <id>`).
+    ResumeExact(Vec<String>),
+    /// Verified this exact folder has NO strictly-owned resumable session -> launch fresh.
+    Fresh,
+    /// Custom/unrecognized CLI whose local storage isn't known -> fall back to configured `resume_args`.
+    FallbackToPreset,
+}
+
+/// Resolves the exact, strictly folder-scoped resume arguments for any built-in agent CLI.
+/// Guarantees NO built-in agent can silently cross-resume another folder's conversation
+/// (even when `agy`'s `last_conversations.json` has been poisoned by an ancestor/global fallback,
+/// or when `opencode` non-git folders share `projectId = "global"`).
 /// Never reads any auth/oauth/token/settings file or transcript body.
-pub fn probe_agent_folder_history(agent_id: &str, cwd: &str) -> FolderHistoryState {
+pub fn resolve_agent_folder_resume(
+    agent_id: &str,
+    cwd: &str,
+    default_resume_args: &[String],
+) -> FolderResumePlan {
     match agent_id {
+        "agy" => match resolve_agy_exact_conversation(cwd) {
+            Some(cid) => FolderResumePlan::ResumeExact(vec!["--conversation".to_string(), cid]),
+            None => FolderResumePlan::Fresh,
+        },
+        "codex" => match resolve_codex_exact_session(cwd) {
+            Some(sid) => FolderResumePlan::ResumeExact(vec!["resume".to_string(), sid]),
+            None => FolderResumePlan::Fresh,
+        },
         "claude" => {
             if has_claude_cached_conversation(cwd) {
-                FolderHistoryState::HasHistory
+                let args = if default_resume_args.is_empty() {
+                    vec!["--continue".to_string()]
+                } else {
+                    default_resume_args.to_vec()
+                };
+                FolderResumePlan::ResumeExact(args)
             } else {
-                FolderHistoryState::NoHistory
-            }
-        }
-        "agy" => {
-            if has_agy_cached_conversation(cwd) {
-                FolderHistoryState::HasHistory
-            } else {
-                FolderHistoryState::NoHistory
+                FolderResumePlan::Fresh
             }
         }
         "gemini" => {
             if has_gemini_cached_conversation(cwd) {
-                FolderHistoryState::HasHistory
+                let args = if default_resume_args.is_empty() {
+                    vec!["--resume".to_string(), "latest".to_string()]
+                } else {
+                    default_resume_args.to_vec()
+                };
+                FolderResumePlan::ResumeExact(args)
             } else {
-                FolderHistoryState::NoHistory
+                FolderResumePlan::Fresh
             }
         }
-        _ => FolderHistoryState::Unknown,
+        "opencode" => match resolve_opencode_exact_session(cwd) {
+            OpencodeLookup::Found(sid) => {
+                FolderResumePlan::ResumeExact(vec!["--session".to_string(), sid])
+            }
+            OpencodeLookup::NotFound => FolderResumePlan::Fresh,
+            OpencodeLookup::Unavailable => FolderResumePlan::FallbackToPreset,
+        },
+        _ => FolderResumePlan::FallbackToPreset,
+    }
+}
+
+/// Unified folder-history probe across built-in agents so UI previews and launch decisions
+/// share the exact same single source of truth.
+pub fn probe_agent_folder_history(agent_id: &str, cwd: &str) -> FolderHistoryState {
+    match resolve_agent_folder_resume(agent_id, cwd, &[]) {
+        FolderResumePlan::ResumeExact(_) => FolderHistoryState::HasHistory,
+        FolderResumePlan::Fresh => FolderHistoryState::NoHistory,
+        FolderResumePlan::FallbackToPreset => FolderHistoryState::Unknown,
     }
 }
 
@@ -374,75 +419,351 @@ pub(crate) fn has_claude_cached_conversation_in(projects_root: &Path, cwd: &str)
     false
 }
 
-/// Checks `agy`'s non-auth per-directory last-conversation cache (`~/.gemini/antigravity-cli/cache/last_conversations.json`)
-/// so Breso can implement a unified "resume this folder if it has history, otherwise start fresh" policy
-/// without triggering `agy --continue`'s global fallback to another folder's idle conversation.
-/// Never reads any auth/oauth/token/settings file. Capped at 2 MiB for safety.
-pub fn has_agy_cached_conversation(cwd: &str) -> bool {
-    let Some(home) = dirs::home_dir() else {
-        return false;
-    };
-    let cache_path = home
-        .join(".gemini")
-        .join("antigravity-cli")
-        .join("cache")
-        .join("last_conversations.json");
-    let Ok(file) = File::open(&cache_path) else {
-        return false;
-    };
+/// Resolves the exact `agy` conversation ID strictly owned by `cwd` by cross-verifying
+/// `~/.gemini/antigravity-cli/cache/last_conversations.json` against
+/// `~/.gemini/antigravity-cli/cache/conversation_metadata.json`'s `WorkspaceURIs`.
+/// Rejects poisoned entries where `agy --continue` previously wrote a parent/other folder's ID
+/// into `last_conversations.json`, and returns the exact ID for `agy --conversation <id>`.
+/// Never reads any auth/oauth/token/settings file or transcript body.
+pub fn resolve_agy_exact_conversation(cwd: &str) -> Option<String> {
+    let home = dirs::home_dir()?;
+    let root = home.join(".gemini").join("antigravity-cli");
+    resolve_agy_exact_conversation_in(&root.join("cache"), &root.join("conversations"), cwd)
+}
+
+pub(crate) fn resolve_agy_exact_conversation_in(
+    cache_dir: &Path,
+    conversations_dir: &Path,
+    cwd: &str,
+) -> Option<String> {
+    let last_json = read_capped_string(&cache_dir.join("last_conversations.json"), 2 * 1024 * 1024);
+    let meta_json = read_capped_string(
+        &cache_dir.join("conversation_metadata.json"),
+        16 * 1024 * 1024,
+    );
+    let check_db_exists = conversations_dir.is_dir();
+    resolve_agy_conversation_from_json(last_json.as_deref(), meta_json.as_deref(), cwd, |cid| {
+        !check_db_exists || conversations_dir.join(format!("{cid}.db")).is_file()
+    })
+}
+
+fn read_capped_string(path: &Path, max_bytes: u64) -> Option<String> {
+    let file = File::open(path).ok()?;
     let mut raw = String::new();
-    if file.take(2 * 1024 * 1024).read_to_string(&mut raw).is_err() {
-        return false;
-    }
-    agy_cache_json_contains_cwd(&raw, cwd)
+    file.take(max_bytes).read_to_string(&mut raw).ok()?;
+    Some(raw)
 }
 
-pub fn agy_cache_json_contains_cwd(raw_json: &str, cwd: &str) -> bool {
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json) else {
-        return false;
-    };
-    let targets = normalized_cwd_candidates(cwd);
-    if targets.is_empty() {
-        return false;
-    }
-    json_value_matches_cwd(&val, &targets)
-}
-
-fn normalized_cwd_candidates(cwd: &str) -> Vec<String> {
+fn agy_strict_cwd_keys(cwd: &str) -> Vec<String> {
     let case_insensitive = cfg!(windows);
-    let mut out = Vec::new();
-    let mut push_path = |p: &str| {
-        let key = platform::normalize_path_key(p, case_insensitive);
-        if key.is_empty() {
-            return;
-        }
-        if !out.contains(&key) {
-            out.push(key.clone());
-        }
-        let dash_slug: String = key
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-            .collect();
-        if !out.contains(&dash_slug) {
-            out.push(dash_slug);
-        }
-        let under_slug: String = key
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-            .collect();
-        if !out.contains(&under_slug) {
-            out.push(under_slug.clone());
-        }
-        let file_under = format!("file_{}", under_slug.trim_start_matches('_'));
-        if !out.contains(&file_under) {
-            out.push(file_under);
+    let mut keys = Vec::new();
+    let mut push_key = |p: &str| {
+        let k = platform::normalize_path_key(p, case_insensitive);
+        if !k.is_empty() && !keys.contains(&k) {
+            keys.push(k);
         }
     };
-    push_path(cwd);
+    push_key(cwd);
     if let Ok(canon) = platform::canonicalize_clean(Path::new(cwd)) {
-        push_path(&canon.to_string_lossy());
+        push_key(&canon.to_string_lossy());
     }
-    out
+    keys
+}
+
+fn agy_entry_strictly_matches_cwd(entry: &serde_json::Value, target_keys: &[String]) -> bool {
+    if entry
+        .get("is_internal")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    let Some(summary) = entry.get("summary") else {
+        return false;
+    };
+    if summary
+        .get("Internal")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || summary
+            .get("Archived")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    {
+        return false;
+    }
+    let Some(uris) = summary.get("WorkspaceURIs").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    if uris.is_empty() {
+        return false;
+    }
+    uris.iter().any(|u| {
+        u.as_str()
+            .is_some_and(|raw| matches_any_target(raw, target_keys))
+    })
+}
+
+fn agy_entry_sort_key(entry: &serde_json::Value) -> &str {
+    entry
+        .get("summary")
+        .and_then(|s| s.get("UpdatedAt"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty() && !s.starts_with("0001-01-01"))
+        .or_else(|| entry.get("last_modified_time").and_then(|v| v.as_str()))
+        .unwrap_or("")
+}
+
+pub(crate) fn resolve_agy_conversation_from_json<F>(
+    last_json: Option<&str>,
+    meta_json: Option<&str>,
+    cwd: &str,
+    db_exists: F,
+) -> Option<String>
+where
+    F: Fn(&str) -> bool,
+{
+    let target_keys = agy_strict_cwd_keys(cwd);
+    if target_keys.is_empty() {
+        return None;
+    }
+
+    let meta_val = meta_json.and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+    let meta_convs = meta_val
+        .as_ref()
+        .and_then(|v| v.get("conversations"))
+        .and_then(|v| v.as_object());
+
+    // 1) Check `last_conversations.json` for an exact `cwd` entry, but ALWAYS cross-check
+    //    ownership against `conversation_metadata.json` and uniqueness across folders.
+    if let Some(last_val) =
+        last_json.and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+    {
+        if let Some(map) = last_val.as_object() {
+            let mut cid_dir_counts: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
+            let mut matched_cid: Option<String> = None;
+
+            for (k, v) in map {
+                let cid_opt = v
+                    .as_str()
+                    .or_else(|| v.get("conversationId").and_then(|x| x.as_str()))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let Some(cid) = cid_opt else {
+                    continue;
+                };
+                *cid_dir_counts.entry(cid.to_string()).or_insert(0) += 1;
+                if matches_any_target(k, &target_keys) {
+                    matched_cid = Some(cid.to_string());
+                }
+            }
+
+            if let Some(cid) = matched_cid {
+                if let Some(entry) = meta_convs.and_then(|m| m.get(&cid)) {
+                    // Metadata exists -> MUST strictly verify WorkspaceURIs == cwd
+                    if agy_entry_strictly_matches_cwd(entry, &target_keys) && db_exists(&cid) {
+                        return Some(cid);
+                    }
+                    // Otherwise this `last_conversations.json` entry was poisoned by a cross-folder fallback!
+                } else {
+                    // Brand-new conversation not yet flushed to `conversation_metadata.json`:
+                    // accept ONLY when NO other directory shares this ID and the `.db` file exists.
+                    let unique_in_cache = cid_dir_counts.get(&cid).copied().unwrap_or(0) == 1;
+                    if unique_in_cache && db_exists(&cid) {
+                        return Some(cid);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2) Fallback: scan `conversation_metadata.json` for the latest conversation whose
+    //    `WorkspaceURIs` strictly matches `cwd` (auto-recovers even when `last_conversations.json`
+    //    was poisoned or missing).
+    if let Some(convs) = meta_convs {
+        let mut best: Option<(&str, &str)> = None;
+        for (cid, entry) in convs {
+            if !agy_entry_strictly_matches_cwd(entry, &target_keys) || !db_exists(cid) {
+                continue;
+            }
+            let ts = agy_entry_sort_key(entry);
+            if best.is_none_or(|(best_ts, _)| ts > best_ts) {
+                best = Some((ts, cid.as_str()));
+            }
+        }
+        if let Some((_, cid)) = best {
+            return Some(cid.to_string());
+        }
+    }
+
+    None
+}
+
+/// Resolves the most recent Codex CLI session strictly matching `cwd` by inspecting ONLY
+/// line 1 (`session_meta`) of recent files in `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`.
+/// Never reads auth files or transcript messages.
+pub fn resolve_codex_exact_session(cwd: &str) -> Option<String> {
+    let home = dirs::home_dir()?;
+    resolve_codex_exact_session_in(&home.join(".codex").join("sessions"), cwd)
+}
+
+pub(crate) fn resolve_codex_exact_session_in(sessions_root: &Path, cwd: &str) -> Option<String> {
+    let target_keys = agy_strict_cwd_keys(cwd);
+    if target_keys.is_empty() || !sessions_root.is_dir() {
+        return None;
+    }
+
+    let mut inspected = 0usize;
+    let max_files = 256usize;
+
+    let mut years: Vec<PathBuf> = fs::read_dir(sessions_root)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    years.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+
+    for year_dir in years {
+        let mut months: Vec<PathBuf> = fs::read_dir(&year_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        months.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+
+        for month_dir in months {
+            let mut days: Vec<PathBuf> = fs::read_dir(&month_dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            days.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+
+            for day_dir in days {
+                let mut files: Vec<PathBuf> = fs::read_dir(&day_dir)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
+                    .collect();
+                files.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+
+                for fp in files {
+                    inspected += 1;
+                    if inspected > max_files {
+                        return None;
+                    }
+                    if let Some((sid, scwd)) = read_codex_session_meta_header(&fp) {
+                        if matches_any_target(&scwd, &target_keys) {
+                            return Some(sid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_codex_session_meta_header(path: &Path) -> Option<(String, String)> {
+    use std::io::BufRead;
+    let file = File::open(path).ok()?;
+    let mut reader = std::io::BufReader::new(file.take(16 * 1024));
+    let mut line = String::new();
+    reader.read_line(&mut line).ok()?;
+    let val: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    if val.get("type").and_then(|v| v.as_str()) != Some("session_meta") {
+        return None;
+    }
+    let payload = val.get("payload")?;
+    let id = payload.get("id")?.as_str()?.trim();
+    let cwd = payload.get("cwd")?.as_str()?.trim();
+    if id.is_empty() || cwd.is_empty() {
+        return None;
+    }
+    Some((id.to_string(), cwd.to_string()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OpencodeLookup {
+    Found(String),
+    NotFound,
+    Unavailable,
+}
+
+fn opencode_db_path() -> Option<PathBuf> {
+    if let Some(home) = dirs::home_dir() {
+        let xdg = home
+            .join(".local")
+            .join("share")
+            .join("opencode")
+            .join("opencode.db");
+        if xdg.is_file() {
+            return Some(xdg);
+        }
+    }
+    if let Some(data_local) = dirs::data_local_dir() {
+        let p = data_local.join("opencode").join("opencode.db");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Resolves the latest OpenCode session strictly matching `cwd` (preventing `opencode --continue`
+/// from crossing directories that share `projectId = "global"`).
+/// Uses a read-only `sqlite3` query with zero user-input interpolation.
+pub(crate) fn resolve_opencode_exact_session(cwd: &str) -> OpencodeLookup {
+    let target_keys = agy_strict_cwd_keys(cwd);
+    if target_keys.is_empty() {
+        return OpencodeLookup::NotFound;
+    }
+    let Some(db_path) = opencode_db_path() else {
+        return OpencodeLookup::NotFound;
+    };
+    let output = platform::background_command("sqlite3")
+        .arg("-readonly")
+        .arg("-separator")
+        .arg("\t")
+        .arg(&db_path)
+        .arg("SELECT id, directory FROM session WHERE time_archived IS NULL ORDER BY time_updated DESC LIMIT 300;")
+        .output();
+    let Ok(out) = output else {
+        return OpencodeLookup::Unavailable;
+    };
+    if !out.status.success() {
+        return OpencodeLookup::Unavailable;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    match parse_opencode_session_rows(&stdout, &target_keys) {
+        Some(sid) => OpencodeLookup::Found(sid),
+        None => OpencodeLookup::NotFound,
+    }
+}
+
+pub(crate) fn parse_opencode_session_rows(stdout: &str, target_keys: &[String]) -> Option<String> {
+    for line in stdout.lines() {
+        let Some((id, dir)) = line.split_once('\t') else {
+            continue;
+        };
+        let id = id.trim();
+        let dir = dir.trim();
+        if !id.is_empty() && !dir.is_empty() && matches_any_target(dir, target_keys) {
+            return Some(id.to_string());
+        }
+    }
+    None
 }
 
 fn normalize_candidate_entry(raw: &str) -> String {
@@ -463,38 +784,6 @@ fn matches_any_target(candidate: &str, targets: &[String]) -> bool {
     targets
         .iter()
         .any(|t| t == &norm || normalize_candidate_entry(t) == norm)
-}
-
-fn is_non_empty_json_entry(v: &serde_json::Value) -> bool {
-    match v {
-        serde_json::Value::Null => false,
-        serde_json::Value::String(s) => !s.trim().is_empty(),
-        serde_json::Value::Array(a) => !a.is_empty(),
-        serde_json::Value::Object(m) => !m.is_empty(),
-        serde_json::Value::Bool(b) => *b,
-        serde_json::Value::Number(_) => true,
-    }
-}
-
-fn json_value_matches_cwd(val: &serde_json::Value, targets: &[String]) -> bool {
-    match val {
-        serde_json::Value::Object(map) => {
-            for (k, v) in map {
-                if matches_any_target(k, targets) && is_non_empty_json_entry(v) {
-                    return true;
-                }
-                if json_value_matches_cwd(v, targets) {
-                    return true;
-                }
-            }
-            false
-        }
-        serde_json::Value::Array(items) => items
-            .iter()
-            .any(|item| json_value_matches_cwd(item, targets)),
-        serde_json::Value::String(s) => matches_any_target(s, targets),
-        _ => false,
-    }
 }
 
 fn create_session_runtime_dir(session_id: &str, run_id: u64) -> Result<PathBuf, String> {
@@ -579,6 +868,8 @@ pub fn prepare_shell_launch(p: &ShellLaunchParams<'_>) -> Result<PreparedShellLa
         "CLAUDECODE",
         "CLAUDE_CODE_ENTRYPOINT",
         "CODEX_THREAD_ID",
+        "OPENCODE_SESSION_ID",
+        "GEMINI_SESSION_ID",
     ] {
         cmd.env_remove(leaked_key);
     }
@@ -1773,47 +2064,154 @@ mod tests {
     }
 
     #[test]
-    fn matches_agy_cached_conversation_strictly_by_exact_folder() {
-        let sample = r#"{
-            "/Users/heyu/Code/fulcrel/site": "conv-site-123",
-            "file:///Users/heyu/Code/fulcrel/maten/": { "conversationId": "conv-maten-456" },
-            "file:///C:/Users/Alice/Code/app": { "conversationId": "conv-win-789" },
-            "file_Users_heyu_Code_fulcrel_tenon": "conv-tenon-789",
+    fn resolves_agy_conversation_strictly_by_workspace_uri_and_rejects_poisoned_cache() {
+        let last_json = r#"{
+            "/Users/heyu": "conv-home",
+            "/Users/heyu/Code/fulcrel": "conv-fulcrel",
+            "/Users/heyu/Code/fulcrel/maten": "conv-home",
+            "/Users/heyu/Code/fulcrel/tenon": "conv-fulcrel",
+            "/Users/heyu/Code/fulcrel/vettia": "conv-fulcrel",
+            "/Users/heyu/Code/fulcrel/site": "conv-site",
+            "/Users/heyu/Code/fulcrel/recover": "conv-fulcrel",
+            "/Users/heyu/Code/tzld/devforge": "conv-brand-new",
+            "/Users/heyu/Code/tzld/dup-a": "conv-shared-new",
+            "/Users/heyu/Code/tzld/dup-b": "conv-shared-new",
+            "/Users/heyu/Nutstore Files/Obsidian": "conv-obsidian",
             "/Users/heyu/Code/heyudev/empty": ""
         }"#;
+        let meta_json = r#"{
+            "conversations": {
+                "conv-home": {
+                    "is_internal": false,
+                    "summary": {
+                        "UpdatedAt": "2026-12-14T03:29:37Z",
+                        "WorkspaceURIs": ["file:///Users/heyu"]
+                    }
+                },
+                "conv-fulcrel": {
+                    "is_internal": false,
+                    "summary": {
+                        "UpdatedAt": "2026-12-15T09:03:12Z",
+                        "WorkspaceURIs": ["file:///Users/heyu/Code/fulcrel"]
+                    }
+                },
+                "conv-site": {
+                    "is_internal": false,
+                    "summary": {
+                        "UpdatedAt": "2026-12-15T06:24:38Z",
+                        "WorkspaceURIs": ["file:///Users/heyu/Code/fulcrel/site"]
+                    }
+                },
+                "conv-recover-old": {
+                    "is_internal": false,
+                    "summary": {
+                        "UpdatedAt": "2026-12-10T01:00:00Z",
+                        "WorkspaceURIs": ["file:///Users/heyu/Code/fulcrel/recover"]
+                    }
+                },
+                "conv-recover-new": {
+                    "is_internal": false,
+                    "summary": {
+                        "UpdatedAt": "2026-12-16T05:00:00Z",
+                        "WorkspaceURIs": ["file:///Users/heyu/Code/fulcrel/recover"]
+                    }
+                },
+                "conv-obsidian": {
+                    "is_internal": false,
+                    "summary": {
+                        "UpdatedAt": "2026-12-14T07:36:52Z",
+                        "WorkspaceURIs": ["file:///Users/heyu/Nutstore%20Files/Obsidian"]
+                    }
+                }
+            }
+        }"#;
 
-        assert!(agy_cache_json_contains_cwd(
-            sample,
-            "/Users/heyu/Code/fulcrel/site"
-        ));
-        assert!(agy_cache_json_contains_cwd(
-            sample,
-            "/Users/heyu/Code/fulcrel/site/"
-        ));
-        assert!(agy_cache_json_contains_cwd(
-            sample,
-            "/Users/heyu/Code/fulcrel/maten"
-        ));
-        assert!(agy_cache_json_contains_cwd(
-            sample,
-            "/Users/heyu/Code/fulcrel/tenon"
-        ));
-        assert!(agy_cache_json_contains_cwd(
-            sample,
-            r"C:\Users\Alice\Code\app"
-        ));
-        assert!(!agy_cache_json_contains_cwd(
-            sample,
-            "/Users/heyu/Code/heyudev/healthy"
-        ));
-        assert!(!agy_cache_json_contains_cwd(
-            sample,
-            "/Users/heyu/Code/fulcrel"
-        ));
-        assert!(!agy_cache_json_contains_cwd(
-            sample,
-            "/Users/heyu/Code/heyudev/empty"
-        ));
+        let resolve = |cwd: &str| {
+            resolve_agy_conversation_from_json(Some(last_json), Some(meta_json), cwd, |_| true)
+        };
+
+        // Legitimate exact folder matches -> exact conversation ID
+        assert_eq!(
+            resolve("/Users/heyu/Code/fulcrel/site").as_deref(),
+            Some("conv-site")
+        );
+        assert_eq!(
+            resolve("/Users/heyu/Code/fulcrel/site/").as_deref(),
+            Some("conv-site")
+        );
+        assert_eq!(
+            resolve("/Users/heyu/Nutstore Files/Obsidian").as_deref(),
+            Some("conv-obsidian")
+        );
+
+        // Poisoned entries (parent folder's ID cached under child folder) -> MUST be rejected (None -> Fresh)!
+        assert_eq!(resolve("/Users/heyu/Code/fulcrel/maten"), None);
+        assert_eq!(resolve("/Users/heyu/Code/fulcrel/tenon"), None);
+        assert_eq!(resolve("/Users/heyu/Code/fulcrel/vettia"), None);
+        assert_eq!(resolve("/Users/heyu/Code/heyudev/empty"), None);
+
+        // Poisoned last_conversations.json for a folder that DOES own its own metadata entries -> auto-recovers latest owned ID
+        assert_eq!(
+            resolve("/Users/heyu/Code/fulcrel/recover").as_deref(),
+            Some("conv-recover-new")
+        );
+
+        // Brand-new conversation not yet flushed to metadata: accepted ONLY when unique across folders
+        assert_eq!(
+            resolve("/Users/heyu/Code/tzld/devforge").as_deref(),
+            Some("conv-brand-new")
+        );
+        assert_eq!(resolve("/Users/heyu/Code/tzld/dup-a"), None);
+        assert_eq!(resolve("/Users/heyu/Code/tzld/dup-b"), None);
+    }
+
+    #[test]
+    fn resolves_codex_and_opencode_sessions_strictly_by_exact_folder() {
+        let root = std::env::temp_dir().join(format!("breso-codex-hist-{}", uuid::Uuid::new_v4()));
+        let day_old = root.join("2026").join("12").join("15");
+        let day_new = root.join("2026").join("12").join("16");
+        fs::create_dir_all(&day_old).unwrap();
+        fs::create_dir_all(&day_new).unwrap();
+
+        fs::write(
+            day_old.join("rollout-2026-12-15T10-00-00-old.jsonl"),
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"sid-old\",\"cwd\":\"/Users/alice/app\"}}\n",
+        )
+        .unwrap();
+        fs::write(
+            day_new.join("rollout-2026-12-16T11-00-00-new.jsonl"),
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"sid-new\",\"cwd\":\"/Users/alice/app\"}}\n",
+        )
+        .unwrap();
+        fs::write(
+            day_new.join("rollout-2026-12-16T12-00-00-other.jsonl"),
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"sid-other\",\"cwd\":\"/Users/alice\"}}\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            resolve_codex_exact_session_in(&root, "/Users/alice/app").as_deref(),
+            Some("sid-new")
+        );
+        assert_eq!(
+            resolve_codex_exact_session_in(&root, "/Users/alice").as_deref(),
+            Some("sid-other")
+        );
+        assert_eq!(
+            resolve_codex_exact_session_in(&root, "/Users/alice/app/sub"),
+            None
+        );
+
+        let oc_rows = "ses_1\t/\nses_2\t/Users/alice/app\nses_3\t/Users/alice\n";
+        let keys_app = agy_strict_cwd_keys("/Users/alice/app");
+        let keys_new = agy_strict_cwd_keys("/Users/alice/brand-new");
+        assert_eq!(
+            parse_opencode_session_rows(oc_rows, &keys_app).as_deref(),
+            Some("ses_2")
+        );
+        assert_eq!(parse_opencode_session_rows(oc_rows, &keys_new), None);
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1929,9 +2327,9 @@ mod tests {
             "/Users/alice/other-proj"
         ));
 
-        // Codex / unknown agents return Unknown (handled natively or via shell fallback)
+        // Custom/unrecognized agents return Unknown (handled via configured resume_args + fallback)
         assert_eq!(
-            probe_agent_folder_history("codex", "/Users/alice/demo-proj"),
+            probe_agent_folder_history("custom-cli", "/Users/alice/demo-proj"),
             FolderHistoryState::Unknown
         );
 

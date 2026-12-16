@@ -437,11 +437,16 @@ impl BresoWorkspace {
                         .unwrap_or(FolderHistoryState::Unknown)
                 }) {
                     Some(FolderHistoryState::HasHistory) => {
-                        let args_str = agent.resume_args.join(" ");
+                        let args_str = match agent.id.as_str() {
+                            "agy" => "--conversation <id>".to_string(),
+                            "codex" => "resume <id>".to_string(),
+                            "opencode" => "--session <id>".to_string(),
+                            _ => agent.resume_args.join(" "),
+                        };
                         if lang.is_zh() {
-                            format!("{} {}（恢复当前目录会话）", agent.command, args_str)
+                            format!("{} {}（恢复本目录专属会话）", agent.command, args_str)
                         } else {
-                            format!("{} {} (resume folder)", agent.command, args_str)
+                            format!("{} {} (resume folder session)", agent.command, args_str)
                         }
                     }
                     Some(FolderHistoryState::NoHistory) => {

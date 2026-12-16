@@ -93,7 +93,9 @@ fn detect_wsl_distros(wsl_exe: &str) -> Vec<String> {
     let text = if out.stdout.len() >= 2 && out.stdout.iter().skip(1).step_by(2).any(|&b| b == 0) {
         let u16s: Vec<u16> = out
             .stdout
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         String::from_utf16_lossy(&u16s)
@@ -423,9 +425,7 @@ pub fn store_secret(account: &str, secret: &str) -> Result<(), String> {
         UserName: user_w.as_mut_ptr(),
     };
     let ok = unsafe { CredWriteW(&cred, 0) };
-    for b in &mut blob {
-        *b = 0;
-    }
+    blob.fill(0);
     if ok == 0 {
         return Err("Failed storing password in Windows Credential Manager".to_string());
     }

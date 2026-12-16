@@ -4,6 +4,7 @@ use crate::models::{
 use crate::platform;
 use std::collections::HashMap;
 
+#[cfg(unix)]
 const AGENT_PROBE_SENTINEL: &str = "__BRESO_AGENT_PROBE_BEGIN__";
 
 /// Probes the user's shell environment, OS system proxy, installed external terminals,

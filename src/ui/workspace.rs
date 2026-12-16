@@ -22,7 +22,9 @@ use crate::models::{
 use crate::notifications;
 use crate::platform;
 use crate::proxy_router::{resolve_route_policy, ProxyRouterManager, RoutePolicy};
-use crate::pty_shell::{probe_agent_folder_history, FolderHistoryState};
+use crate::pty_shell::{
+    probe_agent_folder_history, resolve_agent_folder_resume, FolderHistoryState, FolderResumePlan,
+};
 use crate::remote_control::{
     detect_remote_tools, RemoteAction, RemoteControlHandle, RemoteToolAvailability,
 };
@@ -2035,20 +2037,22 @@ impl BresoWorkspace {
                 if agent.resume_args.is_empty() || worktree_path.is_some() {
                     None
                 } else if !project.target.is_ssh() {
-                    // Unified folder-scoped rule across ALL agents:
-                    // - If verified NoHistory for this exact folder (Claude, agy, Gemini): launch fresh directly
-                    // - For agy, also avoid grabbing the same cached conversation across two live sibling tabs
-                    // - If HasHistory or Unknown (Codex, OpenCode, custom): pass resume_args (backed by 25s fallback)
-                    match probe_agent_folder_history(&agent.id, &effective_cwd) {
-                        FolderHistoryState::NoHistory => None,
-                        FolderHistoryState::HasHistory => {
+                    // Unified strict folder-scoped rule across ALL built-in agents:
+                    // - Resolve an exact verified session ID for this exact folder whenever supported
+                    //   (`agy --conversation <id>`, `codex resume <id>`, `opencode --session <id>`)
+                    //   so NO CLI can ever cross-resume another directory's conversation.
+                    // - If verified Fresh (or sibling live `agy` tab already occupies this folder): launch fresh.
+                    match resolve_agent_folder_resume(&agent.id, &effective_cwd, &agent.resume_args)
+                    {
+                        FolderResumePlan::Fresh => None,
+                        FolderResumePlan::ResumeExact(exact_args) => {
                             if agent.id == "agy" && has_sibling_live_agy {
                                 None
                             } else {
-                                Some(agent.resume_args.clone())
+                                Some(exact_args)
                             }
                         }
-                        FolderHistoryState::Unknown => Some(agent.resume_args.clone()),
+                        FolderResumePlan::FallbackToPreset => Some(agent.resume_args.clone()),
                     }
                 } else {
                     // Remote SSH projects delegate resume checking to the remote host + 25s fallback wrapper
@@ -2195,45 +2199,71 @@ impl BresoWorkspace {
                 .unwrap_or(WorkspaceTarget::Local)
         };
 
-        let target_cwd = if target.is_ssh() || std::path::Path::new(&info.cwd).is_dir() {
+        let project_path_opt = self
+            .config
+            .projects
+            .iter()
+            .find(|p| p.id == info.project_id)
+            .map(|p| p.path.clone());
+
+        // Anchor waking Agent tasks to their owning worktree/project folder so a prior shell `cd`
+        // (persisted via OSC 7) can never cause a task under Project A to wake up inside Project B.
+        let target_cwd = if target.is_ssh() {
+            info.cwd.clone()
+        } else if let Some(ref wt) = info.worktree_path {
+            if std::path::Path::new(wt).is_dir() {
+                wt.clone()
+            } else {
+                project_path_opt.unwrap_or_else(|| info.cwd.clone())
+            }
+        } else if agent.id != "shell" {
+            if let Some(ref proj_path) = project_path_opt {
+                if std::path::Path::new(proj_path).is_dir() {
+                    proj_path.clone()
+                } else if std::path::Path::new(&info.cwd).is_dir() {
+                    info.cwd.clone()
+                } else {
+                    proj_path.clone()
+                }
+            } else {
+                info.cwd.clone()
+            }
+        } else if std::path::Path::new(&info.cwd).is_dir() {
             info.cwd.clone()
         } else {
-            self.config
-                .projects
-                .iter()
-                .find(|p| p.id == info.project_id)
-                .map(|p| p.path.clone())
-                .unwrap_or_else(|| info.cwd.clone())
+            project_path_opt.unwrap_or_else(|| info.cwd.clone())
         };
 
-        // Unified folder-scoped rule across ALL agents on resume:
-        // never pass `--continue`/`--resume latest` when this local folder has verified NoHistory
-        // (or when a sibling live `agy` tab already holds that folder's conversation).
-        let can_continue = if target.is_ssh() {
-            true
-        } else {
-            match probe_agent_folder_history(&agent.id, &target_cwd) {
-                FolderHistoryState::NoHistory => false,
-                FolderHistoryState::HasHistory => {
-                    agent.id != "agy"
-                        || !self.sessions.list_infos().values().any(|other| {
-                            other.id != session_id
-                                && other.project_id == info.project_id
-                                && other.agent_id == "agy"
-                                && other.is_live
-                        })
-                }
-                FolderHistoryState::Unknown => true,
-            }
-        };
+        // Unified strict folder-scoped resume across ALL agents on wake:
+        // resolve exact verified session IDs (`agy --conversation <id>`, `codex resume <id>`,
+        // `opencode --session <id>`) so NO CLI can ever cross-resume another folder's session.
+        let has_sibling_live_agy = agent.id == "agy"
+            && self.sessions.list_infos().values().any(|other| {
+                other.id != session_id
+                    && other.project_id == info.project_id
+                    && other.agent_id == "agy"
+                    && other.is_live
+            });
 
-        let override_args = if fresh_restart || agent.resume_args.is_empty() || !can_continue {
+        let override_args = if fresh_restart || agent.resume_args.is_empty() {
             if fresh_restart {
                 task_store::remove_snapshot(session_id);
             }
             None
-        } else {
+        } else if target.is_ssh() {
             Some(agent.resume_args.clone())
+        } else {
+            match resolve_agent_folder_resume(&agent.id, &target_cwd, &agent.resume_args) {
+                FolderResumePlan::Fresh => None,
+                FolderResumePlan::ResumeExact(exact_args) => {
+                    if has_sibling_live_agy {
+                        None
+                    } else {
+                        Some(exact_args)
+                    }
+                }
+                FolderResumePlan::FallbackToPreset => Some(agent.resume_args.clone()),
+            }
         };
 
         let (cols, rows) = self.terminal_view.read(cx).grid_dims();
