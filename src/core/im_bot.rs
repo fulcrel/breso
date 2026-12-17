@@ -2,12 +2,10 @@
 //!
 //! Supported channels (ALL outbound from desktop — zero public IP, zero tunnel, zero relay server):
 //! - **Telegram Bot**: HTTPS Long Polling (`getUpdates`) + Inline Keyboard approval buttons.
-//! - **Discord Bot**: Outbound Gateway WebSocket v10 + Button Components.
-//! - **Slack Bot**: Outbound Socket Mode (`apps.connections.open`) + `chat.postMessage`.
 //! - **Feishu / Lark Bot**: Outbound WebSocket Long Connection (`/callback/ws/endpoint`) with pure-Rust
-//!   `pbbp2.Frame` Protobuf wire codec + `im/v1/messages` replies.
-//! - **DingTalk Bot**: Outbound Stream Mode (`/v1.0/gateway/connections/open`) JSON WebSocket + `sessionWebhook`.
-//! - **WeCom / Generic Webhook**: 1-way instant Attention push alerts (WeCom markdown / DingTalk / Feishu / custom JSON).
+//!   `pbbp2.Frame` Protobuf wire codec + native Interactive Cards (`im/v1/messages`).
+//! - **Discord Bot**: Outbound Gateway WebSocket v10 + Button Components.
+//! - **Generic Webhook**: 1-way instant Attention push alerts (WeCom markdown / DingTalk / Feishu / custom JSON).
 //!
 //! Security:
 //! - Every bidirectional channel enforces a 1-time 6-digit `/pair <CODE>` displayed on Breso Desktop.
@@ -15,12 +13,12 @@
 //! - Secrets live strictly in owner-only `0600` `config.json` and are NEVER logged.
 
 use crate::models::{ImBotChannelConfig, ImBotKind, ImBotsConfig, SessionStatus, UiLanguage};
-use crate::remote_control::encode_mobile_quick_key;
 use crate::session_manager::{RemoteQuickAction, SessionManager};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -45,12 +43,30 @@ pub struct ImBotsSnapshot {
 
 #[derive(Debug)]
 pub enum ImBotWorkspaceAction {
-    ResumeSession { session_id: String },
+    ResumeSession {
+        session_id: String,
+    },
+    ListProjectsAndAgents,
+    GetSessionDiffSummary {
+        session_id: String,
+    },
+    NewTask {
+        project_query: String,
+        agent_query: Option<String>,
+        prompt: Option<String>,
+    },
+}
+
+#[derive(Debug)]
+pub enum ImBotActionReply {
+    Ack,
+    Text(String),
+    CreatedTask(Result<(String, String), String>),
 }
 
 pub struct ImBotActionEnvelope {
     pub action: ImBotWorkspaceAction,
-    pub reply: tokio::sync::oneshot::Sender<bool>,
+    pub reply: tokio::sync::oneshot::Sender<ImBotActionReply>,
 }
 
 #[derive(Clone, Debug)]
@@ -156,12 +172,14 @@ impl ImShared {
 pub struct ImBotManagerHandle {
     runtime: Arc<tokio::runtime::Runtime>,
     shared: Arc<ImShared>,
+    sleep_child: Mutex<Option<Child>>,
 }
 
 impl ImBotManagerHandle {
     pub fn start(
         runtime: &Arc<tokio::runtime::Runtime>,
         config: &ImBotsConfig,
+        prevent_sleep: bool,
         language: UiLanguage,
         sessions: Arc<SessionManager>,
         ui_version: Arc<AtomicU64>,
@@ -195,17 +213,11 @@ impl ImBotManagerHandle {
                 ImBotKind::Telegram => {
                     runtime.spawn(async move { run_telegram_bot(s).await });
                 }
-                ImBotKind::Discord => {
-                    runtime.spawn(async move { run_discord_bot(s).await });
-                }
-                ImBotKind::Slack => {
-                    runtime.spawn(async move { run_slack_bot(s).await });
-                }
                 ImBotKind::Feishu => {
                     runtime.spawn(async move { run_feishu_bot(s).await });
                 }
-                ImBotKind::DingTalk => {
-                    runtime.spawn(async move { run_dingtalk_bot(s).await });
+                ImBotKind::Discord => {
+                    runtime.spawn(async move { run_discord_bot(s).await });
                 }
                 ImBotKind::Webhook => {
                     if ch.primary_secret.trim().starts_with("http") {
@@ -220,10 +232,17 @@ impl ImBotManagerHandle {
             }
         }
 
+        let sleep_child = if prevent_sleep && config.any_enabled() {
+            spawn_sleep_inhibitor()
+        } else {
+            None
+        };
+
         (
             Self {
                 runtime: Arc::clone(runtime),
                 shared,
+                sleep_child: Mutex::new(sleep_child),
             },
             action_rx,
         )
@@ -280,6 +299,15 @@ impl ImBotManagerHandle {
     pub fn shutdown(&self) {
         self.shared.stop.store(true, Ordering::Release);
         self.shared.stop_notify.notify_waiters();
+        if let Some(mut child) = self
+            .sleep_child
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         for kind in ImBotKind::ALL {
             self.shared.set_status(kind, ImBotStatus::Stopped);
         }
@@ -373,6 +401,115 @@ async fn handle_incoming_im_message(
 
     if matches!(lower.as_str(), "/list" | "/ls" | "list") {
         return format_session_list(shared, kind, zh);
+    }
+
+    if matches!(lower.as_str(), "/projects" | "/proj") {
+        let text =
+            match dispatch_workspace_action(shared, ImBotWorkspaceAction::ListProjectsAndAgents)
+                .await
+            {
+                Some(ImBotActionReply::Text(t)) => t,
+                _ => {
+                    if zh {
+                        "无法读取项目列表。".to_string()
+                    } else {
+                        "Could not read projects.".to_string()
+                    }
+                }
+            };
+        return ImReply {
+            text,
+            actions: Vec::new(),
+            session_id: None,
+        };
+    }
+
+    if matches!(lower.as_str(), "/diff" | "/changes") {
+        let Some(sid) = resolve_target_session_id(shared, kind) else {
+            return ImReply {
+                text: if zh {
+                    "当前没有选中的任务。".to_string()
+                } else {
+                    "No active task selected.".to_string()
+                },
+                actions: Vec::new(),
+                session_id: None,
+            };
+        };
+        let text = match dispatch_workspace_action(
+            shared,
+            ImBotWorkspaceAction::GetSessionDiffSummary {
+                session_id: sid.clone(),
+            },
+        )
+        .await
+        {
+            Some(ImBotActionReply::Text(t)) => t,
+            _ => {
+                if zh {
+                    "获取代码变更超时。".to_string()
+                } else {
+                    "Timed out reading Git changes.".to_string()
+                }
+            }
+        };
+        return ImReply {
+            text,
+            actions: Vec::new(),
+            session_id: Some(sid),
+        };
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("/new") {
+        let args = rest.trim();
+        let Some((project_query, agent_query, prompt)) = parse_new_task_args(args) else {
+            return ImReply {
+                text: if zh {
+                    "用法：`/new <项目名> [agent] [初始指令]`\n例如：`/new breso claude 检查最新单测`\n发送 `/projects` 查看项目与 Agent 名称。".to_string()
+                } else {
+                    "Usage: `/new <project> [agent] [initial prompt]`\nExample: `/new breso claude run tests`\nSend `/projects` to see available projects & agents.".to_string()
+                },
+                actions: Vec::new(),
+                session_id: None,
+            };
+        };
+        return match dispatch_workspace_action(
+            shared,
+            ImBotWorkspaceAction::NewTask {
+                project_query,
+                agent_query,
+                prompt,
+            },
+        )
+        .await
+        {
+            Some(ImBotActionReply::CreatedTask(Ok((new_sid, summary)))) => {
+                shared
+                    .selected_sessions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(kind, new_sid.clone());
+                ImReply {
+                    text: summary,
+                    actions: Vec::new(),
+                    session_id: Some(new_sid),
+                }
+            }
+            Some(ImBotActionReply::CreatedTask(Err(e))) => ImReply {
+                text: e,
+                actions: Vec::new(),
+                session_id: None,
+            },
+            _ => ImReply {
+                text: if zh {
+                    "创建任务超时。".to_string()
+                } else {
+                    "Timed out creating task.".to_string()
+                },
+                actions: Vec::new(),
+                session_id: None,
+            },
+        };
     }
 
     if let Some(arg) = trimmed.strip_prefix("/use ") {
@@ -620,7 +757,7 @@ async fn send_quick_key_via_im(
             session_id: None,
         };
     };
-    let Some(bytes) = encode_mobile_quick_key(key) else {
+    let Some(bytes) = encode_im_quick_key(key) else {
         return ImReply {
             text: format!("Unsupported key: {key}"),
             actions: Vec::new(),
@@ -704,24 +841,78 @@ async fn send_prompt_via_im(
     }
 }
 
+async fn dispatch_workspace_action(
+    shared: &ImShared,
+    action: ImBotWorkspaceAction,
+) -> Option<ImBotActionReply> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    if shared
+        .action_tx
+        .send(ImBotActionEnvelope { action, reply: tx })
+        .is_err()
+    {
+        return None;
+    }
+    tokio::time::timeout(Duration::from_secs(6), rx)
+        .await
+        .ok()
+        .and_then(Result::ok)
+}
+
 async fn ensure_session_awake(shared: &ImShared, sid: &str) {
     if shared.sessions.get(sid).is_some_and(|s| s.is_live()) {
         return;
     }
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    if shared
-        .action_tx
-        .send(ImBotActionEnvelope {
-            action: ImBotWorkspaceAction::ResumeSession {
-                session_id: sid.to_string(),
-            },
-            reply: tx,
-        })
-        .is_ok()
-    {
-        let _ = tokio::time::timeout(Duration::from_secs(4), rx).await;
-        tokio::time::sleep(Duration::from_millis(350)).await;
+    let _ = dispatch_workspace_action(
+        shared,
+        ImBotWorkspaceAction::ResumeSession {
+            session_id: sid.to_string(),
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
+}
+
+pub fn encode_im_quick_key(key: &str) -> Option<&'static [u8]> {
+    match key {
+        "enter" => Some(b"\r"),
+        "esc" => Some(b"\x1b"),
+        "ctrl_c" => Some(b"\x03"),
+        "up" => Some(b"\x1b[A"),
+        "down" => Some(b"\x1b[B"),
+        "tab" => Some(b"\t"),
+        "space" => Some(b" "),
+        "yes" => Some(b"y\r"),
+        "no" => Some(b"n\r"),
+        "1" => Some(b"1"),
+        "2" => Some(b"2"),
+        "3" => Some(b"3"),
+        "4" => Some(b"4"),
+        _ => None,
     }
+}
+
+pub fn parse_new_task_args(raw: &str) -> Option<(String, Option<String>, Option<String>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = trimmed.splitn(3, char::is_whitespace);
+    let project = parts.next()?.trim().to_string();
+    if project.is_empty() {
+        return None;
+    }
+    let second = parts
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let third = parts
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some((project, second, third))
 }
 
 pub fn map_im_slash_key(lower: &str) -> Option<&'static str> {
@@ -741,10 +932,10 @@ pub fn map_im_slash_key(lower: &str) -> Option<&'static str> {
 
 fn help_text(zh: bool) -> String {
     if zh {
-        "Breso 远程指令：\n• 直接发文字 → 发送指令给当前 Agent\n• /list → 查看全部任务\n• /use <编号或关键词> → 切换目标任务\n• /tail → 查看最新干净输出\n• /yes /no /1 /2 /3 /enter /esc /stop → 快捷审批与按键"
+        "Breso 远程指令：\n• 直接发文字 → 发送指令给当前 Agent（休眠自动唤醒）\n• /list → 查看全部任务与状态\n• /use <编号或关键词> → 切换目标任务\n• /tail → 查看最新干净输出\n• /diff → 查看当前任务 Git 变更与 Diff 摘要\n• /projects → 查看桌面项目与可用 Agent\n• /new <项目> [agent] [指令] → 远程新建并启动任务\n• /yes /no /1 /2 /3 /enter /esc /stop → 快捷审批与按键"
             .to_string()
     } else {
-        "Breso Remote Commands:\n• Plain text → send prompt to active agent\n• /list → list all tasks\n• /use <num|name> → switch active task\n• /tail → show latest clean output\n• /yes /no /1 /2 /3 /enter /esc /stop → quick approvals & keys"
+        "Breso Remote Commands:\n• Plain text → send prompt to active agent (auto-wakes dormant tasks)\n• /list → list all tasks & statuses\n• /use <num|name> → switch active task\n• /tail → show latest clean output\n• /diff → inspect active task Git changes & diff summary\n• /projects → list desktop projects & available agents\n• /new <project> [agent] [prompt] → launch a new task remotely\n• /yes /no /1 /2 /3 /enter /esc /stop → quick approvals & keys"
             .to_string()
     }
 }
@@ -818,13 +1009,7 @@ async fn broadcast_attention_alert(shared: &Arc<ImShared>, alert: &ImAttentionAl
             .selected_sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        for kind in [
-            ImBotKind::Telegram,
-            ImBotKind::Discord,
-            ImBotKind::Slack,
-            ImBotKind::Feishu,
-            ImBotKind::DingTalk,
-        ] {
+        for kind in [ImBotKind::Telegram, ImBotKind::Feishu, ImBotKind::Discord] {
             if shared.current_config(kind).enabled {
                 sel.insert(kind, alert.session_id.clone());
             }
@@ -867,18 +1052,7 @@ async fn broadcast_attention_alert(shared: &Arc<ImShared>, alert: &ImAttentionAl
         }
     }
 
-    // 3. Slack
-    let sl = shared.current_config(ImBotKind::Slack);
-    if sl.enabled && sl.push_on_attention && !sl.primary_secret.trim().is_empty() {
-        if let Some(channel_id) = sl.push_target.as_deref() {
-            if let Ok(client) = build_http_client(None) {
-                let _ =
-                    slack_post_message(&client, sl.primary_secret.trim(), channel_id, &body).await;
-            }
-        }
-    }
-
-    // 4. Feishu / Lark
+    // 3. Feishu / Lark
     let fs = shared.current_config(ImBotKind::Feishu);
     if fs.enabled
         && fs.push_on_attention
@@ -896,25 +1070,19 @@ async fn broadcast_attention_alert(shared: &Arc<ImShared>, alert: &ImAttentionAl
                 )
                 .await
                 {
-                    let _ = feishu_send_text(&client, base, &token, chat_id, &body).await;
+                    let card = build_feishu_attention_card(alert, &headline, &tail, hint);
+                    if feishu_send_card(&client, base, &token, chat_id, &card)
+                        .await
+                        .is_err()
+                    {
+                        let _ = feishu_send_text(&client, base, &token, chat_id, &body).await;
+                    }
                 }
             }
         }
     }
 
-    // 5. DingTalk
-    let dt = shared.current_config(ImBotKind::DingTalk);
-    if dt.enabled && dt.push_on_attention {
-        if let Some(webhook) = dt.push_target.as_deref() {
-            if webhook.starts_with("https://") {
-                if let Ok(client) = build_http_client(None) {
-                    let _ = dingtalk_reply_webhook(&client, webhook, &body).await;
-                }
-            }
-        }
-    }
-
-    // 6. WeCom / Generic Webhook
+    // 4. Generic Webhook (WeCom / DingTalk / Feishu / Custom JSON)
     let wh = shared.current_config(ImBotKind::Webhook);
     if wh.enabled && wh.push_on_attention {
         let url = wh.primary_secret.trim();
@@ -1390,146 +1558,7 @@ async fn discord_send_message(
 }
 
 // ============================================================================
-// 3. Slack Bot (Outbound Socket Mode — Zero Public Webhook Needed)
-// ============================================================================
-
-async fn run_slack_bot(shared: Arc<ImShared>) {
-    let cfg = shared.current_config(ImBotKind::Slack);
-    let bot_token = cfg.primary_secret.trim().to_string();
-    let app_token = cfg.secondary_secret.trim().to_string();
-    if bot_token.is_empty() || app_token.is_empty() {
-        shared.set_status(
-            ImBotKind::Slack,
-            ImBotStatus::Error("Need both Bot Token (xoxb-) and App Token (xapp-)".to_string()),
-        );
-        return;
-    }
-    let Ok(client) = build_http_client(None) else {
-        return;
-    };
-    let mut backoff = Duration::from_secs(3);
-
-    while !shared.stop.load(Ordering::Acquire) {
-        shared.set_status(ImBotKind::Slack, ImBotStatus::Connecting);
-        let open_res = client
-            .post("https://slack.com/api/apps.connections.open")
-            .header("Authorization", format!("Bearer {app_token}"))
-            .send()
-            .await;
-        let ws_url = match open_res {
-            Ok(r) if r.status().is_success() => {
-                let v = r.json::<Value>().await.unwrap_or_default();
-                if v.get("ok").and_then(Value::as_bool) == Some(true) {
-                    v.get("url").and_then(Value::as_str).map(str::to_string)
-                } else {
-                    let err = v
-                        .get("error")
-                        .and_then(Value::as_str)
-                        .unwrap_or("auth failed");
-                    shared.set_status(
-                        ImBotKind::Slack,
-                        ImBotStatus::Error(format!("Slack: {err}")),
-                    );
-                    None
-                }
-            }
-            _ => {
-                shared.set_status(
-                    ImBotKind::Slack,
-                    ImBotStatus::Error("Cannot reach Slack API".to_string()),
-                );
-                None
-            }
-        };
-        let Some(ws_url) = ws_url else {
-            sleep_or_stop(&shared, backoff).await;
-            backoff = (backoff * 2).min(Duration::from_secs(30));
-            continue;
-        };
-
-        let Ok((ws_stream, _)) = tokio_tungstenite::connect_async(&ws_url).await else {
-            sleep_or_stop(&shared, backoff).await;
-            backoff = (backoff * 2).min(Duration::from_secs(30));
-            continue;
-        };
-        shared.set_status(ImBotKind::Slack, ImBotStatus::Online);
-        backoff = Duration::from_secs(3);
-
-        let (mut write, mut read) = ws_stream.split();
-        loop {
-            tokio::select! {
-                _ = shared.stop_notify.notified() => {
-                    let _ = write.close().await;
-                    return;
-                }
-                frame = read.next() => {
-                    let Some(Ok(msg)) = frame else { break; };
-                    match msg {
-                        WsMessage::Ping(p) => {
-                            let _ = write.send(WsMessage::Pong(p)).await;
-                        }
-                        WsMessage::Text(txt) => {
-                            let Ok(v) = serde_json::from_str::<Value>(&txt) else { continue; };
-                            if let Some(eid) = v.get("envelope_id").and_then(Value::as_str) {
-                                let ack = json!({ "envelope_id": eid }).to_string();
-                                let _ = write.send(WsMessage::Text(ack)).await;
-                            }
-                            if v.get("type").and_then(Value::as_str) == Some("disconnect") {
-                                break;
-                            }
-                            if v.get("type").and_then(Value::as_str) == Some("events_api") {
-                                let ev = &v["payload"]["event"];
-                                let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
-                                let has_bot = ev.get("bot_id").is_some() || ev.get("subtype").is_some();
-                                if !has_bot && matches!(ev_type, "message" | "app_mention") {
-                                    let user = ev.get("user").and_then(Value::as_str).unwrap_or("");
-                                    let channel = ev.get("channel").and_then(Value::as_str).unwrap_or("");
-                                    let text = ev.get("text").and_then(Value::as_str).unwrap_or("");
-                                    if !user.is_empty() && !channel.is_empty() && !text.is_empty() {
-                                        let reply = handle_incoming_im_message(
-                                            &shared,
-                                            ImBotKind::Slack,
-                                            user,
-                                            channel,
-                                            text,
-                                        ).await;
-                                        let _ = slack_post_message(&client, &bot_token, channel, &reply.text).await;
-                                    }
-                                }
-                            }
-                        }
-                        WsMessage::Close(_) => break,
-                        _ => {}
-                    }
-                }
-            }
-        }
-        sleep_or_stop(&shared, backoff).await;
-        backoff = (backoff * 2).min(Duration::from_secs(30));
-    }
-}
-
-async fn slack_post_message(
-    client: &Client,
-    bot_token: &str,
-    channel: &str,
-    text: &str,
-) -> Result<(), ()> {
-    client
-        .post("https://slack.com/api/chat.postMessage")
-        .header("Authorization", format!("Bearer {bot_token}"))
-        .json(&json!({
-            "channel": channel,
-            "text": truncate_im_text(text, 3500),
-        }))
-        .send()
-        .await
-        .map_err(|_| ())?;
-    Ok(())
-}
-
-// ============================================================================
-// 4. Feishu / Lark Bot (Outbound WebSocket Long Connection + Pure-Rust Protobuf)
+// 3. Feishu / Lark Bot (Outbound WebSocket Long Connection + Pure-Rust Protobuf)
 // ============================================================================
 
 fn feishu_api_base(international: bool) -> &'static str {
@@ -1590,6 +1619,67 @@ async fn feishu_send_text(
         .await
         .map_err(|_| ())?;
     Ok(())
+}
+
+pub fn build_feishu_attention_card(
+    alert: &ImAttentionAlert,
+    headline: &str,
+    tail: &str,
+    hint: &str,
+) -> Value {
+    let mut elements = Vec::new();
+    elements.push(json!({
+        "tag": "div",
+        "text": {
+            "tag": "lark_md",
+            "content": format!("**Project:** `{}`  ·  **Agent:** `{}`\n**Task:** {}", alert.project_name, alert.agent_name, alert.title)
+        }
+    }));
+    if !tail.trim().is_empty() {
+        elements.push(json!({
+            "tag": "markdown",
+            "content": format!("```\n{}\n```", truncate_im_text(tail, 1200).replace("```", "'''"))
+        }));
+    }
+    elements.push(json!({
+        "tag": "note",
+        "elements": [{ "tag": "plain_text", "content": hint }]
+    }));
+    json!({
+        "config": { "wide_screen_mode": true },
+        "header": {
+            "template": "orange",
+            "title": { "tag": "plain_text", "content": truncate_im_text(headline, 120) }
+        },
+        "elements": elements
+    })
+}
+
+async fn feishu_send_card(
+    client: &Client,
+    base: &str,
+    tenant_token: &str,
+    chat_id: &str,
+    card: &Value,
+) -> Result<(), ()> {
+    let resp = client
+        .post(format!(
+            "{base}/open-apis/im/v1/messages?receive_id_type=chat_id"
+        ))
+        .header("Authorization", format!("Bearer {tenant_token}"))
+        .json(&json!({
+            "receive_id": chat_id,
+            "msg_type": "interactive",
+            "content": card.to_string(),
+        }))
+        .send()
+        .await
+        .map_err(|_| ())?;
+    if resp.status().is_success() {
+        Ok(())
+    } else {
+        Err(())
+    }
 }
 
 async fn run_feishu_bot(shared: Arc<ImShared>) {
@@ -1931,173 +2021,26 @@ fn pb_skip_field(data: &[u8], pos: &mut usize, wire_type: u64) -> Result<(), ()>
 }
 
 // ============================================================================
-// 5. DingTalk Bot (Outbound Stream Mode — Pure JSON WebSocket)
-// ============================================================================
-
-async fn run_dingtalk_bot(shared: Arc<ImShared>) {
-    let cfg = shared.current_config(ImBotKind::DingTalk);
-    let client_id = cfg.primary_secret.trim().to_string();
-    let client_secret = cfg.secondary_secret.trim().to_string();
-    if client_id.is_empty() || client_secret.is_empty() {
-        shared.set_status(
-            ImBotKind::DingTalk,
-            ImBotStatus::Error("Need both Client ID and Client Secret".to_string()),
-        );
-        return;
-    }
-    let Ok(client) = build_http_client(None) else {
-        return;
-    };
-    let mut backoff = Duration::from_secs(3);
-
-    while !shared.stop.load(Ordering::Acquire) {
-        shared.set_status(ImBotKind::DingTalk, ImBotStatus::Connecting);
-        let open_res = client
-            .post("https://api.dingtalk.com/v1.0/gateway/connections/open")
-            .json(&json!({
-                "clientId": client_id,
-                "clientSecret": client_secret,
-                "subscriptions": [{ "type": "CALLBACK", "topic": "/v1.0/im/bot/messages/get" }],
-                "ua": "breso-rust/0.1.0"
-            }))
-            .send()
-            .await;
-
-        let ws_url = match open_res {
-            Ok(r) if r.status().is_success() => {
-                let v = r.json::<Value>().await.unwrap_or_default();
-                match (
-                    v.get("endpoint").and_then(Value::as_str),
-                    v.get("ticket").and_then(Value::as_str),
-                ) {
-                    (Some(ep), Some(tk)) => Some(format!("{ep}?ticket={tk}")),
-                    _ => {
-                        shared.set_status(
-                            ImBotKind::DingTalk,
-                            ImBotStatus::Error(
-                                "DingTalk returned empty stream endpoint".to_string(),
-                            ),
-                        );
-                        None
-                    }
-                }
-            }
-            Ok(r) => {
-                shared.set_status(
-                    ImBotKind::DingTalk,
-                    ImBotStatus::Error(format!("DingTalk HTTP {}", r.status().as_u16())),
-                );
-                None
-            }
-            Err(_) => {
-                shared.set_status(
-                    ImBotKind::DingTalk,
-                    ImBotStatus::Error("Cannot reach DingTalk API".to_string()),
-                );
-                None
-            }
-        };
-        let Some(ws_url) = ws_url else {
-            sleep_or_stop(&shared, backoff).await;
-            backoff = (backoff * 2).min(Duration::from_secs(30));
-            continue;
-        };
-
-        let Ok((ws_stream, _)) = tokio_tungstenite::connect_async(&ws_url).await else {
-            sleep_or_stop(&shared, backoff).await;
-            backoff = (backoff * 2).min(Duration::from_secs(30));
-            continue;
-        };
-        shared.set_status(ImBotKind::DingTalk, ImBotStatus::Online);
-        backoff = Duration::from_secs(3);
-
-        let (mut write, mut read) = ws_stream.split();
-        loop {
-            tokio::select! {
-                _ = shared.stop_notify.notified() => {
-                    let _ = write.close().await;
-                    return;
-                }
-                frame = read.next() => {
-                    let Some(Ok(msg)) = frame else { break; };
-                    match msg {
-                        WsMessage::Ping(p) => {
-                            let _ = write.send(WsMessage::Pong(p)).await;
-                        }
-                        WsMessage::Text(txt) => {
-                            let Ok(v) = serde_json::from_str::<Value>(&txt) else { continue; };
-                            let msg_type = v.get("type").and_then(Value::as_str).unwrap_or("");
-                            let topic = v.pointer("/headers/topic").and_then(Value::as_str).unwrap_or("");
-                            let msg_id = v.pointer("/headers/messageId").and_then(Value::as_str).unwrap_or("");
-                            let raw_data = v.get("data").and_then(Value::as_str).unwrap_or("{}");
-
-                            if msg_type == "SYSTEM" && topic == "ping" {
-                                let pong = json!({
-                                    "code": 200,
-                                    "headers": { "contentType": "application/json", "messageId": msg_id },
-                                    "message": "OK",
-                                    "data": raw_data
-                                }).to_string();
-                                if write.send(WsMessage::Text(pong)).await.is_err() {
-                                    break;
-                                }
-                            } else if msg_type == "SYSTEM" && topic == "disconnect" {
-                                break;
-                            } else if msg_type == "CALLBACK" {
-                                let ack = json!({
-                                    "code": 200,
-                                    "headers": { "contentType": "application/json", "messageId": msg_id },
-                                    "message": "OK",
-                                    "data": "{}"
-                                }).to_string();
-                                let _ = write.send(WsMessage::Text(ack)).await;
-
-                                let Ok(ev) = serde_json::from_str::<Value>(raw_data) else { continue; };
-                                let sender = ev.get("senderStaffId")
-                                    .or_else(|| ev.get("senderId"))
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("");
-                                let webhook = ev.get("sessionWebhook").and_then(Value::as_str).unwrap_or("");
-                                let text = ev.pointer("/text/content").and_then(Value::as_str).unwrap_or("");
-                                if !sender.is_empty() && !webhook.is_empty() && !text.is_empty() {
-                                    let reply = handle_incoming_im_message(
-                                        &shared,
-                                        ImBotKind::DingTalk,
-                                        sender,
-                                        webhook,
-                                        text,
-                                    ).await;
-                                    let _ = dingtalk_reply_webhook(&client, webhook, &reply.text).await;
-                                }
-                            }
-                        }
-                        WsMessage::Close(_) => break,
-                        _ => {}
-                    }
-                }
-            }
-        }
-        sleep_or_stop(&shared, backoff).await;
-        backoff = (backoff * 2).min(Duration::from_secs(30));
-    }
-}
-
-async fn dingtalk_reply_webhook(client: &Client, webhook: &str, text: &str) -> Result<(), ()> {
-    client
-        .post(webhook)
-        .json(&json!({
-            "msgtype": "text",
-            "text": { "content": truncate_im_text(text, 3500) }
-        }))
-        .send()
-        .await
-        .map_err(|_| ())?;
-    Ok(())
-}
-
-// ============================================================================
 // Utilities
 // ============================================================================
+
+fn spawn_sleep_inhibitor() -> Option<Child> {
+    #[cfg(target_os = "macos")]
+    {
+        let pid = std::process::id().to_string();
+        std::process::Command::new("/usr/bin/caffeinate")
+            .args(["-i", "-w", &pid])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
 
 async fn sleep_or_stop(shared: &ImShared, dur: Duration) {
     tokio::select! {
@@ -2212,5 +2155,34 @@ mod tests {
         );
         // Pairing code rotated after one-time use
         assert_ne!(*shared.pairing_code.lock().unwrap(), "654321".to_string());
+    }
+
+    #[test]
+    fn parses_new_task_args_and_builds_feishu_interactive_card() {
+        assert_eq!(parse_new_task_args(""), None);
+        assert_eq!(
+            parse_new_task_args("breso"),
+            Some(("breso".to_string(), None, None))
+        );
+        assert_eq!(
+            parse_new_task_args("breso claude run all unit tests"),
+            Some((
+                "breso".to_string(),
+                Some("claude".to_string()),
+                Some("run all unit tests".to_string()),
+            ))
+        );
+
+        let alert = ImAttentionAlert {
+            session_id: "s1".to_string(),
+            project_name: "breso".to_string(),
+            agent_name: "Claude Code".to_string(),
+            title: "ship IM bots".to_string(),
+            clean_tail: "Apply patch? [y/N]".to_string(),
+            actions: Vec::new(),
+        };
+        let card = build_feishu_attention_card(&alert, "Waiting", &alert.clean_tail, "Reply /yes");
+        assert_eq!(card["header"]["template"], "orange");
+        assert_eq!(card["elements"].as_array().unwrap().len(), 3);
     }
 }

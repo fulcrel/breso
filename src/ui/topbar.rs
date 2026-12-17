@@ -608,19 +608,31 @@ impl BresoWorkspace {
             );
         }
 
-        // Mobile Remote Control status pill / quick entry
-        let remote_snap = self.remote_control.as_ref().map(|r| r.snapshot());
-        let (remote_active, remote_starting, remote_err, remote_online_cnt) = match &remote_snap {
-            Some(s) => match s.phase {
-                crate::remote_control::RemoteServerPhase::Running => {
-                    (true, false, false, s.connected_device_ids.len())
+        // Outbound IM Bot Remote Control status pill / quick entry (zero public ports)
+        let im_snap = self.im_bot_manager.as_ref().map(|m| m.snapshot());
+        let (im_online_cnt, im_connecting, im_err) = match &im_snap {
+            Some(s) => {
+                let mut online = 0usize;
+                let mut connecting = false;
+                let mut err = false;
+                for k in crate::models::ImBotKind::ALL {
+                    if !self.config.remote_control.im_bots.get(k).enabled {
+                        continue;
+                    }
+                    match s.statuses.get(&k) {
+                        Some(crate::im_bot::ImBotStatus::Online) => online += 1,
+                        Some(crate::im_bot::ImBotStatus::Connecting) => connecting = true,
+                        Some(crate::im_bot::ImBotStatus::Error(_)) => err = true,
+                        _ => {}
+                    }
                 }
-                crate::remote_control::RemoteServerPhase::Starting => (false, true, false, 0),
-                crate::remote_control::RemoteServerPhase::Error { .. } => (false, false, true, 0),
-                crate::remote_control::RemoteServerPhase::Stopped => (false, false, false, 0),
-            },
-            None => (false, false, false, 0),
+                (online, connecting, err)
+            }
+            None => (0, false, false),
         };
+        let remote_active = im_online_cnt > 0;
+        let remote_starting = !remote_active && im_connecting;
+        let remote_err = !remote_active && !remote_starting && im_err;
         stage_tools = stage_tools.child(
             div()
                 .h(px(22.0))
@@ -663,17 +675,11 @@ impl BresoWorkspace {
                 ))
                 .when(remote_active || remote_starting || remote_err, |d| {
                     let lbl = if remote_err {
-                        lang.t("Offline", "已断开").to_string()
+                        lang.t("IM Err", "IM 异常").to_string()
                     } else if remote_starting {
-                        lang.t("Linking…", "连接中…").to_string()
-                    } else if remote_online_cnt > 0 {
-                        if lang.is_zh() {
-                            format!("{remote_online_cnt} 在线")
-                        } else {
-                            format!("{remote_online_cnt} live")
-                        }
+                        lang.t("IM…", "连接中…").to_string()
                     } else {
-                        lang.t("Remote", "遥控").to_string()
+                        format!("IM {im_online_cnt}")
                     };
                     d.child(
                         div()

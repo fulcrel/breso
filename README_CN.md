@@ -22,7 +22,7 @@
   <strong>简体中文</strong> ·
   <a href="#快速开始">快速开始</a> ·
   <a href="#为什么选择-breso">方案对比</a> ·
-  <a href="#手机远程扫码操控">手机远程操控</a> ·
+  <a href="#im-机器人手机远程操控">手机远程操控</a> ·
   <a href="SECURITY.md">安全与零遥测审计</a>
 </p>
 
@@ -43,7 +43,7 @@
 | **运行时与空闲开销** | 纯 Rust + GPUI（`Metal` / `DX11` / `Vulkan`），**空闲 0 Hz CPU** | 原生 | Electron / Chromium / WebView |
 | **多仓库 Agent 态势感知** | 内置状态点、Mission Control 全局视图、待审批队列、`变更/链接/文件` 抽屉 | 依赖手工标签或 tmux 脚本 | 内置（资源占用较重） |
 | **远程 SSH 主机** | 零服务端原生 SSH 项目（`~/.ssh/config`、系统钥匙串密码、可选 `tmux`） | 手工开 SSH 标签 | 往往需在远端安装守护进程 |
-| **手机远程操控** | 内置一键扫码 PWA + Tailscale / Cloudflare / 固定端口（`frp`/`ngrok`） | 需自行搭中继工具 | 依赖云账号或不支持 |
+| **手机远程操控** | 纯出站 IM 机器人（**Telegram / 飞书·Lark / Discord / 通用 Webhook**），零公网端口、自带原生推送与语音 | 需自行搭中继工具 | 依赖云账号或不支持 |
 | **会话级代理热切换** | 内置本地 HTTP/CONNECT + SOCKS5 路由（无需重启会话） | 改环境变量后需重启 | 全局切换或无内置路由 |
 | **中文 IME 与 Shell 配置** | 原生系统输入法精准定位、不侵入修改 `.zshrc` | 原生 | 偶发输入法卡顿或改写配置 |
 | **遥测与云账号** | **严格零遥测、免账号** | 零遥测 | 多为默认上报或强绑账号 |
@@ -94,15 +94,15 @@ bash scripts/bundle_macos.sh
 - **严格的按目录恢复历史会话**：精准按当前工作目录匹配 `Claude Code`、`Codex`、`Gemini CLI`、`Antigravity (agy)`、`OpenCode` 的历史会话，彻底杜绝跨仓库串目录。
 - **极客终端细节**：原生中文 IME 候选框跟随、macOS 自动同步 **Match iTerm2** 配色与字体、4 套桌面皮肤 + 8 套终端主题、回滚搜索（`⌘F`）、`⌘+点击` / `Ctrl+点击` 直开终端链接与含空格/中文的本地文件路径、`Shift+Enter` 软换行，以及 **English / 简体中文** 实时界面切换。
 
-### 2. 零服务器手机远程扫码操控
-<a id="手机远程扫码操控"></a>
-- **一键扫码即用**：点击顶栏手机图标即可启动内置纯 Rust HTTP + RFC 6455 WebSocket 移动端 PWA，4G/5G 手机扫码直接查看输出与下发指令；手机无需安装任何 App，一次性配对码 + SHA-256 哈希 `HttpOnly` Cookie 鉴权。
-- **实测公网连通性，拒绝“假绿”**：默认零配置通道优先使用系统自带 `ssh → localhost.run`，网络受限时自动兜底 `cloudflared --protocol http2`；展示二维码前会实测 `<public_url>/api/health` 连通性，运行中断连自动亮红并弹出桌面提醒。
-- **进阶稳定通道（`设置 → 手机远程`）**：
-  - **自动零配置（默认）**：下载即用，零账号零服务器。
-  - **Tailscale（24/7 固定私有 HTTPS）**：自动探测本机 Tailscale 状态并通过 `tailscale serve` 映射固定加密域名。
-  - **Cloudflare 固定域名**：使用你自己的 Cloudflare Zero Trust Tunnel Token（严格通过 `TUNNEL_TOKEN` 环境变量传入，绝不出现在命令行或日志中），免费获得 24/7 固定公网域名。
-  - **自定义固定端口**：固定监听 `127.0.0.1:<port>`（默认 `41900`），原生兼容 **frp**、**ngrok**、**Caddy**、**Nginx** 等任意反向代理。
+### 2. 零公网端口 IM 机器人手机远程操控
+<a id="im-机器人手机远程操控"></a>
+- **4 大平台纯出站直连（零隧道、零服务器、零公网端口）**：在 **设置 → 手机远程** 中直接接入 **Telegram**、**飞书 / Lark（出站长连接 WS）**、**Discord** 或 **通用 Webhook**（自动适配企微/钉钉/飞书群机器人与自定义 JSON）。所有连接均由桌面端主动出站建立，彻底告别公网隧道限流与断连。
+- **锁屏原生推送 & 交互式卡片审批**：当任意 Agent 等待审批（`Attention`）时，Breso 直接从 `alacritty_terminal` 提取干净的渲染帧（自动过滤原始 TUI 动画/光标噪声）推送到手机 —— Telegram / Discord 自带快捷按钮，飞书自动发送原生 **交互式卡片（Interactive Card）**。
+- **全能远程指令 + 原生语音输入**：发送一次 6 位 `/pair <配对码>` 完成安全绑定，即可直接用手机原生语音转文字或以下指令远程指挥桌面 Agent：
+  - `/list` 与 `/use <序号>` — 查看全部本地/SSH 任务并切换当前会话
+  - `/projects` 与 `/new <项目> [agent] [指令]` — 远程新建并启动编码任务
+  - `/tail [行数]` 与 `/diff` — 查看干净输出快照或工作区 Git 变更与 Diff 摘要
+  - `/yes` `/no` `/enter` `/esc` `/stop` — 一键审批/中断，并支持 macOS 机器人在线期间自动防休眠（`caffeinate -i`）。
 
 ### 3. 零服务端 Remote SSH 与可选 Git Worktree 隔离
 - **远程 SSH 项目一等公民**：直接基于本机 OpenSSH 与 `~/.ssh/config` 连接 Linux 开发机、GPU 服务器或跳板机，无需在远端上传任何服务端二进制；支持 `.pem` 密钥、密码安全存入 **macOS 钥匙串 / Windows 凭据管理器**（通过 `SSH_ASKPASS` 自动填充）、远端 Agent 自动探测、可选 `tmux` 保活、`-R` 反向代理热切换以及按需远端 Git Diff 与文件预览。
@@ -178,7 +178,7 @@ bash scripts/bundle_macos.sh
 
 ## 安全审计与测试验证
 
-- 完整本地威胁模型、环回 Hook 鉴权、手机远程 Token 哈希与 10 秒零遥测自查步骤见 [SECURITY.md](SECURITY.md)。
+- 完整本地威胁模型、环回 Hook 鉴权、零公网端口 IM 机器人 `/pair` 授权与 10 秒零遥测自查步骤见 [SECURITY.md](SECURITY.md)。
 - 本地验证命令：
 
 ```bash

@@ -9,7 +9,7 @@ use crate::git_info::read_git_branch;
 use crate::git_ops::{self, GitCmdOutput, GitRepoStatus};
 use crate::git_worktree;
 use crate::hook_server::HookServer;
-use crate::im_bot::{ImAttentionAlert, ImBotManagerHandle, ImBotWorkspaceAction};
+use crate::im_bot::{ImAttentionAlert, ImBotActionReply, ImBotManagerHandle, ImBotWorkspaceAction};
 use crate::ipc_server::{
     IpcCommand, IpcEnvelope, IpcListResponse, IpcProjectSummary, IpcResponse, IpcSessionSummary,
 };
@@ -17,18 +17,13 @@ use crate::iterm_profile::{load_iterm2_default_visual_profile, ItermVisualProfil
 use crate::models::{
     AgentHookKind, AgentPreset, AppConfig, AppSkin, DetectedAgent, DetectedEnvironment,
     ExternalTerminalKind, ImBotKind, LaunchMode, PersistedTask, Project, ProjectGroup, ProxyMode,
-    ProxyProbeResult, ProxyProfile, RemoteAccessMode, RemoteTransportKind, SessionInfo,
-    SessionStatus, UiLanguage, WorkspaceTarget,
+    ProxyProbeResult, ProxyProfile, SessionInfo, SessionStatus, UiLanguage, WorkspaceTarget,
 };
 use crate::notifications;
 use crate::platform;
 use crate::proxy_router::{resolve_route_policy, ProxyRouterManager, RoutePolicy};
 use crate::pty_shell::{
     probe_agent_folder_history, resolve_agent_folder_resume, FolderHistoryState, FolderResumePlan,
-};
-use crate::remote_control::{
-    probe_tailscale_status, RemoteAction, RemoteControlHandle, RemoteServerPhase,
-    TailscaleProbeResult,
 };
 use crate::remote_ssh::{self, SshConfigHost};
 use crate::session_manager::{LiveTerminalSession, SessionManager, SpawnSessionRequest};
@@ -312,16 +307,6 @@ pub struct BresoWorkspace {
     pub agent_args_input: Entity<TextInput>,
     pub agent_resume_input: Entity<TextInput>,
     pub agent_hook_kind: AgentHookKind,
-
-    // Mobile Remote Control (zero-server embedded PWA + Auto / Tailscale / Cloudflare Named / Custom)
-    pub remote_control: Option<RemoteControlHandle>,
-    pub remote_custom_url_input: Entity<TextInput>,
-    pub remote_cf_token_input: Entity<TextInput>,
-    pub remote_local_port_input: Entity<TextInput>,
-    pub remote_tailscale_probe: Option<TailscaleProbeResult>,
-    pub remote_tailscale_probing: bool,
-    last_remote_devices_gen: u64,
-    last_remote_was_running: bool,
 
     // Multi-Platform Outbound IM Bots & Webhook Remote Channels
     pub im_bot_manager: Option<ImBotManagerHandle>,
@@ -734,38 +719,6 @@ impl BresoWorkspace {
                     this.check_and_send_attention_notifications(cx);
                     dirty = true;
                 }
-                if let Some(ref rc) = this.remote_control {
-                    let snap = rc.snapshot();
-                    match snap.phase {
-                        RemoteServerPhase::Running => {
-                            this.last_remote_was_running = true;
-                        }
-                        RemoteServerPhase::Error { .. } => {
-                            if this.last_remote_was_running {
-                                this.last_remote_was_running = false;
-                                let msg = this
-                                    .t(
-                                        "Phone remote disconnected — click the phone icon to reconnect",
-                                        "手机远程连接已断开，点击顶栏手机图标重连",
-                                    )
-                                    .to_string();
-                                this.set_toast(msg, true, cx);
-                                dirty = true;
-                            }
-                        }
-                        RemoteServerPhase::Starting | RemoteServerPhase::Stopped => {
-                            this.last_remote_was_running = false;
-                        }
-                    }
-                    if snap.devices_dirty_gen != this.last_remote_devices_gen {
-                        this.last_remote_devices_gen = snap.devices_dirty_gen;
-                        this.config.remote_control.paired_devices = snap.paired_devices;
-                        this.save_config_now(cx);
-                        dirty = true;
-                    }
-                } else {
-                    this.last_remote_was_running = false;
-                }
                 if let Some(ref im) = this.im_bot_manager {
                     let snap = im.snapshot();
                     if snap.config_dirty_gen != this.last_im_bots_dirty_gen {
@@ -1040,41 +993,6 @@ impl BresoWorkspace {
                 })
         });
 
-        let initial_custom_remote = config
-            .remote_control
-            .custom_public_url
-            .clone()
-            .unwrap_or_default();
-        let remote_custom_url_input = cx.new(|cx| {
-            let mut ti = TextInput::new("https://breso.yourdomain.com", cx).with_font_size(11.5);
-            if !initial_custom_remote.is_empty() {
-                ti.set_text(initial_custom_remote, cx);
-            }
-            ti
-        });
-        let initial_cf_token = config
-            .remote_control
-            .cloudflare_tunnel_token
-            .clone()
-            .unwrap_or_default();
-        let remote_cf_token_input = cx.new(|cx| {
-            let mut ti = TextInput::new("eyJhIjoi... (Cloudflare Zero Trust Tunnel Token)", cx)
-                .with_font_size(11.5)
-                .with_masked(true);
-            if !initial_cf_token.is_empty() {
-                ti.set_text(initial_cf_token, cx);
-            }
-            ti
-        });
-        let initial_remote_port = config
-            .remote_control
-            .effective_fixed_local_port()
-            .to_string();
-        let remote_local_port_input = cx.new(|cx| {
-            let mut ti = TextInput::new("41900", cx).with_font_size(11.5);
-            ti.set_text(initial_remote_port, cx);
-            ti
-        });
         let initial_im_kind = ImBotKind::Telegram;
         let initial_im_ch = config.remote_control.im_bots.get(initial_im_kind).clone();
         let im_bot_primary_input = cx.new(|cx| {
@@ -1184,14 +1102,6 @@ impl BresoWorkspace {
             agent_args_input,
             agent_resume_input,
             agent_hook_kind: AgentHookKind::None,
-            remote_control: None,
-            remote_custom_url_input,
-            remote_cf_token_input,
-            remote_local_port_input,
-            remote_tailscale_probe: None,
-            remote_tailscale_probing: false,
-            last_remote_devices_gen: 0,
-            last_remote_was_running: false,
             im_bot_manager: None,
             im_bot_selected_kind: initial_im_kind,
             im_bot_primary_input,
@@ -1236,9 +1146,6 @@ impl BresoWorkspace {
             .update(cx, |tv, cx| tv.set_language(language, cx));
         self.companion_terminal_view
             .update(cx, |tv, cx| tv.set_language(language, cx));
-        if let Some(ref rc) = self.remote_control {
-            rc.set_language(language);
-        }
         if let Some(ref im) = self.im_bot_manager {
             im.set_language(language);
         }
@@ -3812,21 +3719,11 @@ impl BresoWorkspace {
             .map(|s| s.id.clone())
     }
 
-    pub fn open_remote_control_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_remote_control_modal(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.open_context_menu = None;
         self.proxy_menu_open = false;
         self.external_menu_open = false;
         self.modal = ActiveModal::RemoteControl;
-        // Always FullControl + keep-awake; preserve the user's chosen channel from Settings → Remote
-        // (defaults to Auto Zero-Config; legacy LanDirect normalizes to Auto).
-        if self.config.remote_control.preferred_transport == RemoteTransportKind::LanDirect {
-            self.config.remote_control.preferred_transport = RemoteTransportKind::CloudflareTunnel;
-        }
-        self.config.remote_control.default_access_mode = RemoteAccessMode::FullControl;
-        self.config.remote_control.prevent_sleep_while_active = true;
-        if self.remote_control.is_none() {
-            self.start_remote_control(window, cx);
-        }
         cx.notify();
     }
 
@@ -3837,229 +3734,28 @@ impl BresoWorkspace {
         self.modal = ActiveModal::Settings {
             tab: SettingsTab::Remote,
         };
-        self.probe_tailscale_async(cx);
         cx.notify();
     }
 
-    pub fn probe_tailscale_async(&mut self, cx: &mut Context<Self>) {
-        if self.remote_tailscale_probing {
-            return;
-        }
-        self.remote_tailscale_probing = true;
-        cx.notify();
-        cx.spawn(async move |weak, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { probe_tailscale_status() })
-                .await;
-            let _ = weak.update(cx, |this, cx| {
-                this.remote_tailscale_probing = false;
-                this.remote_tailscale_probe = Some(res);
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub fn set_remote_transport(&mut self, transport: RemoteTransportKind, cx: &mut Context<Self>) {
-        self.config.remote_control.preferred_transport = transport;
-        if transport == RemoteTransportKind::Tailscale {
-            self.probe_tailscale_async(cx);
-        }
+    pub fn toggle_remote_prevent_sleep(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.config.remote_control.prevent_sleep_while_active =
+            !self.config.remote_control.prevent_sleep_while_active;
         self.save_config_now(cx);
-        cx.notify();
-    }
-
-    fn sync_remote_inputs_to_config(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
-        let custom_txt = self
-            .remote_custom_url_input
-            .read(cx)
-            .text()
-            .trim()
-            .to_string();
-        self.config.remote_control.custom_public_url = if custom_txt.is_empty() {
-            None
+        if self.config.remote_control.im_bots.any_enabled() {
+            self.restart_im_bot_manager(window, cx);
+        }
+        let msg = if self.config.remote_control.prevent_sleep_while_active {
+            self.t(
+                "Sleep prevention enabled while IM bots run",
+                "已开启 IM 机器人运行期间防休眠",
+            )
         } else {
-            Some(custom_txt)
-        };
-
-        let token_txt = self
-            .remote_cf_token_input
-            .read(cx)
-            .text()
-            .trim()
-            .to_string();
-        self.config.remote_control.cloudflare_tunnel_token = if token_txt.is_empty() {
-            None
-        } else {
-            Some(token_txt)
-        };
-
-        let port_txt = self
-            .remote_local_port_input
-            .read(cx)
-            .text()
-            .trim()
-            .to_string();
-        if port_txt.is_empty() {
-            self.config.remote_control.custom_local_port = None;
-        } else {
-            let port = port_txt.parse::<u16>().map_err(|_| {
-                self.t(
-                    "Local port must be a number between 1024 and 65535",
-                    "本地固定端口必须是 1024–65535 之间的数字",
-                )
-                .to_string()
-            })?;
-            if port < 1024 {
-                return Err(self
-                    .t(
-                        "Local port must be between 1024 and 65535",
-                        "本地固定端口必须在 1024–65535 之间",
-                    )
-                    .to_string());
-            }
-            self.config.remote_control.custom_local_port = Some(port);
+            self.t(
+                "Sleep prevention disabled",
+                "已关闭 IM 机器人运行期间防休眠",
+            )
         }
-        Ok(())
-    }
-
-    pub fn save_remote_settings_and_apply(
-        &mut self,
-        open_qr: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Err(err) = self.sync_remote_inputs_to_config(cx) {
-            self.set_toast(err, true, cx);
-            cx.notify();
-            return;
-        }
-        self.save_config_now(cx);
-        let was_active = self.remote_control.is_some();
-        if was_active || open_qr {
-            if was_active {
-                self.stop_remote_control(cx);
-            }
-            if open_qr {
-                self.modal = ActiveModal::RemoteControl;
-            }
-            self.start_remote_control(window, cx);
-        } else {
-            let msg = self
-                .t("Remote channel settings saved", "手机远程通道设置已保存")
-                .to_string();
-            self.set_toast(msg, false, cx);
-        }
-        cx.notify();
-    }
-
-    pub fn start_remote_control(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.remote_control.is_some() {
-            return;
-        }
-        if let Err(err) = self.sync_remote_inputs_to_config(cx) {
-            self.set_toast(err, true, cx);
-            cx.notify();
-            return;
-        }
-        self.save_config_now(cx);
-
-        match RemoteControlHandle::start(
-            &self.runtime,
-            &self.config.remote_control,
-            self.config.language,
-            Arc::clone(&self.sessions),
-            Arc::clone(&self.sessions.ui_version),
-        ) {
-            Ok((handle, action_rx)) => {
-                self.last_remote_devices_gen = 0;
-                self.last_remote_was_running = false;
-                self.remote_control = Some(handle);
-                let weak_rc = cx.weak_entity();
-                window
-                    .spawn(cx, async move |cx| loop {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(35))
-                            .await;
-                        let mut batch = Vec::new();
-                        let mut disconnected = false;
-                        loop {
-                            match action_rx.try_recv() {
-                                Ok(env) => batch.push(env),
-                                Err(mpsc::TryRecvError::Empty) => break,
-                                Err(mpsc::TryRecvError::Disconnected) => {
-                                    disconnected = true;
-                                    break;
-                                }
-                            }
-                        }
-                        for env in batch {
-                            let _ = cx.update(|window, app| {
-                                let resp = weak_rc
-                                    .update(app, |this, cx| {
-                                        this.handle_remote_action(env.action, window, cx)
-                                    })
-                                    .unwrap_or_else(|_| {
-                                        serde_json::json!({ "ok": false, "error": "Workspace closed" })
-                                    });
-                                let _ = env.reply.send(resp);
-                            });
-                        }
-                        if disconnected {
-                            break;
-                        }
-                    })
-                    .detach();
-                let msg = self
-                    .t("Starting Mobile Remote Control...", "正在启动手机远程控制…")
-                    .to_string();
-                self.set_toast(msg, false, cx);
-                cx.notify();
-            }
-            Err(e) => {
-                self.set_toast(e, true, cx);
-                cx.notify();
-            }
-        }
-    }
-
-    pub fn stop_remote_control(&mut self, cx: &mut Context<Self>) {
-        if let Some(rc) = self.remote_control.take() {
-            rc.shutdown();
-            let msg = self
-                .t("Mobile Remote Control stopped", "手机远程控制已停止")
-                .to_string();
-            self.set_toast(msg, false, cx);
-            cx.notify();
-        }
-    }
-
-    pub fn revoke_paired_device(&mut self, device_id: &str, cx: &mut Context<Self>) {
-        if let Some(ref rc) = self.remote_control {
-            rc.revoke_device(device_id);
-        }
-        self.config
-            .remote_control
-            .paired_devices
-            .retain(|d| d.id != device_id);
-        self.save_config_now(cx);
-        let msg = self
-            .t("Device revoked & disconnected", "已吊销并断开该设备")
-            .to_string();
-        self.set_toast(msg, false, cx);
-        cx.notify();
-    }
-
-    pub fn revoke_all_paired_devices(&mut self, cx: &mut Context<Self>) {
-        if let Some(ref rc) = self.remote_control {
-            rc.revoke_all_devices();
-        }
-        self.config.remote_control.paired_devices.clear();
-        self.save_config_now(cx);
-        let msg = self
-            .t("All mobile devices revoked", "已断开并吊销所有手机设备")
-            .to_string();
+        .to_string();
         self.set_toast(msg, false, cx);
         cx.notify();
     }
@@ -4188,6 +3884,7 @@ impl BresoWorkspace {
         let (handle, action_rx) = ImBotManagerHandle::start(
             &self.runtime,
             &self.config.remote_control.im_bots,
+            self.config.remote_control.prevent_sleep_while_active,
             self.config.language,
             Arc::clone(&self.sessions),
             Arc::clone(&self.sessions.ui_version),
@@ -4215,15 +3912,12 @@ impl BresoWorkspace {
                 }
                 for env in batch {
                     let _ = cx.update(|window, app| {
-                        let ok = weak_im
-                            .update(app, |this, cx| match env.action {
-                                ImBotWorkspaceAction::ResumeSession { session_id } => {
-                                    this.resume_session(&session_id, false, window, cx);
-                                    true
-                                }
+                        let reply = weak_im
+                            .update(app, |this, cx| {
+                                this.handle_im_bot_action(env.action, window, cx)
                             })
-                            .unwrap_or(false);
-                        let _ = env.reply.send(ok);
+                            .unwrap_or(ImBotActionReply::Ack);
+                        let _ = env.reply.send(reply);
                     });
                 }
                 if disconnected {
@@ -4233,270 +3927,197 @@ impl BresoWorkspace {
             .detach();
     }
 
-    fn handle_remote_action(
+    fn handle_im_bot_action(
         &mut self,
-        action: RemoteAction,
+        action: ImBotWorkspaceAction,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> serde_json::Value {
+    ) -> ImBotActionReply {
+        let is_zh = self.config.language.is_zh();
         match action {
-            RemoteAction::GetState {
-                device_name,
-                access_mode,
-            } => {
-                let proj_names: HashMap<&str, &str> = self
-                    .config
-                    .projects
-                    .iter()
-                    .map(|p| (p.id.as_str(), p.name.as_str()))
-                    .collect();
-                let projects: Vec<serde_json::Value> = self
-                    .config
-                    .projects
-                    .iter()
-                    .map(|p| {
-                        serde_json::json!({
-                            "id": p.id,
-                            "name": p.name,
-                            "path": p.path,
-                            "is_ssh": p.target.is_ssh(),
-                            "default_agent_id": p.default_agent_id,
-                        })
-                    })
-                    .collect();
-                let agents: Vec<serde_json::Value> = self
+            ImBotWorkspaceAction::ResumeSession { session_id } => {
+                self.resume_session(&session_id, false, window, cx);
+                ImBotActionReply::Ack
+            }
+            ImBotWorkspaceAction::ListProjectsAndAgents => {
+                let mut out = String::new();
+                out.push_str(if is_zh {
+                    "📁 可用项目：\n"
+                } else {
+                    "📁 Projects:\n"
+                });
+                if self.config.projects.is_empty() {
+                    out.push_str(if is_zh {
+                        "  （暂无项目，请在桌面端添加）\n"
+                    } else {
+                        "  (No projects yet — add one on desktop)\n"
+                    });
+                } else {
+                    for (idx, p) in self.config.projects.iter().enumerate() {
+                        let ssh_tag = if p.target.is_ssh() { " [SSH]" } else { "" };
+                        out.push_str(&format!("  {}. {}{}\n", idx + 1, p.name, ssh_tag));
+                    }
+                }
+                out.push_str(if is_zh {
+                    "\n🤖 可用 Agent：\n"
+                } else {
+                    "\n🤖 Agents:\n"
+                });
+                let agent_list: Vec<String> = self
                     .config
                     .agents
                     .iter()
-                    .map(|a| serde_json::json!({ "id": a.id, "name": a.name }))
+                    .map(|a| format!("{} ({})", a.id, a.name))
                     .collect();
-                let sessions: Vec<serde_json::Value> = self
-                    .all_session_infos()
-                    .into_iter()
-                    .map(|s| {
-                        let status_str = match s.status {
-                            SessionStatus::Starting => "starting",
-                            SessionStatus::Running => "running",
-                            SessionStatus::Idle => "idle",
-                            SessionStatus::Attention => "attention",
-                            SessionStatus::Stopped => "stopped",
-                            SessionStatus::Exited => "exited",
-                        };
-                        let (tail_preview, artifacts_count, started_at) = self
-                            .sessions
-                            .get(&s.id)
-                            .map(|live| {
-                                (
-                                    live.tail_plain_text(4),
-                                    live.artifacts_count(),
-                                    live.started_at_secs(),
-                                )
-                            })
-                            .unwrap_or_default();
-                        serde_json::json!({
-                            "id": s.id,
-                            "project_id": s.project_id,
-                            "project_name": proj_names.get(s.project_id.as_str()).copied().unwrap_or("Workspace"),
-                            "title": s.title,
-                            "agent_id": s.agent_id,
-                            "agent_name": s.agent_name,
-                            "status": status_str,
-                            "cwd": s.cwd,
-                            "git_branch": s.git_branch,
-                            "worktree_branch": s.worktree_branch,
-                            "is_live": s.is_live,
-                            "is_ssh": s.target.is_ssh(),
-                            "is_active": self.active_session_id.as_deref() == Some(s.id.as_str()),
-                            "tail_preview": tail_preview,
-                            "artifacts_count": artifacts_count,
-                            "last_active_at": started_at,
-                        })
-                    })
-                    .collect();
-                let lang_str = if self.config.language.is_zh() {
-                    "zh-CN"
+                out.push_str(&format!("  {}\n", agent_list.join(" · ")));
+                out.push_str(if is_zh {
+                    "\n示例：/new <项目名> [agent] [任务指令]"
                 } else {
-                    "en"
-                };
-                serde_json::json!({
-                    "ok": true,
-                    "language": lang_str,
-                    "device_name": device_name,
-                    "access_mode": access_mode,
-                    "projects": projects,
-                    "agents": agents,
-                    "sessions": sessions,
-                })
+                    "\nExample: /new <project> [agent] [prompt]"
+                });
+                ImBotActionReply::Text(out)
             }
-            RemoteAction::GetSessionArtifacts { session_id } => {
+            ImBotWorkspaceAction::GetSessionDiffSummary { session_id } => {
                 let Some(sess) = self.sessions.get(&session_id) else {
-                    return serde_json::json!({ "ok": false, "error": "Session not found" });
+                    return ImBotActionReply::Text(
+                        if is_zh {
+                            "未找到活跃任务，请先 /list 查看任务。"
+                        } else {
+                            "Active task not found. Send /list first."
+                        }
+                        .to_string(),
+                    );
                 };
                 let info = sess.info_snapshot();
-                let snap = sess.artifacts_snapshot();
-                let git_changes: Vec<serde_json::Value> = if !info.target.is_ssh() {
-                    let act = read_workspace_file_activity(&info.cwd, sess.started_at_secs());
-                    act.git_changes
-                        .into_iter()
-                        .map(|c| {
-                            let kind_code = match c.kind {
-                                ChangeKind::Added => "A",
-                                ChangeKind::Modified => "M",
-                                ChangeKind::Deleted => "D",
-                                ChangeKind::Renamed => "R",
-                            };
-                            serde_json::json!({
-                                "filename": c.filename,
-                                "rel_path": c.rel_path,
-                                "abs_path": c.abs_path,
-                                "status": c.status,
-                                "kind_code": kind_code,
-                            })
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                let links: Vec<serde_json::Value> = snap
-                    .links
-                    .into_iter()
-                    .take(80)
-                    .map(|l| {
-                        serde_json::json!({
-                            "url": l.url,
-                            "host": l.host,
-                            "path_summary": l.path_summary,
-                        })
-                    })
-                    .collect();
-                let files: Vec<serde_json::Value> = snap
-                    .mentioned_files
-                    .into_iter()
-                    .take(80)
-                    .map(|f| {
-                        serde_json::json!({
-                            "path": f.path,
-                            "filename": f.filename,
-                            "display": f.display,
-                        })
-                    })
-                    .collect();
-                serde_json::json!({
-                    "ok": true,
-                    "git_changes": git_changes,
-                    "links": links,
-                    "files": files,
-                })
-            }
-            RemoteAction::GetSessionDiff {
-                session_id,
-                rel_path,
-                abs_path,
-                kind_code,
-            } => {
-                let Some(sess) = self.sessions.get(&session_id) else {
-                    return serde_json::json!({ "ok": false, "error": "Session not found" });
-                };
-                let info = sess.info_snapshot();
-                let kind = match kind_code.as_str() {
-                    "A" => ChangeKind::Added,
-                    "D" => ChangeKind::Deleted,
-                    "R" => ChangeKind::Renamed,
-                    _ => ChangeKind::Modified,
-                };
-                let res = if info.target.is_ssh() {
-                    remote_ssh::read_remote_git_file_diff(&info.target, &rel_path, &abs_path, kind)
-                } else {
-                    read_git_file_diff(&info.cwd, &rel_path, &abs_path, kind)
-                };
-                match res {
-                    Ok(diff) => {
-                        let lines: Vec<serde_json::Value> = diff
-                            .lines
-                            .into_iter()
-                            .take(600)
-                            .map(|l| {
-                                let k = match l.kind {
-                                    crate::artifacts::DiffLineKind::Added => "added",
-                                    crate::artifacts::DiffLineKind::Removed => "removed",
-                                    crate::artifacts::DiffLineKind::Hunk => "hunk",
-                                    crate::artifacts::DiffLineKind::Header => "header",
-                                    crate::artifacts::DiffLineKind::Context => "context",
-                                };
-                                serde_json::json!({ "kind": k, "text": l.text })
-                            })
-                            .collect();
-                        serde_json::json!({
-                            "ok": true,
-                            "name": diff.name,
-                            "rel_path": diff.rel_path,
-                            "additions": diff.additions,
-                            "deletions": diff.deletions,
-                            "lines": lines,
-                        })
-                    }
-                    Err(e) => serde_json::json!({ "ok": false, "error": e }),
-                }
-            }
-            RemoteAction::GetSessionFile { session_id, path } => {
-                let Some(sess) = self.sessions.get(&session_id) else {
-                    return serde_json::json!({ "ok": false, "error": "Session not found" });
-                };
-                let info = sess.info_snapshot();
-                let res = if info.target.is_ssh() {
-                    remote_ssh::read_remote_file_preview(&info.target, &path)
-                } else {
-                    // Scope guard: only allow reading files inside the session cwd or captured artifacts
-                    let canon_cwd = platform::canonicalize_clean(std::path::Path::new(&info.cwd))
-                        .unwrap_or_else(|_| PathBuf::from(&info.cwd));
-                    let canon_target = platform::canonicalize_clean(std::path::Path::new(&path))
-                        .unwrap_or_else(|_| PathBuf::from(&path));
-                    let in_artifacts = sess
-                        .artifacts_snapshot()
-                        .mentioned_files
-                        .iter()
-                        .any(|f| f.path == path);
-                    if !canon_target.starts_with(&canon_cwd) && !in_artifacts {
-                        Err("Access restricted to workspace files".to_string())
+                if info.target.is_ssh() {
+                    return ImBotActionReply::Text(if is_zh {
+                        format!(
+                                "🌐 [{}] 为远程 SSH 项目，请直接发送 `git status` 或在桌面端查看 Diff。",
+                                info.title
+                            )
                     } else {
-                        read_file_preview(&canon_target)
-                    }
-                };
-                match res {
-                    Ok(preview) => serde_json::json!({
-                        "ok": true,
-                        "name": preview.name,
-                        "path": preview.path,
-                        "content": preview.content,
-                        "truncated": preview.truncated,
-                    }),
-                    Err(e) => serde_json::json!({ "ok": false, "error": e }),
+                        format!(
+                                "🌐 [{}] is an SSH workspace — send `git status` or inspect diff on desktop.",
+                                info.title
+                            )
+                    });
                 }
+                let act = read_workspace_file_activity(&info.cwd, sess.started_at_secs());
+                if act.git_changes.is_empty() {
+                    return ImBotActionReply::Text(if is_zh {
+                        format!("✨ [{}] 当前工作区没有未提交的 Git 变更。", info.title)
+                    } else {
+                        format!(
+                            "✨ [{}] Working tree is clean (no uncommitted changes).",
+                            info.title
+                        )
+                    });
+                }
+                let total = act.git_changes.len();
+                let mut out = if is_zh {
+                    format!("📝 [{}] Git 变更（共 {} 个文件）：\n", info.title, total)
+                } else {
+                    format!("📝 [{}] Git Changes ({} files):\n", info.title, total)
+                };
+                for ch in act.git_changes.iter().take(15) {
+                    let code = match ch.kind {
+                        ChangeKind::Added => "A",
+                        ChangeKind::Modified => "M",
+                        ChangeKind::Deleted => "D",
+                        ChangeKind::Renamed => "R",
+                    };
+                    out.push_str(&format!("  {} {}\n", code, ch.rel_path));
+                }
+                if total > 15 {
+                    out.push_str(&format!(
+                        "  ... +{} {}\n",
+                        total - 15,
+                        if is_zh { "个文件" } else { "more" }
+                    ));
+                }
+                if let Some(first) = act.git_changes.first() {
+                    if let Ok(diff) =
+                        read_git_file_diff(&info.cwd, &first.rel_path, &first.abs_path, first.kind)
+                    {
+                        out.push_str(&format!(
+                            "\n--- {} (+{}/-{}) ---\n",
+                            diff.rel_path, diff.additions, diff.deletions
+                        ));
+                        for line in diff.lines.iter().take(28) {
+                            out.push_str(&line.text);
+                            out.push('\n');
+                        }
+                        if diff.lines.len() > 28 {
+                            out.push_str("...\n");
+                        }
+                    }
+                }
+                ImBotActionReply::Text(out)
             }
-            RemoteAction::ResumeSession { session_id } => {
-                self.resume_session(&session_id, false, window, cx);
-                serde_json::json!({ "ok": true })
-            }
-            RemoteAction::FocusSession { session_id } => {
-                self.select_session(&session_id, window, cx);
-                serde_json::json!({ "ok": true })
-            }
-            RemoteAction::NewTask {
-                project_id,
-                agent_id,
-                use_worktree,
+            ImBotWorkspaceAction::NewTask {
+                project_query,
+                agent_query,
                 prompt,
             } => {
-                let Some(proj) = self
+                let pq = project_query.trim();
+                let pq_lower = pq.to_lowercase();
+                let proj = self
                     .config
                     .projects
                     .iter()
-                    .find(|p| p.id == project_id)
-                    .cloned()
-                else {
-                    return serde_json::json!({ "ok": false, "error": "Project not found" });
+                    .find(|p| p.id == pq || p.name.eq_ignore_ascii_case(pq))
+                    .or_else(|| {
+                        self.config
+                            .projects
+                            .iter()
+                            .find(|p| p.name.to_lowercase().contains(&pq_lower))
+                    })
+                    .cloned();
+                let Some(proj) = proj else {
+                    return ImBotActionReply::CreatedTask(Err(if is_zh {
+                        format!("未找到匹配项目「{}」，请先发送 /projects 查看项目名。", pq)
+                    } else {
+                        format!(
+                            "No project matching '{}'. Send /projects to list available projects.",
+                            pq
+                        )
+                    }));
                 };
-                let wt = use_worktree
+
+                let mut effective_prompt = prompt;
+                let matched_agent = agent_query.as_ref().and_then(|aq| {
+                    let aql = aq.trim().to_lowercase();
+                    self.config
+                        .agents
+                        .iter()
+                        .find(|a| {
+                            a.id.eq_ignore_ascii_case(&aql)
+                                || a.name.eq_ignore_ascii_case(&aql)
+                                || a.id.to_lowercase().starts_with(&aql)
+                        })
+                        .cloned()
+                });
+                let (agent_id, agent_name) = if let Some(a) = matched_agent {
+                    (a.id, a.name)
+                } else {
+                    // Second token wasn't an agent name — fold it into the prompt!
+                    if let Some(aq) = agent_query {
+                        effective_prompt = Some(match effective_prompt {
+                            Some(rest) if !rest.is_empty() => format!("{} {}", aq, rest),
+                            _ => aq,
+                        });
+                    }
+                    let fallback_id = proj.default_agent_id.as_deref().unwrap_or("claude");
+                    self.config
+                        .agents
+                        .iter()
+                        .find(|a| a.id == fallback_id)
+                        .or_else(|| self.config.agents.first())
+                        .map(|a| (a.id.clone(), a.name.clone()))
+                        .unwrap_or_else(|| ("claude".to_string(), "Claude Code".to_string()))
+                };
+
+                let wt = self.config.default_git_worktree
                     && !proj.target.is_ssh()
                     && git_worktree::is_git_repo(std::path::Path::new(&proj.path));
                 match self.create_task_session(
@@ -4504,13 +4125,21 @@ impl BresoWorkspace {
                     &agent_id,
                     LaunchMode::Fresh,
                     None,
-                    prompt,
+                    effective_prompt,
                     wt,
                     window,
                     cx,
                 ) {
-                    Some(sid) => serde_json::json!({ "ok": true, "session_id": sid }),
-                    None => serde_json::json!({ "ok": false, "error": "Failed starting task" }),
+                    Some(sid) => {
+                        let summary = format!("{} · {}", proj.name, agent_name);
+                        ImBotActionReply::CreatedTask(Ok((sid, summary)))
+                    }
+                    None => ImBotActionReply::CreatedTask(Err(if is_zh {
+                        "启动任务失败，请检查桌面端项目路径或 Agent 配置。".to_string()
+                    } else {
+                        "Failed to start task — check project path or agent CLI on desktop."
+                            .to_string()
+                    })),
                 }
             }
         }

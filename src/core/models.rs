@@ -347,80 +347,27 @@ impl AppSkin {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum RemoteAccessMode {
-    #[default]
-    FullControl,
-    ReadOnly,
-}
-
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum RemoteTransportKind {
-    /// Zero-config public HTTPS tunnel (`localhost.run` via OS SSH, fallback `cloudflared`)
-    #[default]
-    CloudflareTunnel,
-    /// WireGuard E2EE HTTPS via local Tailscale (`tailscale serve` or 100.x IP)
-    Tailscale,
-    /// Persistent 24/7 fixed-domain Cloudflare Named Tunnel (user's own Tunnel Token)
-    CloudflareNamed,
-    /// Legacy same-Wi-Fi LAN value (kept for config backwards compatibility; treated as Auto)
-    LanDirect,
-    /// Fixed local port + user-supplied public URL (frp / ngrok / Caddy / Nginx / reverse proxy)
-    CustomUrl,
-}
-
-pub const DEFAULT_REMOTE_FIXED_PORT: u16 = 41900;
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PairedMobileDevice {
-    pub id: String,
-    pub name: String,
-    /// Hex-encoded SHA-256 hash of the 256-bit device bearer token (plaintext is NEVER stored)
-    pub token_hash: String,
-    #[serde(default)]
-    pub access_mode: RemoteAccessMode,
-    pub created_at: u64,
-    #[serde(default)]
-    pub last_seen_at: u64,
-    #[serde(default)]
-    pub last_ip: String,
-}
-
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum ImBotKind {
     #[default]
     Telegram,
-    Discord,
-    Slack,
     Feishu,
-    DingTalk,
+    Discord,
     Webhook,
 }
 
 impl ImBotKind {
-    pub const ALL: [Self; 6] = [
-        Self::Telegram,
-        Self::Discord,
-        Self::Slack,
-        Self::Feishu,
-        Self::DingTalk,
-        Self::Webhook,
-    ];
+    pub const ALL: [Self; 4] = [Self::Telegram, Self::Feishu, Self::Discord, Self::Webhook];
 
     pub fn label(self, is_zh: bool) -> &'static str {
         match (self, is_zh) {
             (Self::Telegram, _) => "Telegram",
-            (Self::Discord, _) => "Discord",
-            (Self::Slack, _) => "Slack",
             (Self::Feishu, false) => "Feishu / Lark",
             (Self::Feishu, true) => "飞书 / Lark",
-            (Self::DingTalk, false) => "DingTalk",
-            (Self::DingTalk, true) => "钉钉",
-            (Self::Webhook, false) => "WeCom / Webhook",
-            (Self::Webhook, true) => "企微 / Webhook",
+            (Self::Discord, _) => "Discord",
+            (Self::Webhook, false) => "Webhook",
+            (Self::Webhook, true) => "通用 Webhook",
         }
     }
 }
@@ -433,16 +380,12 @@ pub struct ImBotChannelConfig {
     pub enabled: bool,
     /// Primary credential:
     /// - Telegram / Discord: Bot Token
-    /// - Slack: Bot Token (`xoxb-...`)
     /// - Feishu / Lark: App ID (`cli_...`)
-    /// - DingTalk: Client ID (AppKey)
     /// - Webhook: Target URL (`https://qyapi.weixin.qq.com/...` or custom URL)
     #[serde(default)]
     pub primary_secret: String,
     /// Secondary credential (when required by the platform):
-    /// - Slack: App-Level Token (`xapp-...`) for outbound Socket Mode
     /// - Feishu / Lark: App Secret
-    /// - DingTalk: Client Secret (AppSecret)
     /// - Telegram: Optional HTTP proxy URL (e.g. `http://127.0.0.1:7897`)
     #[serde(default)]
     pub secondary_secret: String,
@@ -465,13 +408,9 @@ pub struct ImBotsConfig {
     #[serde(default)]
     pub telegram: ImBotChannelConfig,
     #[serde(default)]
-    pub discord: ImBotChannelConfig,
-    #[serde(default)]
-    pub slack: ImBotChannelConfig,
-    #[serde(default)]
     pub feishu: ImBotChannelConfig,
     #[serde(default)]
-    pub dingtalk: ImBotChannelConfig,
+    pub discord: ImBotChannelConfig,
     #[serde(default)]
     pub webhook: ImBotChannelConfig,
 }
@@ -480,10 +419,8 @@ impl ImBotsConfig {
     pub fn get(&self, kind: ImBotKind) -> &ImBotChannelConfig {
         match kind {
             ImBotKind::Telegram => &self.telegram,
-            ImBotKind::Discord => &self.discord,
-            ImBotKind::Slack => &self.slack,
             ImBotKind::Feishu => &self.feishu,
-            ImBotKind::DingTalk => &self.dingtalk,
+            ImBotKind::Discord => &self.discord,
             ImBotKind::Webhook => &self.webhook,
         }
     }
@@ -491,10 +428,8 @@ impl ImBotsConfig {
     pub fn get_mut(&mut self, kind: ImBotKind) -> &mut ImBotChannelConfig {
         match kind {
             ImBotKind::Telegram => &mut self.telegram,
-            ImBotKind::Discord => &mut self.discord,
-            ImBotKind::Slack => &mut self.slack,
             ImBotKind::Feishu => &mut self.feishu,
-            ImBotKind::DingTalk => &mut self.dingtalk,
+            ImBotKind::Discord => &mut self.discord,
             ImBotKind::Webhook => &mut self.webhook,
         }
     }
@@ -506,48 +441,18 @@ impl ImBotsConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteControlConfig {
-    #[serde(default)]
-    pub preferred_transport: RemoteTransportKind,
-    #[serde(default)]
-    pub custom_public_url: Option<String>,
-    /// Fixed loopback port (`127.0.0.1:<port>`) used by `CustomUrl` and `CloudflareNamed`
-    /// so frp / ngrok / Caddy / Nginx / Cloudflare Zero Trust can target a stable local upstream.
-    #[serde(default)]
-    pub custom_local_port: Option<u16>,
-    /// Cloudflare Zero Trust Named Tunnel token (stored in owner-only private config.json;
-    /// passed strictly via `TUNNEL_TOKEN` environment variable, NEVER in argv or logs).
-    #[serde(default)]
-    pub cloudflare_tunnel_token: Option<String>,
-    #[serde(default)]
-    pub default_access_mode: RemoteAccessMode,
+    /// Keep macOS awake (`caffeinate -i`) while at least one IM Bot channel is enabled
     #[serde(default = "default_true")]
     pub prevent_sleep_while_active: bool,
-    #[serde(default)]
-    pub paired_devices: Vec<PairedMobileDevice>,
-    /// Outbound IM Bot & Webhook remote channels (Telegram, Discord, Slack, Feishu/Lark, DingTalk, WeCom/Webhook)
+    /// Outbound IM Bot & Webhook remote channels (Telegram, Feishu/Lark, Discord, Generic Webhook)
     #[serde(default)]
     pub im_bots: ImBotsConfig,
-}
-
-impl RemoteControlConfig {
-    /// Returns the effective fixed loopback port for `CustomUrl` / `CloudflareNamed` (default `41900`).
-    pub fn effective_fixed_local_port(&self) -> u16 {
-        self.custom_local_port
-            .filter(|&p| p >= 1024)
-            .unwrap_or(DEFAULT_REMOTE_FIXED_PORT)
-    }
 }
 
 impl Default for RemoteControlConfig {
     fn default() -> Self {
         Self {
-            preferred_transport: RemoteTransportKind::CloudflareTunnel,
-            custom_public_url: None,
-            custom_local_port: None,
-            cloudflare_tunnel_token: None,
-            default_access_mode: RemoteAccessMode::FullControl,
             prevent_sleep_while_active: true,
-            paired_devices: Vec::new(),
             im_bots: ImBotsConfig::default(),
         }
     }

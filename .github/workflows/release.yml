@@ -107,7 +107,7 @@ jobs:
 
             ### Highlights
             - **Native GPU Multi-Agent Workspace**: Metal (macOS) / DirectX 11 (Windows) / Vulkan (Linux), 0 Hz idle CPU, native CJK IME, Mission Control & Waiting Inbox, strict per-folder session resume.
-            - **Zero-Server Mobile Remote Control**: 1-click QR scan PWA with `/api/health` reachability verification (`localhost.run` + `cloudflared` fallback), plus `Settings → Mobile Remote` stable channels (**Tailscale**, **Cloudflare Fixed Domain**, and **Custom Fixed Port** for `frp` / `ngrok` / `Caddy` / `Nginx`).
+            - **Zero-Port IM Bot Mobile Remote Control**: Control desktop & SSH agents natively from **Telegram**, **Feishu / Lark (Outbound WS + Interactive Cards)**, **Discord**, or **Generic Webhook** — 100% outbound, zero public ports, one-time 6-digit `/pair` binding, `/list`, `/use`, `/tail`, `/diff`, `/projects`, `/new`, and optional macOS `caffeinate -i` sleep prevention.
             - **Zero-Server Remote SSH & Git Worktree**: Connect to SSH hosts via `~/.ssh/config` + OS Keychain/Credential Manager (`SSH_ASKPASS`), optional Git Worktree isolation, per-task companion shell, and local CLI IPC (`Breso list|new|send|tail|focus`).
             - **Orthogonal `Changes` / `Links` / `Files` Drawer**: Unified Diff, Quick Commit/Push/PR, syntax highlighting, Markdown/JSON preview, local HTML preview server, and per-session hot-switchable HTTP/SOCKS5 proxy router.
 

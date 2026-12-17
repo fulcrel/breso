@@ -587,14 +587,6 @@ impl LiveTerminalSession {
         lines_out.join("\r\n")
     }
 
-    pub fn subscribe_output_notifier(&self) -> broadcast::Receiver<(u64, String)> {
-        self.output_tx.subscribe()
-    }
-
-    pub fn current_output_seq(&self) -> u64 {
-        self.output_seq.load(Ordering::Acquire)
-    }
-
     /// Serializes a clean, already-rendered 2D terminal frame directly from `alacritty_terminal`
     /// so mobile WebSockets & IM Bots NEVER suffer from raw PTY TUI cursor-redraw/spinner spam.
     pub fn serialize_remote_screen(&self, max_lines: usize) -> RemoteScreenFrame {

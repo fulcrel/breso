@@ -5,16 +5,16 @@ use crate::artifacts::{
 use crate::im_bot::ImBotStatus;
 use crate::local_preview::{is_browser_previewable_path, open_local_html_preview};
 use crate::models::{
-    AgentHookKind, AppSkin, ExternalTerminalKind, ImBotKind, LaunchMode, ProxyMode,
-    RemoteTransportKind, SessionStatus, UiLanguage,
+    AgentHookKind, AppSkin, ExternalTerminalKind, ImBotKind, LaunchMode, ProxyMode, SessionStatus,
+    UiLanguage,
 };
 use crate::platform;
 use crate::pty_shell::FolderHistoryState;
-use crate::remote_control::RemoteServerPhase;
 use crate::themes;
 use crate::ui::code_highlight::{
     format_json_pretty, highlight_code_line, parse_markdown_blocks, CodeLanguage, MdBlock, MdInline,
 };
+use crate::ui::icons::{icon, IconKind};
 use crate::ui::workspace::{
     external_kind_label, ActiveModal, BresoWorkspace, QuickSwitchItem, RemoteAgentProbeState,
     SettingsTab,
@@ -2474,205 +2474,378 @@ impl BresoWorkspace {
             .child(probe_box)
     }
 
-    fn render_settings_remote(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Quick IM Bot Remote Control popover opened from the topbar smartphone icon.
+    /// Zero public ports, zero flaky free tunnels — purely outbound IM Bot control & status.
+    pub(crate) fn render_remote_control_modal(
+        &self,
+        max_w: Pixels,
+        max_h: Pixels,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let lang = self.config.language;
         let chrome = self.chrome();
-        let selected = match self.config.remote_control.preferred_transport {
-            RemoteTransportKind::LanDirect => RemoteTransportKind::CloudflareTunnel,
-            other => other,
-        };
-        let port_preview = self
-            .remote_local_port_input
-            .read(cx)
-            .text()
-            .trim()
-            .parse::<u16>()
-            .ok()
-            .filter(|&p| p >= 1024)
-            .unwrap_or_else(|| self.config.remote_control.effective_fixed_local_port());
+        let im_snap = self.im_bot_manager.as_ref().map(|m| m.snapshot());
+        let enabled_kinds: Vec<ImBotKind> = ImBotKind::ALL
+            .into_iter()
+            .filter(|&k| self.config.remote_control.im_bots.get(k).enabled)
+            .collect();
 
-        let channels: [(RemoteTransportKind, &str, &str); 4] = [
-            (
-                RemoteTransportKind::CloudflareTunnel,
-                lang.t("Auto (Zero-Config)", "自动零配置（默认）"),
-                lang.t(
-                    "Built-in localhost.run with automatic cloudflared fallback. Zero account, zero server — ready out of the box.",
-                    "内置 localhost.run 并自动兜底 cloudflared，下载即用，无需账号、域名或服务器。",
-                ),
-            ),
-            (
-                RemoteTransportKind::Tailscale,
-                lang.t("Tailscale (24/7 Private)", "Tailscale（固定私有 HTTPS）"),
-                lang.t(
-                    "Zero-server 24/7 fixed HTTPS via WireGuard E2EE (tailscale serve). Phone needs Tailscale installed.",
-                    "零服务器 24/7 固定 HTTPS 域名（WireGuard 端到端加密），手机端需登录同一 Tailscale 账号。",
-                ),
-            ),
-            (
-                RemoteTransportKind::CloudflareNamed,
-                lang.t("Cloudflare Fixed Domain", "Cloudflare 固定域名"),
-                lang.t(
-                    "Free 24/7 fixed public domain via Cloudflare Zero Trust Tunnel Token. Phone needs zero apps.",
-                    "免费无限期 24/7 固定公网域名，手机无需安装任何 App（需 Cloudflare 账号与自有域名）。",
-                ),
-            ),
-            (
-                RemoteTransportKind::CustomUrl,
-                lang.t("Custom Fixed Port (frp / ngrok / Nginx)", "自定义固定端口（frp / ngrok / Caddy）"),
-                lang.t(
-                    "Binds a fixed loopback port and pairs with your own public HTTPS URL (frp, ngrok, Caddy, Nginx).",
-                    "绑定本机固定端口并指向你的公网 HTTPS 入口，原生兼容 frp、ngrok、Caddy、Nginx 等反代。",
-                ),
-            ),
-        ];
-
-        let mut channel_list = div().flex().flex_col().gap_1p5();
-        for (kind, title, desc) in channels {
-            let active = selected == kind;
-            channel_list = channel_list.child(
-                div()
-                    .w_full()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(8.0))
-                    .bg(if active {
-                        palette::accent_soft()
-                    } else {
-                        palette::surface()
-                    })
-                    .border_1()
-                    .border_color(if active {
-                        palette::accent()
-                    } else {
-                        palette::border()
-                    })
-                    .cursor_pointer()
-                    .hover(|s| s.border_color(palette::accent_border()))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _w, cx| {
-                            this.set_remote_transport(kind, cx);
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if active {
-                                        palette::accent()
-                                    } else {
-                                        palette::text_primary()
-                                    })
-                                    .child(title),
-                            )
-                            .when(active, |d| {
-                                d.child(
-                                    div()
-                                        .text_size(px(10.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(palette::accent())
-                                        .child(lang.t("Selected", "当前已选")),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(palette::text_muted())
-                            .child(desc),
-                    ),
-            );
-        }
-
-        // Channel-specific config panel
-        let config_panel: AnyElement = match selected {
-            RemoteTransportKind::CloudflareTunnel | RemoteTransportKind::LanDirect => div()
-                .p_3()
-                .rounded(px(8.0))
-                .bg(palette::surface())
+        let body: AnyElement = if enabled_kinds.is_empty() {
+            div()
+                .w_full()
+                .py_6()
+                .px_4()
+                .rounded(px(14.0))
+                .bg(chrome.app_bg)
                 .border_1()
-                .border_color(palette::border())
+                .border_color(chrome.border)
                 .flex()
                 .flex_col()
-                .gap_1()
+                .items_center()
+                .gap_3()
+                .child(icon(IconKind::Smartphone, 26.0, chrome.accent))
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(13.0))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette::text_primary())
-                        .child(lang.t("Zero-Config Public Tunnel", "零配置公网隧道说明")),
+                        .text_color(chrome.text_primary)
+                        .child(lang.t(
+                            "Control Agents from Your IM App",
+                            "通过常用 IM 机器人远程操控 Agent",
+                        )),
                 )
                 .child(
                     div()
                         .text_size(px(11.0))
-                        .text_color(palette::text_secondary())
+                        .text_color(chrome.text_muted)
                         .child(lang.t(
-                            "Prefers OS built-in SSH (localhost.run) and automatically falls back to cloudflared over TCP/443 if SSH is blocked. Public reachability is verified via /api/health before displaying the QR code.",
-                            "优先使用系统自带 SSH（localhost.run），若网络屏蔽 22 端口则自动回退到 cloudflared（TCP/443）。展示二维码前会实测公网 /api/health 连通性，不会出现假绿。",
+                            "Telegram · Feishu/Lark · Discord · Generic Webhook. 100% outbound — zero public ports, native mobile push alerts.",
+                            "支持 Telegram、飞书/Lark、Discord、通用 Webhook。纯桌面出站建连，零公网端口暴露，自带原生锁屏推送与语音输入。",
                         )),
                 )
-                .into_any_element(),
-
-            RemoteTransportKind::Tailscale => {
-                let (st_color, st_text) = if self.remote_tailscale_probing {
-                    (
-                        palette::diff_amber(),
-                        lang.t("Checking local Tailscale…", "正在检测本机 Tailscale 状态…")
-                            .to_string(),
-                    )
-                } else if let Some(ref p) = self.remote_tailscale_probe {
-                    if p.binary.is_none() {
-                        (
-                            palette::text_muted(),
-                            lang.t(
-                                "Tailscale CLI not found on this computer. Install & sign in to Tailscale first.",
-                                "未检测到本机 Tailscale CLI，请先安装并登录 Tailscale。",
-                            )
-                            .to_string(),
+                .child(
+                    div()
+                        .px_4()
+                        .py_1p5()
+                        .rounded(px(8.0))
+                        .bg(chrome.cta_bg)
+                        .shadow_sm()
+                        .cursor_pointer()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(chrome.cta_fg)
+                        .hover(|s| s.opacity(0.90))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _w, cx| {
+                                this.open_remote_settings(cx);
+                                cx.stop_propagation();
+                            }),
                         )
-                    } else if !p.logged_in {
-                        (
-                            palette::diff_amber(),
-                            lang.t(
-                                "Tailscale is installed but not signed in / running.",
-                                "已检测到 Tailscale，但当前未登录或未启动。",
-                            )
-                            .to_string(),
-                        )
-                    } else if let Some(ref dns) = p.dns_name {
-                        let msg = if lang.is_zh() {
-                            format!("已就绪 · 固定地址：https://{dns}")
+                        .child(lang.t("Configure IM Bots →", "去配置 IM 机器人 →")),
+                )
+                .into_any_element()
+        } else {
+            let mut rows = div().w_full().flex().flex_col().gap_1p5();
+            for k in &enabled_kinds {
+                let ch = self.config.remote_control.im_bots.get(*k);
+                let st = im_snap
+                    .as_ref()
+                    .and_then(|s| s.statuses.get(k))
+                    .cloned()
+                    .unwrap_or(ImBotStatus::Stopped);
+                let (dot_col, st_txt) = match st {
+                    ImBotStatus::Online => (
+                        palette::status_running(),
+                        if *k == ImBotKind::Webhook {
+                            lang.t("Ready", "就绪").to_string()
+                        } else if lang.is_zh() {
+                            format!("在线 · {} 已授权", ch.allowed_ids.len())
                         } else {
-                            format!("Ready · Fixed URL: https://{dns}")
-                        };
-                        (palette::status_running(), msg)
-                    } else {
-                        (
-                            palette::diff_amber(),
-                            lang.t(
-                                "Signed in, but MagicDNS / HTTPS is not enabled in Tailscale Admin Console.",
-                                "已登录 Tailscale，但尚未在管理后台开启 MagicDNS 与 HTTPS 证书。",
-                            )
-                            .to_string(),
-                        )
+                            format!("Online · {} paired", ch.allowed_ids.len())
+                        },
+                    ),
+                    ImBotStatus::Connecting => (
+                        palette::diff_amber(),
+                        lang.t("Connecting…", "连接中…").to_string(),
+                    ),
+                    ImBotStatus::Error(e) => (palette::status_danger(), e),
+                    ImBotStatus::Stopped => {
+                        (chrome.text_muted, lang.t("Stopped", "已停止").to_string())
                     }
-                } else {
-                    (
-                        palette::text_muted(),
-                        lang.t("Click Check Status to probe local Tailscale.", "点击重新检测以检查本机 Tailscale 状态。")
-                            .to_string(),
-                    )
                 };
+                let kind_click = *k;
+                rows = rows.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(9.0))
+                        .bg(chrome.app_bg)
+                        .border_1()
+                        .border_color(chrome.border)
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(chrome.border_strong))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _w, cx| {
+                                this.select_im_bot_kind(kind_click, cx);
+                                this.open_remote_settings(cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(dot_col))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(chrome.text_primary)
+                                        .child(k.label(lang.is_zh())),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(chrome.text_secondary)
+                                .truncate()
+                                .child(st_txt),
+                        ),
+                );
+            }
 
+            let has_bidirectional = enabled_kinds.iter().any(|&k| k != ImBotKind::Webhook);
+            let pair_box = im_snap.as_ref().filter(|_| has_bidirectional).map(|s| {
+                let code = s.pairing_code.clone();
+                let cmd_copy = format!("/pair {code}");
+                div()
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(9.0))
+                    .bg(chrome.surface)
+                    .border_1()
+                    .border_color(chrome.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(chrome.text_muted)
+                                    .child(lang.t(
+                                        "1-time pairing code (send to your bot)",
+                                        "一次性授权配对码（发给机器人）",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .font_family(self.font_family.clone())
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(chrome.accent)
+                                    .child(format!("/pair {code}")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(preview_action_btn(
+                                lang.t("Copy", "复制"),
+                                false,
+                                chrome,
+                                cx.listener(move |this, _, _w, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        cmd_copy.clone(),
+                                    ));
+                                    let msg =
+                                        this.t("Copied /pair command", "已复制 /pair 配对指令");
+                                    this.set_toast(msg, false, cx);
+                                    cx.stop_propagation();
+                                }),
+                            ))
+                            .child(preview_action_btn(
+                                lang.t("Rotate", "刷新"),
+                                false,
+                                chrome,
+                                cx.listener(|this, _, _w, cx| {
+                                    this.refresh_im_bot_pairing_code(cx);
+                                    cx.stop_propagation();
+                                }),
+                            )),
+                    )
+            });
+
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .child(rows)
+                .when_some(pair_box, |d, el| d.child(el))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .pt_1()
+                        .child(preview_action_btn(
+                            lang.t("Manage Channels…", "管理通道设置…"),
+                            false,
+                            chrome,
+                            cx.listener(|this, _, _w, cx| {
+                                this.open_remote_settings(cx);
+                                cx.stop_propagation();
+                            }),
+                        ))
+                        .child(preview_action_btn(
+                            lang.t("Reconnect All", "全部重连"),
+                            false,
+                            chrome,
+                            cx.listener(|this, _, window, cx| {
+                                this.restart_im_bot_manager(window, cx);
+                                let msg =
+                                    this.t("Reconnecting IM bots…", "正在重连已启用的 IM 机器人…");
+                                this.set_toast(msg, false, cx);
+                                cx.stop_propagation();
+                            }),
+                        )),
+                )
+                .into_any_element()
+        };
+
+        div()
+            .w(px(380.0))
+            .max_w(max_w)
+            .max_h(max_h)
+            .p_4()
+            .rounded(px(16.0))
+            .bg(chrome.surface_raised)
+            .border_1()
+            .border_color(chrome.border_strong)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .on_mouse_down(MouseButton::Left, |_, _w, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(icon(IconKind::Smartphone, 15.5, chrome.accent))
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(chrome.text_primary)
+                                    .child(lang.t("IM Remote Control", "IM 远程控制")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .rounded(px(6.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_size(px(12.0))
+                            .text_color(chrome.text_muted)
+                            .hover(|s| s.bg(chrome.surface_hover).text_color(chrome.text_primary))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.close_modal(window, cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child("✕"),
+                    ),
+            )
+            .child(body)
+    }
+
+    fn render_settings_remote(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.config.language;
+        let prevent_sleep = self.config.remote_control.prevent_sleep_while_active;
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(self.render_settings_im_bots(cx))
+            .child(
+                div()
+                    .p_3()
+                    .rounded(px(8.0))
+                    .bg(palette::surface())
+                    .border_1()
+                    .border_color(palette::border())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette::text_primary())
+                                    .child(lang.t(
+                                        "Prevent Sleep While IM Bots Are Active",
+                                        "IM 机器人运行时防止电脑休眠",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(palette::text_muted())
+                                    .child(lang.t(
+                                        "Keeps macOS awake (`caffeinate -i`) so bots stay reachable when you step away.",
+                                        "在 macOS 下自动运行防休眠守护，出门在外时确保机器人持续在线。",
+                                    )),
+                            ),
+                    )
+                    .child(mode_pill(
+                        if prevent_sleep {
+                            lang.t("On", "已开启")
+                        } else {
+                            lang.t("Off", "已关闭")
+                        },
+                        prevent_sleep,
+                        cx.listener(|this, _, window, cx| {
+                            this.toggle_remote_prevent_sleep(window, cx);
+                            cx.stop_propagation();
+                        }),
+                    )),
+            )
+            .child(
                 div()
                     .p_3()
                     .rounded(px(8.0))
@@ -2681,295 +2854,25 @@ impl BresoWorkspace {
                     .border_color(palette::border())
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .min_w_0()
-                                    .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(st_color))
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .text_color(palette::text_primary())
-                                            .truncate()
-                                            .child(st_text),
-                                    ),
-                            )
-                            .child(mode_pill(
-                                lang.t("Re-check", "重新检测"),
-                                false,
-                                cx.listener(|this, _, _w, cx| {
-                                    this.probe_tailscale_async(cx);
-                                    cx.stop_propagation();
-                                }),
-                            )),
-                    )
+                    .gap_1()
                     .child(
                         div()
                             .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(palette::text_muted())
-                            .child(lang.t(
-                                "Breso runs `tailscale serve --bg http://127.0.0.1:<port>` on start and cleans it up on stop.",
-                                "启动时自动执行 `tailscale serve --bg`，停止远程时自动清理端口映射，不会暴露公网端口。",
-                            )),
+                            .child(lang.t("SUPPORTED IM COMMANDS", "支持的 IM 远程指令")),
                     )
-                    .into_any_element()
-            }
-
-            RemoteTransportKind::CloudflareNamed => div()
-                .p_3()
-                .rounded(px(8.0))
-                .bg(palette::surface())
-                .border_1()
-                .border_color(palette::border())
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette::text_muted())
-                        .child(lang.t(
-                            "CLOUDFLARE TUNNEL TOKEN (PASSED VIA ENV VAR, NEVER ARGV)",
-                            "CLOUDFLARE TUNNEL TOKEN（通过环境变量安全传入，不出现在命令行参数中）",
-                        )),
-                )
-                .child(self.remote_cf_token_input.clone())
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(palette::text_muted())
-                                        .child(lang.t("BOUND HTTPS DOMAIN", "绑定的 HTTPS 域名")),
-                                )
-                                .child(self.remote_custom_url_input.clone()),
-                        )
-                        .child(
-                            div()
-                                .w(px(120.0))
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(palette::text_muted())
-                                        .child(lang.t("LOCAL PORT", "本机固定端口")),
-                                )
-                                .child(self.remote_local_port_input.clone()),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(palette::text_muted())
-                        .child(if lang.is_zh() {
-                            format!(
-                                "在 Cloudflare Zero Trust → Tunnels → Public Hostname 中，将 Service URL 指向 http://127.0.0.1:{port_preview} 即可。"
-                            )
-                        } else {
-                            format!(
-                                "In Cloudflare Zero Trust → Tunnels → Public Hostname, point the Service URL to http://127.0.0.1:{port_preview}."
-                            )
-                        }),
-                )
-                .into_any_element(),
-
-            RemoteTransportKind::CustomUrl => div()
-                .p_3()
-                .rounded(px(8.0))
-                .bg(palette::surface())
-                .border_1()
-                .border_color(palette::border())
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(palette::text_muted())
-                                        .child(lang.t("PUBLIC HTTPS URL", "公网访问地址 (HTTPS)")),
-                                )
-                                .child(self.remote_custom_url_input.clone()),
-                        )
-                        .child(
-                            div()
-                                .w(px(120.0))
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(palette::text_muted())
-                                        .child(lang.t("LOCAL PORT", "本机固定端口")),
-                                )
-                                .child(self.remote_local_port_input.clone()),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(palette::text_muted())
-                        .child(if lang.is_zh() {
-                            format!(
-                                "Breso 将固定监听 127.0.0.1:{port_preview}。将你的 frpc / ngrok / Caddy / Nginx 转发到此地址即可（需支持 WebSocket 升级）。"
-                            )
-                        } else {
-                            format!(
-                                "Breso listens on 127.0.0.1:{port_preview}. Forward frpc, ngrok, Caddy, or Nginx to this upstream (with WebSocket Upgrade enabled)."
-                            )
-                        }),
-                )
-                .into_any_element(),
-        };
-
-        let live_status_note = self.remote_control.as_ref().map(|rc| {
-            let snap = rc.snapshot();
-            let ch_tag = match snap.transport {
-                RemoteTransportKind::CloudflareTunnel | RemoteTransportKind::LanDirect => {
-                    lang.t("Auto", "自动")
-                }
-                RemoteTransportKind::Tailscale => "Tailscale",
-                RemoteTransportKind::CloudflareNamed => "Cloudflare",
-                RemoteTransportKind::CustomUrl => lang.t("Custom", "自定义端口"),
-            };
-            match snap.phase {
-                RemoteServerPhase::Running => {
-                    let url = snap.public_url.unwrap_or_default();
-                    if lang.is_zh() {
-                        format!(
-                            "运行中 [{ch_tag}] · 127.0.0.1:{} → {}",
-                            snap.local_port, url
-                        )
-                    } else {
-                        format!(
-                            "Running [{ch_tag}] · 127.0.0.1:{} → {}",
-                            snap.local_port, url
-                        )
-                    }
-                }
-                RemoteServerPhase::Starting => {
-                    if lang.is_zh() {
-                        format!("连接中 [{ch_tag}]…")
-                    } else {
-                        format!("Connecting [{ch_tag}]…")
-                    }
-                }
-                RemoteServerPhase::Error { detail, .. } => {
-                    if lang.is_zh() {
-                        format!("连接异常 [{ch_tag}]：{detail}")
-                    } else {
-                        format!("Error [{ch_tag}]: {detail}")
-                    }
-                }
-                RemoteServerPhase::Stopped => lang.t("Stopped", "已停止").to_string(),
-            }
-        });
-
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(palette::text_muted())
-                    .child(lang.t(
-                        "MOBILE REMOTE CHANNEL (TOPBAR QR MODAL STAYS 1-CLICK SIMPLE)",
-                        "手机远程连接通道（顶栏扫码弹窗保持极简，仅在此处按需切换稳定通道）",
-                    )),
-            )
-            .child(channel_list)
-            .child(config_panel)
-            .when_some(live_status_note, |d, note| {
-                d.child(
-                    div()
-                        .px_2p5()
-                        .py_1p5()
-                        .rounded(px(6.0))
-                        .bg(palette::surface())
-                        .border_1()
-                        .border_color(palette::border())
-                        .font_family(self.font_family.clone())
-                        .text_size(px(10.5))
-                        .text_color(palette::text_secondary())
-                        .truncate()
-                        .child(note),
-                )
-            })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .pt_1()
                     .child(
                         div()
-                            .px_3p5()
-                            .py_1p5()
-                            .rounded(px(7.0))
-                            .bg(chrome.cta_bg)
-                            .cursor_pointer()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(chrome.cta_fg)
-                            .hover(|s| s.opacity(0.90))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    this.save_remote_settings_and_apply(true, window, cx);
-                                    cx.stop_propagation();
-                                }),
-                            )
-                            .child(lang.t("Save & Open QR", "保存并生成二维码")),
-                    )
-                    .child(preview_action_btn(
-                        lang.t("Save Settings", "仅保存设置"),
-                        false,
-                        chrome,
-                        cx.listener(|this, _, window, cx| {
-                            this.save_remote_settings_and_apply(false, window, cx);
-                            cx.stop_propagation();
-                        }),
-                    )),
+                            .font_family(self.font_family.clone())
+                            .text_size(px(10.5))
+                            .text_color(palette::text_secondary())
+                            .child(lang.t(
+                                "/list · /use <num> · /tail · /diff · /projects · /new <proj> [agent] [prompt] · /yes /no /1 /2 /3 /stop · or send plain text directly",
+                                "/list 查看任务 · /use <编号> 切换 · /tail 最新输出 · /diff 代码变更 · /projects 项目 · /new <项目> [agent] [指令] 新建 · /yes /no /1 /2 /3 /stop · 或直接发文字",
+                            )),
+                    ),
             )
-            .child(self.render_settings_im_bots(cx))
     }
 
     fn render_settings_im_bots(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3055,25 +2958,6 @@ impl BresoWorkspace {
                     "桌面端主动 HTTPS 长轮询（无需公网域名），支持原生审批按钮与锁屏通知。",
                 ),
             ),
-            ImBotKind::Discord => (
-                lang.t("BOT TOKEN (DISCORD DEVELOPER PORTAL)", "BOT TOKEN（Discord 开发者后台）"),
-                None,
-                lang.t(
-                    "Enable 'Message Content Intent' in Bot settings. Uses outbound Gateway WebSocket with interactive buttons.",
-                    "需在 Discord Bot 设置中开启 Message Content Intent；走桌面出站 Gateway 长连接，支持按钮审批。",
-                ),
-            ),
-            ImBotKind::Slack => (
-                lang.t("BOT USER OAUTH TOKEN (XOXB-...)", "BOT TOKEN（xoxb-...）"),
-                Some(lang.t(
-                    "APP-LEVEL TOKEN FOR SOCKET MODE (XAPP-...)",
-                    "SOCKET MODE 应用级 TOKEN（xapp-...）",
-                )),
-                lang.t(
-                    "Enable Socket Mode in Slack App settings (connections:write) and subscribe to message.im / app_mention.",
-                    "在 Slack App 中开启 Socket Mode（无需公网 Webhook），订阅私聊消息与 @提及事件即可。",
-                ),
-            ),
             ImBotKind::Feishu => (
                 lang.t("APP ID (CLI_...)", "APP ID（cli_...）"),
                 Some(lang.t("APP SECRET", "APP SECRET")),
@@ -3082,12 +2966,12 @@ impl BresoWorkspace {
                     "飞书开放平台事件订阅选择「使用长连接接收事件」并勾选 im.message.receive_v1，无需任何公网服务器。",
                 ),
             ),
-            ImBotKind::DingTalk => (
-                lang.t("CLIENT ID (APPKEY)", "CLIENT ID（AppKey）"),
-                Some(lang.t("CLIENT SECRET (APPSECRET)", "CLIENT SECRET（AppSecret）")),
+            ImBotKind::Discord => (
+                lang.t("BOT TOKEN (DISCORD DEVELOPER PORTAL)", "BOT TOKEN（Discord 开发者后台）"),
+                None,
                 lang.t(
-                    "Enable 'Stream Mode' under Robot Message Receiving in DingTalk Open Platform (zero public URL).",
-                    "钉钉开放平台机器人消息接收模式选择「Stream 模式」，桌面主动建连，零公网配置。",
+                    "Enable 'Message Content Intent' in Bot settings. Uses outbound Gateway WebSocket with interactive buttons.",
+                    "需在 Discord Bot 设置中开启 Message Content Intent；走桌面出站 Gateway 长连接，支持按钮审批。",
                 ),
             ),
             ImBotKind::Webhook => (
@@ -3137,10 +3021,6 @@ impl BresoWorkspace {
             .filter(|_| kind != ImBotKind::Webhook && ch_cfg.enabled);
 
         div()
-            .mt_3()
-            .pt_3()
-            .border_t_1()
-            .border_color(palette::border())
             .flex()
             .flex_col()
             .gap_2p5()
@@ -3150,8 +3030,8 @@ impl BresoWorkspace {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(palette::text_muted())
                     .child(lang.t(
-                        "IM BOT CHANNELS (ZERO TUNNEL · NATIVE MOBILE PUSH · 6 PLATFORMS)",
-                        "IM 机器人远程通道（免公网隧道 · 原生锁屏推送 · 覆盖 6 大平台）",
+                        "OUTBOUND IM BOT CHANNELS (ZERO PUBLIC PORTS · NATIVE MOBILE PUSH · 6 PLATFORMS)",
+                        "出站 IM 机器人通道（零公网端口 · 原生锁屏推送 · 覆盖 6 大平台）",
                     )),
             )
             .child(platform_row)

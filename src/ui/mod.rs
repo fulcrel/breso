@@ -2,7 +2,6 @@ pub mod code_highlight;
 pub mod icons;
 pub mod mission_control;
 pub mod modals;
-pub mod remote_modal;
 pub mod right_panel;
 pub mod sidebar;
 pub mod terminal_view;

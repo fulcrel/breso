@@ -43,7 +43,7 @@ Running 5–10 parallel CLI coding agents across repositories in raw terminal ta
 | **Runtime & Idle CPU** | Pure Rust + GPUI (`Metal` / `DX11` / `Vulkan`), **0 Hz idle** | Native | Electron / Chromium / WebView |
 | **Multi-Repo Agent Awareness** | Built-in status dots, Mission Control, Attention Queue, `Changes` / `Links` / `Files` drawer | Manual tab titles / tmux scripts | Built-in (heavier footprint) |
 | **Remote SSH Hosts** | Zero-server native SSH projects (`~/.ssh/config`, Keychain/CredMan, optional `tmux`) | Manual SSH tabs | Often installs remote agent daemon |
-| **Mobile Remote Control** | Built-in QR scan PWA + Tailscale / Cloudflare / fixed-port (`frp`/`ngrok`) | Third-party relay needed | Cloud-account dependent or none |
+| **Mobile Remote Control** | Outbound IM Bots (**Telegram, Feishu/Lark, Discord, Generic Webhook**) — zero public ports, native push & voice | Third-party relay needed | Cloud-account dependent or none |
 | **Per-Session Hot Proxy Switch** | Embedded local HTTP/CONNECT + SOCKS5 router (no restart) | Manual env exports + restart | Global or none |
 | **CJK IME & Dotfiles** | Native OS IME, non-invasive shell bootstrap | Native | Often lags or modifies dotfiles |
 | **Telemetry & Cloud Account** | **Strictly zero** | Zero | Often opt-out or account-gated |
@@ -94,15 +94,15 @@ bash scripts/bundle_macos.sh
 - **Strict Per-Folder Session Resume**: Automatically matches folder-scoped conversation history for `Claude Code`, `Codex`, `Gemini CLI`, `Antigravity (agy)`, and `OpenCode` — never bleeding sessions across repositories.
 - **Power-User Terminal Ergonomics**: Native CJK IME positioning, automatic **Match iTerm2** on macOS, 4 desktop UI skins (`Carbon`, `Warm Obsidian`, `Vibrant Studio`, `Swiss Paper`) + 8 terminal themes, scrollback search (`⌘F`), `⌘+Click` / `Ctrl+Click` opening for wrapped URLs and local files (including spaces & CJK paths), `Shift+Enter` soft newlines, SGR mouse reporting, and live **English / 简体中文** UI switching.
 
-### 2. Zero-Server Mobile Remote Control
+### 2. Zero-Port Mobile Remote Control via Native IM Bots
 <a id="mobile-remote-control"></a>
-- **1-Click Scan-and-Go**: Click the topbar smartphone icon to start an embedded pure-Rust HTTP + RFC 6455 WebSocket mobile PWA and scan the QR code from your phone over 4G/5G — no mobile app install, no third-party relay server, one-time pairing tickets hashed with SHA-256 into `HttpOnly` cookies.
-- **Verified Public Reachability**: Uses OS built-in `ssh → localhost.run` by default with automatic `cloudflared --protocol http2` fallback, verifying `<public_url>/api/health` before displaying a live QR code and popping instant desktop alerts if a tunnel disconnects.
-- **Power-User Stable Channels (`Settings → Mobile Remote`)**:
-  - **Auto (Zero-Config)**: Ready out of the box, zero accounts.
-  - **Tailscale**: Zero-server 24/7 private HTTPS via `tailscale serve` (auto-probed in Settings).
-  - **Cloudflare Fixed Domain**: Free 24/7 custom domain using your own Cloudflare Zero Trust Tunnel Token (passed strictly via `TUNNEL_TOKEN` env var, never in argv).
-  - **Custom Fixed Port**: Binds `127.0.0.1:<port>` (default `41900`) for **frp**, **ngrok**, **Caddy**, **Nginx**, or any reverse proxy.
+- **4 Outbound Channels — Zero Public Ports, Zero Tunnels, Zero Servers**: Control running desktop agents from **Telegram**, **Feishu / Lark (Outbound Long-Connection WS)**, **Discord**, or **Generic Webhook** (WeCom / DingTalk / Feishu / custom JSON) (`Settings → Mobile Remote`). Every connection is initiated strictly outbound from your desktop — no public IP, no port forwarding, no flaky tunnel links.
+- **Native Lock-Screen Alerts & Interactive Approvals**: When any agent pauses for approval (`Attention`), Breso extracts a clean `alacritty_terminal` rendered screen frame (zero raw TUI spinner noise) and pushes it to your phone — with native inline buttons on Telegram/Discord and native **Feishu Interactive Cards**.
+- **Full Mobile Command Set + Voice Input**: Pair securely in 10 seconds with a one-time 6-digit `/pair <CODE>`, then chat or dictate via your IM app's native voice input:
+  - `/list` & `/use <idx>` — inspect all desktop/SSH tasks and switch active session
+  - `/projects` & `/new <project> [agent] [prompt]` — launch a brand-new coding task remotely
+  - `/tail [n]` & `/diff` — read clean rendered output or workspace Git changes & diff summary
+  - `/yes` `/no` `/enter` `/esc` `/stop` — 1-tap approvals & interrupts, plus optional macOS `caffeinate -i` sleep prevention while bots are active.
 
 ### 3. Zero-Server Remote SSH & Optional Git Worktree
 - **First-Class SSH Projects**: Connect to Linux dev boxes, GPU servers, or jump hosts alongside local folders using local OpenSSH & `~/.ssh/config` — zero remote server binary uploaded. Supports `.pem` identity files, OS **Keychain / Windows Credential Manager** password storage via `SSH_ASKPASS`, remote CLI agent auto-detection, `ControlMaster` multiplexing, optional `tmux`, reverse proxy (`-R`) hot-switching, and on-demand remote Git Diff & file preview.
@@ -199,9 +199,7 @@ src/
 │   ├── pty_protocol.rs        # OSC 0/2/7/7501/9;4 parsers, BEL state machine & activity filter
 │   ├── pty_shell.rs           # Zsh/Fish/PowerShell/cmd/WSL2 & SSH bootstrap + folder session resume
 │   ├── remote_ssh.rs          # ~/.ssh/config parser, ControlMaster, SSH_ASKPASS & remote Git/Files
-│   ├── remote_control.rs      # Pure-Rust HTTP + RFC 6455 WS PWA server, /api/health probe & 4 channels
-│   ├── remote_pwa.html        # Embedded mobile-first web terminal & diff/file viewer PWA
-│   ├── qr_code.rs             # Pure-Rust ISO QR encoder (zero external crate)
+│   ├── im_bot.rs              # Outbound zero-port IM bots (Telegram/Feishu/Discord/Generic Webhook)
 │   ├── git_ops.rs             # Transparent Git status, stage, commit, push, stash, branch & gh PR
 │   ├── git_worktree.rs        # Isolated local Git worktree lifecycle
 │   ├── git_info.rs            # Subprocess-free .git/HEAD branch reader
@@ -218,8 +216,7 @@ src/
     ├── topbar.rs              # Breadcrumb, Attention Queue, hot Proxy, Mobile status & tool capsule
     ├── right_panel.rs         # Orthogonal Changes / Links / Files drawer & Git action bar
     ├── code_highlight.rs      # Syntax highlighter, Markdown block parser & JSON pretty formatter
-    ├── remote_modal.rs        # Minimal 1-click Phone QR modal & structured disconnect diagnostics
-    └── modals.rs              # New Task, Quick Switcher, SSH Host, Settings (incl. Mobile Remote) & Diff
+    └── modals.rs              # New Task, Quick Switcher, SSH Host, IM Remote Quick Panel, Settings & Diff
 ```
 
 </details>
@@ -228,7 +225,7 @@ src/
 
 ## Security & Zero-Telemetry Audit
 
-See [SECURITY.md](SECURITY.md) for Breso's local-only threat model, `Breso --emit-hook` loopback authentication, Mobile Remote Control token hashing & `TUNNEL_TOKEN` env isolation, and how to audit zero telemetry yourself in 10 seconds.
+See [SECURITY.md](SECURITY.md) for Breso's local-only threat model, `Breso --emit-hook` loopback authentication, opt-in zero-port IM Bot `/pair` authorization, and how to audit zero telemetry yourself in 10 seconds.
 
 ## Verification & Testing
 
