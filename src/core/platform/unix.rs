@@ -317,7 +317,7 @@ pub fn store_secret(account: &str, secret: &str) -> Result<(), String> {
             .map_err(|e| format!("Failed invoking macOS Keychain security tool: {e}"))?;
         if let Some(mut stdin) = child.stdin.take() {
             let line = format!(
-                "add-generic-password -U -s {KEYCHAIN_SERVICE} -a \"{safe_account}\" -l \"Breso SSH\" -w \"{encoded}\"\n"
+                "add-generic-password -U -s {KEYCHAIN_SERVICE} -a \"{safe_account}\" -l \"Breso Credential\" -w \"{encoded}\"\n"
             );
             stdin
                 .write_all(line.as_bytes())

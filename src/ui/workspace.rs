@@ -313,6 +313,8 @@ pub struct BresoWorkspace {
     pub im_bot_selected_kind: ImBotKind,
     pub im_bot_primary_input: Entity<TextInput>,
     pub im_bot_secondary_input: Entity<TextInput>,
+    pub im_bot_reveal_secrets: bool,
+    pub im_bot_guide_expanded: bool,
     last_im_bots_dirty_gen: u64,
     im_notified_attention_sessions: HashSet<String>,
 
@@ -995,17 +997,20 @@ impl BresoWorkspace {
 
         let initial_im_kind = ImBotKind::Telegram;
         let initial_im_ch = config.remote_control.im_bots.get(initial_im_kind).clone();
+        let initial_im_guide_expanded = !initial_im_ch.enabled;
         let im_bot_primary_input = cx.new(|cx| {
-            let mut ti =
-                TextInput::new("Bot Token / App ID / Webhook URL", cx).with_font_size(11.5);
+            let mut ti = TextInput::new("Bot Token / App ID / Webhook URL", cx)
+                .with_font_size(11.5)
+                .with_masked(initial_im_kind.primary_is_secret());
             if !initial_im_ch.primary_secret.is_empty() {
                 ti.set_text(initial_im_ch.primary_secret.clone(), cx);
             }
             ti
         });
         let im_bot_secondary_input = cx.new(|cx| {
-            let mut ti =
-                TextInput::new("App Secret / App Token / Optional Proxy", cx).with_font_size(11.5);
+            let mut ti = TextInput::new("App Secret / Optional HTTP Proxy", cx)
+                .with_font_size(11.5)
+                .with_masked(initial_im_kind.secondary_is_secret());
             if !initial_im_ch.secondary_secret.is_empty() {
                 ti.set_text(initial_im_ch.secondary_secret.clone(), cx);
             }
@@ -1106,6 +1111,8 @@ impl BresoWorkspace {
             im_bot_selected_kind: initial_im_kind,
             im_bot_primary_input,
             im_bot_secondary_input,
+            im_bot_reveal_secrets: false,
+            im_bot_guide_expanded: initial_im_guide_expanded,
             last_im_bots_dirty_gen: 0,
             im_notified_attention_sessions: HashSet::new(),
             iterm_profile,
@@ -3731,6 +3738,8 @@ impl BresoWorkspace {
         self.open_context_menu = None;
         self.proxy_menu_open = false;
         self.external_menu_open = false;
+        self.im_bot_reveal_secrets = false;
+        self.sync_im_bot_input_masking(cx);
         self.modal = ActiveModal::Settings {
             tab: SettingsTab::Remote,
         };
@@ -3762,13 +3771,37 @@ impl BresoWorkspace {
 
     // ─── Multi-Platform Outbound IM Bots & Webhook Controls ────────────────────────────
 
+    fn sync_im_bot_input_masking(&self, cx: &mut Context<Self>) {
+        let kind = self.im_bot_selected_kind;
+        let mask_primary = kind.primary_is_secret() && !self.im_bot_reveal_secrets;
+        let mask_secondary = kind.secondary_is_secret() && !self.im_bot_reveal_secrets;
+        self.im_bot_primary_input
+            .update(cx, |ti, cx| ti.set_masked(mask_primary, cx));
+        self.im_bot_secondary_input
+            .update(cx, |ti, cx| ti.set_masked(mask_secondary, cx));
+    }
+
+    pub fn toggle_im_bot_reveal_secrets(&mut self, cx: &mut Context<Self>) {
+        self.im_bot_reveal_secrets = !self.im_bot_reveal_secrets;
+        self.sync_im_bot_input_masking(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_im_bot_guide(&mut self, cx: &mut Context<Self>) {
+        self.im_bot_guide_expanded = !self.im_bot_guide_expanded;
+        cx.notify();
+    }
+
     pub fn select_im_bot_kind(&mut self, kind: ImBotKind, cx: &mut Context<Self>) {
         self.im_bot_selected_kind = kind;
+        self.im_bot_reveal_secrets = false;
         let ch = self.config.remote_control.im_bots.get(kind).clone();
+        self.im_bot_guide_expanded = !ch.enabled;
         self.im_bot_primary_input
             .update(cx, |ti, cx| ti.set_text(ch.primary_secret, cx));
         self.im_bot_secondary_input
             .update(cx, |ti, cx| ti.set_text(ch.secondary_secret, cx));
+        self.sync_im_bot_input_masking(cx);
         cx.notify();
     }
 
@@ -3849,12 +3882,25 @@ impl BresoWorkspace {
             cx.notify();
             return;
         }
+        if enable && kind == ImBotKind::Feishu && secondary.is_empty() {
+            let msg = self
+                .t(
+                    "Please enter both App ID and App Secret for Feishu / Lark",
+                    "请同时填写飞书 / Lark 的 App ID 与 App Secret",
+                )
+                .to_string();
+            self.set_toast(msg, true, cx);
+            cx.notify();
+            return;
+        }
         {
             let ch = self.config.remote_control.im_bots.get_mut(kind);
             ch.primary_secret = primary;
             ch.secondary_secret = secondary;
             ch.enabled = enable;
         }
+        self.im_bot_reveal_secrets = false;
+        self.sync_im_bot_input_masking(cx);
         self.save_config_now(cx);
         self.restart_im_bot_manager(window, cx);
         let msg = if enable {
@@ -4945,6 +4991,10 @@ impl BresoWorkspace {
         self.open_context_menu = None;
         self.proxy_menu_open = false;
         self.external_menu_open = false;
+        if self.im_bot_reveal_secrets {
+            self.im_bot_reveal_secrets = false;
+            self.sync_im_bot_input_masking(cx);
+        }
         let fh = self.terminal_view.read(cx).focus_handle(cx);
         fh.focus(window, cx);
         cx.notify();

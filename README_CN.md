@@ -103,6 +103,7 @@ bash scripts/bundle_macos.sh
   - `/projects` 与 `/new <项目> [agent] [指令]` — 远程新建并启动编码任务
   - `/tail [行数]` 与 `/diff` — 查看干净输出快照或工作区 Git 变更与 Diff 摘要
   - `/yes` `/no` `/enter` `/esc` `/stop` — 一键审批/中断，并支持 macOS 机器人在线期间自动防休眠（`caffeinate -i`）。
+  - 完整 4 平台图文/分步配置指南见 **[docs/IM_REMOTE_SETUP.md](docs/IM_REMOTE_SETUP.md)**（`设置 → 手机远程` 界面内也已内置折叠步骤与控制台直达链接）。
 
 ### 3. 零服务端 Remote SSH 与可选 Git Worktree 隔离
 - **远程 SSH 项目一等公民**：直接基于本机 OpenSSH 与 `~/.ssh/config` 连接 Linux 开发机、GPU 服务器或跳板机，无需在远端上传任何服务端二进制；支持 `.pem` 密钥、密码安全存入 **macOS 钥匙串 / Windows 凭据管理器**（通过 `SSH_ASKPASS` 自动填充）、远端 Agent 自动探测、可选 `tmux` 保活、`-R` 反向代理热切换以及按需远端 Git Diff 与文件预览。

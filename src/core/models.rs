@@ -370,6 +370,23 @@ impl ImBotKind {
             (Self::Webhook, true) => "通用 Webhook",
         }
     }
+
+    pub const fn primary_is_secret(self) -> bool {
+        matches!(self, Self::Telegram | Self::Discord | Self::Webhook)
+    }
+
+    pub const fn secondary_is_secret(self) -> bool {
+        matches!(self, Self::Feishu)
+    }
+
+    pub const fn keychain_account(self) -> &'static str {
+        match self {
+            Self::Telegram => "im-bot:telegram",
+            Self::Feishu => "im-bot:feishu",
+            Self::Discord => "im-bot:discord",
+            Self::Webhook => "im-bot:webhook",
+        }
+    }
 }
 
 /// Configuration for a single outbound IM Bot or Webhook notification channel.
@@ -401,6 +418,10 @@ pub struct ImBotChannelConfig {
     /// Push proactive notification when a background agent waits for approval / finishes a turn
     #[serde(default = "default_true")]
     pub push_on_attention: bool,
+    /// When true, the sensitive credential for this channel is stored in the OS native vault
+    /// (macOS Keychain / Windows Credential Manager / Linux libsecret) instead of plaintext `config.json`.
+    #[serde(default)]
+    pub secret_in_keychain: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

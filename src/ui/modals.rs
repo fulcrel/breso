@@ -3020,6 +3020,128 @@ impl BresoWorkspace {
             .map(|s| s.pairing_code.clone())
             .filter(|_| kind != ImBotKind::Webhook && ch_cfg.enabled);
 
+        let vault_name = platform::keychain_display_name();
+        let vault_badge = if lang.is_zh() {
+            format!("🔒 {vault_name} 加密存储")
+        } else {
+            format!("🔒 Stored in {vault_name}")
+        };
+        let reveal_lbl = if self.im_bot_reveal_secrets {
+            lang.t("Hide", "隐藏")
+        } else {
+            lang.t("Show", "显示")
+        };
+
+        let (guide_summary, portal_opt, guide_steps): (&str, Option<(&str, &str)>, Vec<&str>) =
+            match kind {
+                ImBotKind::Telegram => (
+                    lang.t("Setup Guide (3 steps · ~30s)", "配置步骤（3 步 · 约 30 秒）"),
+                    Some((
+                        lang.t("Open @BotFather ↗", "打开 @BotFather ↗"),
+                        "https://t.me/BotFather",
+                    )),
+                    vec![
+                        lang.t(
+                            "1. Message @BotFather in Telegram, send /newbot, and copy the HTTP API Token.",
+                            "1. 在 Telegram 中找到官方 @BotFather，发送 /newbot 创建机器人并复制返回的 Bot Token。",
+                        ),
+                        lang.t(
+                            "2. Paste the Bot Token below (if behind a firewall, optionally set a local HTTP proxy like http://127.0.0.1:7897) and click Enable.",
+                            "2. 将 Bot Token 粘贴到下方输入框（国内网络可在第二栏填本地 HTTP 代理，如 http://127.0.0.1:7897），点击启动。",
+                        ),
+                        lang.t(
+                            "3. Open a private chat with your new bot and send the 6-digit /pair <CODE> shown below.",
+                            "3. 在 Telegram 中私聊你刚创建的机器人，发送下方显示的 6 位 /pair <配对码> 完成授权绑定。",
+                        ),
+                    ],
+                ),
+                ImBotKind::Feishu => {
+                    let (portal_lbl, portal_url) = if ch_cfg.international {
+                        (
+                            lang.t("Open Lark Console ↗", "打开 Lark 开放平台 ↗"),
+                            "https://open.larksuite.com/app",
+                        )
+                    } else {
+                        (
+                            lang.t("Open Feishu Console ↗", "打开飞书开放平台 ↗"),
+                            "https://open.feishu.cn/app",
+                        )
+                    };
+                    (
+                        lang.t("Setup Guide (4 steps · ~3 min)", "配置步骤（4 步 · 约 3 分钟）"),
+                        Some((portal_lbl, portal_url)),
+                        vec![
+                            lang.t(
+                                "1. Create a Custom App in Feishu/Lark Open Platform, add the 'Bot' capability, and copy App ID (cli_...) & App Secret.",
+                                "1. 在开放平台创建「企业自建应用」，在应用能力中添加「机器人」，复制凭证页的 App ID（cli_...）与 App Secret。",
+                            ),
+                            lang.t(
+                                "2. Under Permissions, enable im:message, im:message.p2p_msg:readonly, and im:message:send_as_bot.",
+                                "2. 在「权限管理」开通 im:message、im:message.p2p_msg:readonly 与 im:message:send_as_bot（接收与发送单聊消息）。",
+                            ),
+                            lang.t(
+                                "3. Paste credentials below and click Enable in Breso FIRST, then in Event Subscriptions choose 'Long Connection' and add im.message.receive_v1.",
+                                "3. 先将凭证填入下方并在 Breso 点启动建立长连接，再到飞书「事件与回调」选「使用长连接接收事件」并添加 im.message.receive_v1。",
+                            ),
+                            lang.t(
+                                "4. Publish a new app version in Version Management & Release, then DM the bot with /pair <CODE>.",
+                                "4. 在「版本管理与发布」创建版本并发布（发布后生效），随后在飞书私聊该机器人发送 /pair <配对码>。",
+                            ),
+                        ],
+                    )
+                }
+                ImBotKind::Discord => (
+                    lang.t("Setup Guide (4 steps · ~3 min)", "配置步骤（4 步 · 约 3 分钟）"),
+                    Some((
+                        lang.t("Open Discord Portal ↗", "打开 Discord 开发者后台 ↗"),
+                        "https://discord.com/developers/applications",
+                    )),
+                    vec![
+                        lang.t(
+                            "1. Create a New Application in Discord Developer Portal and open the 'Bot' tab.",
+                            "1. 在 Discord Developer Portal 点击 New Application，进入左侧 Bot 页签。",
+                        ),
+                        lang.t(
+                            "2. Under Privileged Gateway Intents, turn ON 'MESSAGE CONTENT INTENT' and reset/copy the Bot Token.",
+                            "2. 在 Privileged Gateway Intents 中务必开启「MESSAGE CONTENT INTENT」，再复制 Bot Token。",
+                        ),
+                        lang.t(
+                            "3. Under OAuth2 → URL Generator, check 'bot' + Send Messages / Read Message History, open the URL to invite the bot into your private server.",
+                            "3. 在 OAuth2 → URL Generator 勾选 bot 及 Send Messages / Read Message History，用生成的链接把 Bot 邀进你的私有 Server。",
+                        ),
+                        lang.t(
+                            "4. Paste the Bot Token below, click Enable, and send /pair <CODE> to the bot in your channel or DM.",
+                            "4. 将 Bot Token 粘贴到下方并启动，在频道或私聊向 Bot 发送 /pair <配对码> 完成配对。",
+                        ),
+                    ],
+                ),
+                ImBotKind::Webhook => (
+                    lang.t("Setup Guide (2 steps · ~30s)", "配置步骤（2 步 · 约 30 秒）"),
+                    None,
+                    vec![
+                        lang.t(
+                            "1. Add a Custom Group Robot in WeCom, DingTalk, or Feishu (or any HTTP endpoint) and copy its Webhook URL.",
+                            "1. 在企业微信、钉钉或飞书群中添加「自定义机器人」（或使用任意自建 HTTP 接口），复制 Webhook 地址。",
+                        ),
+                        lang.t(
+                            "2. Paste the URL below and click Enable — Breso will push alerts whenever a background agent waits for approval.",
+                            "2. 粘贴到下方并启动：当任意后台 Agent 等待审批或完成阶段任务时，Breso 会自动推送提醒（自动适配企微/钉钉/飞书格式）。",
+                        ),
+                    ],
+                ),
+            };
+
+        let mut guide_rows = div().flex().flex_col().gap_1().pt_1p5();
+        for step in guide_steps {
+            guide_rows = guide_rows.child(
+                div()
+                    .text_size(px(10.5))
+                    .line_height(px(15.0))
+                    .text_color(palette::text_secondary())
+                    .child(step),
+            );
+        }
+
         div()
             .flex()
             .flex_col()
@@ -3030,8 +3152,8 @@ impl BresoWorkspace {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(palette::text_muted())
                     .child(lang.t(
-                        "OUTBOUND IM BOT CHANNELS (ZERO PUBLIC PORTS · NATIVE MOBILE PUSH · 6 PLATFORMS)",
-                        "出站 IM 机器人通道（零公网端口 · 原生锁屏推送 · 覆盖 6 大平台）",
+                        "OUTBOUND IM BOT CHANNELS (ZERO PUBLIC PORTS · NATIVE MOBILE PUSH · 4 CHANNELS)",
+                        "出站 IM 机器人通道（零公网端口 · 原生锁屏推送 · 4 大通道）",
                     )),
             )
             .child(platform_row)
@@ -3094,15 +3216,111 @@ impl BresoWorkspace {
                     )
                     .child(
                         div()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(px(6.5))
+                            .bg(palette::app_bg())
+                            .border_1()
+                            .border_color(palette::border())
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _w, cx| {
+                                            this.toggle_im_bot_guide(cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(palette::text_primary())
+                                            .child(if self.im_bot_guide_expanded {
+                                                "▾"
+                                            } else {
+                                                "▸"
+                                            })
+                                            .child(guide_summary),
+                                    )
+                                    .when_some(portal_opt, |d, (p_lbl, p_url)| {
+                                        d.child(
+                                            div()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded(px(5.0))
+                                                .bg(palette::surface())
+                                                .border_1()
+                                                .border_color(palette::border())
+                                                .cursor_pointer()
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(palette::accent())
+                                                .hover(|s| s.border_color(palette::accent()))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |_, _, _w, cx| {
+                                                        platform::open_url_in_browser(p_url);
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
+                                                .child(p_lbl),
+                                        )
+                                    }),
+                            )
+                            .when(self.im_bot_guide_expanded, |d| d.child(guide_rows)),
+                    )
+                    .child(
+                        div()
                             .flex()
                             .flex_col()
                             .gap_1()
                             .child(
                                 div()
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(palette::text_muted())
-                                    .child(primary_lbl),
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(palette::text_muted())
+                                            .child(primary_lbl),
+                                    )
+                                    .when(kind.primary_is_secret(), |d| {
+                                        d.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(9.5))
+                                                        .text_color(palette::text_muted())
+                                                        .child(vault_badge.clone()),
+                                                )
+                                                .child(preview_action_btn(
+                                                    reveal_lbl,
+                                                    self.im_bot_reveal_secrets,
+                                                    chrome,
+                                                    cx.listener(|this, _, _w, cx| {
+                                                        this.toggle_im_bot_reveal_secrets(cx);
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )),
+                                        )
+                                    }),
                             )
                             .child(self.im_bot_primary_input.clone()),
                     )
@@ -3114,10 +3332,40 @@ impl BresoWorkspace {
                                 .gap_1()
                                 .child(
                                     div()
-                                        .text_size(px(10.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(palette::text_muted())
-                                        .child(lbl),
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(palette::text_muted())
+                                                .child(lbl),
+                                        )
+                                        .when(kind.secondary_is_secret(), |dd| {
+                                            dd.child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(9.5))
+                                                            .text_color(palette::text_muted())
+                                                            .child(vault_badge.clone()),
+                                                    )
+                                                    .child(preview_action_btn(
+                                                        reveal_lbl,
+                                                        self.im_bot_reveal_secrets,
+                                                        chrome,
+                                                        cx.listener(|this, _, _w, cx| {
+                                                            this.toggle_im_bot_reveal_secrets(cx);
+                                                            cx.stop_propagation();
+                                                        }),
+                                                    )),
+                                            )
+                                        }),
                                 )
                                 .child(self.im_bot_secondary_input.clone()),
                         )

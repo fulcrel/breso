@@ -14,7 +14,7 @@
 - **Opt-In Zero-Port Outbound IM Remote Control (`src/core/im_bot.rs`)**:
   - Disabled by default (`enabled: false` on all channels); opens **zero** public listening ports and requires no third-party relay server or public tunnel.
   - Only authorized IM sender IDs (`allowed_ids`) can issue commands or receive terminal snapshots. Binding a new account requires a per-launch, constant-time-verified 6-digit `/pair <CODE>` that automatically rotates upon successful pairing.
-  - Bot tokens / App Secrets are stored solely in the owner-only (`0600`) local `config.json` and transmitted exclusively over TLS (`rustls`) to the official IM APIs configured by the user.
+  - Bot tokens, App Secrets, and Webhook URLs are masked by default in Settings UI and stored in the OS native vault (**macOS Keychain** / **Windows Credential Manager (DPAPI)** / **Linux libsecret**) — never in plaintext `config.json` when the vault is available (with automatic fallback to owner-only `0600` `config.json` on headless systems) — and transmitted exclusively over TLS (`rustls`) to the official IM APIs configured by the user.
 - **Hardened Loopback Hook Receiver (`Breso --emit-hook`)**:
   - Binds strictly to `127.0.0.1:0` and accepts `POST /hook` only (`GET` returns `405`).
   - Validates a loopback `Host` header to mitigate DNS-rebinding attacks.

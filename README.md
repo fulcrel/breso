@@ -103,6 +103,7 @@ bash scripts/bundle_macos.sh
   - `/projects` & `/new <project> [agent] [prompt]` — launch a brand-new coding task remotely
   - `/tail [n]` & `/diff` — read clean rendered output or workspace Git changes & diff summary
   - `/yes` `/no` `/enter` `/esc` `/stop` — 1-tap approvals & interrupts, plus optional macOS `caffeinate -i` sleep prevention while bots are active.
+  - See the full step-by-step setup guide in **[docs/IM_REMOTE_SETUP.md](docs/IM_REMOTE_SETUP.md)** (also built directly into `Settings → Mobile Remote`).
 
 ### 3. Zero-Server Remote SSH & Optional Git Worktree
 - **First-Class SSH Projects**: Connect to Linux dev boxes, GPU servers, or jump hosts alongside local folders using local OpenSSH & `~/.ssh/config` — zero remote server binary uploaded. Supports `.pem` identity files, OS **Keychain / Windows Credential Manager** password storage via `SSH_ASKPASS`, remote CLI agent auto-detection, `ControlMaster` multiplexing, optional `tmux`, reverse proxy (`-R`) hot-switching, and on-demand remote Git Diff & file preview.
