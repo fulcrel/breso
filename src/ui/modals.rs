@@ -2962,8 +2962,8 @@ impl BresoWorkspace {
                 lang.t("APP ID (CLI_...)", "APP ID（cli_...）"),
                 Some(lang.t("APP SECRET", "APP SECRET")),
                 lang.t(
-                    "Choose 'Long Connection' under Event Subscriptions and add im.message.receive_v1 (zero public server needed).",
-                    "飞书开放平台事件订阅选择「使用长连接接收事件」并勾选 im.message.receive_v1，无需任何公网服务器。",
+                    "Outbound Long Connection WebSocket + Interactive Card buttons (zero public server needed).",
+                    "走飞书官方长连接出站通道，支持原生交互式卡片与按钮审批（无需任何公网服务器）。",
                 ),
             ),
             ImBotKind::Discord => (
@@ -3032,113 +3032,248 @@ impl BresoWorkspace {
             lang.t("Show", "显示")
         };
 
-        let (guide_summary, portal_opt, guide_steps): (&str, Option<(&str, &str)>, Vec<&str>) =
-            match kind {
-                ImBotKind::Telegram => (
-                    lang.t("Setup Guide (3 steps · ~30s)", "配置步骤（3 步 · 约 30 秒）"),
-                    Some((
-                        lang.t("Open @BotFather ↗", "打开 @BotFather ↗"),
-                        "https://t.me/BotFather",
-                    )),
-                    vec![
-                        lang.t(
-                            "1. Message @BotFather in Telegram, send /newbot, and copy the HTTP API Token.",
-                            "1. 在 Telegram 中找到官方 @BotFather，发送 /newbot 创建机器人并复制返回的 Bot Token。",
-                        ),
-                        lang.t(
-                            "2. Paste the Bot Token below (if behind a firewall, optionally set a local HTTP proxy like http://127.0.0.1:7897) and click Enable.",
-                            "2. 将 Bot Token 粘贴到下方输入框（国内网络可在第二栏填本地 HTTP 代理，如 http://127.0.0.1:7897），点击启动。",
-                        ),
-                        lang.t(
-                            "3. Open a private chat with your new bot and send the 6-digit /pair <CODE> shown below.",
-                            "3. 在 Telegram 中私聊你刚创建的机器人，发送下方显示的 6 位 /pair <配对码> 完成授权绑定。",
-                        ),
-                    ],
-                ),
-                ImBotKind::Feishu => {
-                    let (portal_lbl, portal_url) = if ch_cfg.international {
-                        (
-                            lang.t("Open Lark Console ↗", "打开 Lark 开放平台 ↗"),
-                            "https://open.larksuite.com/app",
-                        )
-                    } else {
-                        (
-                            lang.t("Open Feishu Console ↗", "打开飞书开放平台 ↗"),
-                            "https://open.feishu.cn/app",
-                        )
-                    };
-                    (
-                        lang.t("Setup Guide (4 steps · ~3 min)", "配置步骤（4 步 · 约 3 分钟）"),
-                        Some((portal_lbl, portal_url)),
-                        vec![
-                            lang.t(
-                                "1. Create a Custom App in Feishu/Lark Open Platform, add the 'Bot' capability, and copy App ID (cli_...) & App Secret.",
-                                "1. 在开放平台创建「企业自建应用」，在应用能力中添加「机器人」，复制凭证页的 App ID（cli_...）与 App Secret。",
-                            ),
-                            lang.t(
-                                "2. Under Permissions, enable im:message, im:message.p2p_msg:readonly, and im:message:send_as_bot.",
-                                "2. 在「权限管理」开通 im:message、im:message.p2p_msg:readonly 与 im:message:send_as_bot（接收与发送单聊消息）。",
-                            ),
-                            lang.t(
-                                "3. Paste credentials below and click Enable in Breso FIRST, then in Event Subscriptions choose 'Long Connection' and add im.message.receive_v1.",
-                                "3. 先将凭证填入下方并在 Breso 点启动建立长连接，再到飞书「事件与回调」选「使用长连接接收事件」并添加 im.message.receive_v1。",
-                            ),
-                            lang.t(
-                                "4. Publish a new app version in Version Management & Release, then DM the bot with /pair <CODE>.",
-                                "4. 在「版本管理与发布」创建版本并发布（发布后生效），随后在飞书私聊该机器人发送 /pair <配对码>。",
-                            ),
-                        ],
-                    )
-                }
-                ImBotKind::Discord => (
-                    lang.t("Setup Guide (4 steps · ~3 min)", "配置步骤（4 步 · 约 3 分钟）"),
-                    Some((
-                        lang.t("Open Discord Portal ↗", "打开 Discord 开发者后台 ↗"),
-                        "https://discord.com/developers/applications",
-                    )),
-                    vec![
-                        lang.t(
-                            "1. Create a New Application in Discord Developer Portal and open the 'Bot' tab.",
-                            "1. 在 Discord Developer Portal 点击 New Application，进入左侧 Bot 页签。",
-                        ),
-                        lang.t(
-                            "2. Under Privileged Gateway Intents, turn ON 'MESSAGE CONTENT INTENT' and reset/copy the Bot Token.",
-                            "2. 在 Privileged Gateway Intents 中务必开启「MESSAGE CONTENT INTENT」，再复制 Bot Token。",
-                        ),
-                        lang.t(
-                            "3. Under OAuth2 → URL Generator, check 'bot' + Send Messages / Read Message History, open the URL to invite the bot into your private server.",
-                            "3. 在 OAuth2 → URL Generator 勾选 bot 及 Send Messages / Read Message History，用生成的链接把 Bot 邀进你的私有 Server。",
-                        ),
-                        lang.t(
-                            "4. Paste the Bot Token below, click Enable, and send /pair <CODE> to the bot in your channel or DM.",
-                            "4. 将 Bot Token 粘贴到下方并启动，在频道或私聊向 Bot 发送 /pair <配对码> 完成配对。",
-                        ),
-                    ],
-                ),
-                ImBotKind::Webhook => (
-                    lang.t("Setup Guide (2 steps · ~30s)", "配置步骤（2 步 · 约 30 秒）"),
-                    None,
-                    vec![
-                        lang.t(
-                            "1. Add a Custom Group Robot in WeCom, DingTalk, or Feishu (or any HTTP endpoint) and copy its Webhook URL.",
-                            "1. 在企业微信、钉钉或飞书群中添加「自定义机器人」（或使用任意自建 HTTP 接口），复制 Webhook 地址。",
-                        ),
-                        lang.t(
-                            "2. Paste the URL below and click Enable — Breso will push alerts whenever a background agent waits for approval.",
-                            "2. 粘贴到下方并启动：当任意后台 Agent 等待审批或完成阶段任务时，Breso 会自动推送提醒（自动适配企微/钉钉/飞书格式）。",
-                        ),
-                    ],
-                ),
-            };
+        struct GuideStep<'a> {
+            title: &'a str,
+            detail: &'a str,
+            copy_chips: &'a [&'static str],
+        }
 
-        let mut guide_rows = div().flex().flex_col().gap_1().pt_1p5();
-        for step in guide_steps {
+        let (guide_summary, portal_opt, guide_steps): (
+            &str,
+            Option<(&str, &str)>,
+            Vec<GuideStep<'_>>,
+        ) = match kind {
+            ImBotKind::Telegram => (
+                lang.t("Setup Guide · 3 steps (~30s)", "配置步骤 · 3 步（约 30 秒）"),
+                Some((
+                    lang.t("Open @BotFather ↗", "打开 @BotFather ↗"),
+                    "https://t.me/BotFather",
+                )),
+                vec![
+                    GuideStep {
+                        title: lang.t("Create bot via @BotFather", "通过 @BotFather 创建机器人"),
+                        detail: lang.t(
+                            "Send /newbot and copy the returned HTTP API Token.",
+                            "私聊官方 @BotFather 发送 /newbot，复制返回的 Bot Token。",
+                        ),
+                        copy_chips: &["/newbot"],
+                    },
+                    GuideStep {
+                        title: lang.t("Paste Token & Enable", "填入 Token 并启动"),
+                        detail: lang.t(
+                            "Optionally add a local HTTP proxy (e.g. http://127.0.0.1:7897) if behind a firewall.",
+                            "国内网络可在第二栏填本地 HTTP 代理（如 http://127.0.0.1:7897），然后点击启动。",
+                        ),
+                        copy_chips: &[],
+                    },
+                    GuideStep {
+                        title: lang.t("Pair in private chat", "私聊机器人完成配对"),
+                        detail: lang.t(
+                            "Send the 6-digit /pair <CODE> shown below to your bot.",
+                            "打开刚才创建的机器人私聊窗口，发送下方显示的 6 位 /pair <配对码>。",
+                        ),
+                        copy_chips: &[],
+                    },
+                ],
+            ),
+            ImBotKind::Feishu => {
+                let (portal_lbl, portal_url) = if ch_cfg.international {
+                    (
+                        lang.t("Open Lark Console ↗", "打开 Lark 开放平台 ↗"),
+                        "https://open.larksuite.com/app",
+                    )
+                } else {
+                    (
+                        lang.t("Open Feishu Console ↗", "打开飞书开放平台 ↗"),
+                        "https://open.feishu.cn/app",
+                    )
+                };
+                (
+                    lang.t("Setup Guide · 4 steps (~3 min)", "配置步骤 · 4 步（约 3 分钟）"),
+                    Some((portal_lbl, portal_url)),
+                    vec![
+                        GuideStep {
+                            title: lang.t("Create Custom App & enable Bot", "创建自建应用并开启机器人"),
+                            detail: lang.t(
+                                "Add the 'Bot' capability, then copy App ID & App Secret below and click Enable FIRST.",
+                                "在「添加应用能力」开启机器人；复制 App ID 与 App Secret 填入下方，先点击启动建立长连接。",
+                            ),
+                            copy_chips: &[],
+                        },
+                        GuideStep {
+                            title: lang.t("Grant 3 messaging permissions", "在「权限管理」开通 3 项权限（点标签复制）"),
+                            detail: lang.t(
+                                "No extra permission is needed for card button callbacks.",
+                                "卡片按钮无需额外权限，仅需以下 3 项基础消息权限：",
+                            ),
+                            copy_chips: &[
+                                "im:message",
+                                "im:message.p2p_msg:readonly",
+                                "im:message:send_as_bot",
+                            ],
+                        },
+                        GuideStep {
+                            title: lang.t("Subscribe Event & Card Callback (Long Connection)", "在「事件与回调」开启长连接并添加 2 项"),
+                            detail: lang.t(
+                                "Choose 'Long Connection' in BOTH Event Subscriptions & Callbacks (Breso must be Online first).",
+                                "「事件配置」与「回调配置」均选「使用长连接」：前者加消息事件，后者加卡片按钮回调（需先启动 Breso）：",
+                            ),
+                            copy_chips: &["im.message.receive_v1", "card.action.trigger"],
+                        },
+                        GuideStep {
+                            title: lang.t("Publish version & pair", "发布版本并私聊配对"),
+                            detail: lang.t(
+                                "Create & publish an app version in Version Management, then DM your bot with /pair <CODE>.",
+                                "在「版本管理与发布」创建并发布版本（发布后生效），再在飞书私聊机器人发 /pair <配对码>。",
+                            ),
+                            copy_chips: &[],
+                        },
+                    ],
+                )
+            }
+            ImBotKind::Discord => (
+                lang.t("Setup Guide · 4 steps (~3 min)", "配置步骤 · 4 步（约 3 分钟）"),
+                Some((
+                    lang.t("Open Discord Portal ↗", "打开 Discord 开发者后台 ↗"),
+                    "https://discord.com/developers/applications",
+                )),
+                vec![
+                    GuideStep {
+                        title: lang.t("Create Application → Bot tab", "新建 Application 并进入 Bot 页"),
+                        detail: lang.t(
+                            "Click New Application in Discord Developer Portal and open Bot.",
+                            "在 Discord Developer Portal 点击 New Application，切换到左侧 Bot 页签。",
+                        ),
+                        copy_chips: &[],
+                    },
+                    GuideStep {
+                        title: lang.t("Enable Intent & copy Token", "开启特权开关并复制 Token"),
+                        detail: lang.t(
+                            "Turn ON Privileged Intent below, save, then reset & copy the Bot Token.",
+                            "务必开启下方的特权 Intent 并保存，随后重置并复制 Bot Token：",
+                        ),
+                        copy_chips: &["MESSAGE CONTENT INTENT"],
+                    },
+                    GuideStep {
+                        title: lang.t("Invite Bot to your private Server", "将机器人邀进你的私有 Server"),
+                        detail: lang.t(
+                            "OAuth2 → URL Generator: check 'bot', Send Messages & Read Message History.",
+                            "在 OAuth2 → URL Generator 勾选 bot、Send Messages 与 Read Message History，打开链接邀请。",
+                        ),
+                        copy_chips: &[],
+                    },
+                    GuideStep {
+                        title: lang.t("Enable & pair", "填入 Token 启动并配对"),
+                        detail: lang.t(
+                            "Paste Token below, click Enable, then send /pair <CODE> in channel or DM.",
+                            "粘贴 Token 并点击启动，在频道或私聊发送下方 6 位 /pair <配对码>。",
+                        ),
+                        copy_chips: &[],
+                    },
+                ],
+            ),
+            ImBotKind::Webhook => (
+                lang.t("Setup Guide · 2 steps (~30s)", "配置步骤 · 2 步（约 30 秒）"),
+                None,
+                vec![
+                    GuideStep {
+                        title: lang.t("Create Custom Group Robot", "添加群自定义机器人"),
+                        detail: lang.t(
+                            "Copy the Webhook URL from WeCom, DingTalk, Feishu, or any HTTP endpoint.",
+                            "在企业微信 / 钉钉 / 飞书群添加「自定义机器人」，复制 Webhook 地址。",
+                        ),
+                        copy_chips: &[],
+                    },
+                    GuideStep {
+                        title: lang.t("Paste URL & Enable", "粘贴并启动"),
+                        detail: lang.t(
+                            "Breso automatically pushes formatted alerts when any agent waits for approval.",
+                            "后台 Agent 等待审批或完成任务时自动推送提醒（自动适配企微 Markdown）。",
+                        ),
+                        copy_chips: &[],
+                    },
+                ],
+            ),
+        };
+
+        let mut guide_rows = div().flex().flex_col().gap_2().pt_2();
+        for (idx, step) in guide_steps.into_iter().enumerate() {
+            let mut chips_row = div().flex().flex_wrap().items_center().gap_1().pt_0p5();
+            let has_chips = !step.copy_chips.is_empty();
+            for &chip in step.copy_chips {
+                chips_row = chips_row.child(
+                    div()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(px(4.5))
+                        .bg(palette::surface())
+                        .border_1()
+                        .border_color(palette::border())
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(palette::accent()))
+                        .font_family(self.font_family.clone())
+                        .text_size(px(9.5))
+                        .text_color(palette::accent())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _w, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(chip.to_string()));
+                                let msg = if this.config.language.is_zh() {
+                                    format!("已复制：{chip}")
+                                } else {
+                                    format!("Copied: {chip}")
+                                };
+                                this.set_toast(msg, false, cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(format!("{chip} ⧉")),
+                );
+            }
             guide_rows = guide_rows.child(
                 div()
-                    .text_size(px(10.5))
-                    .line_height(px(15.0))
-                    .text_color(palette::text_secondary())
-                    .child(step),
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .child(
+                        div()
+                            .mt(px(1.0))
+                            .w(px(16.0))
+                            .h(px(16.0))
+                            .rounded_full()
+                            .bg(palette::accent_soft())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(palette::accent())
+                            .child(format!("{}", idx + 1)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette::text_primary())
+                                    .child(step.title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .line_height(px(14.5))
+                                    .text_color(palette::text_muted())
+                                    .child(step.detail),
+                            )
+                            .when(has_chips, |d| d.child(chips_row)),
+                    ),
             );
         }
 

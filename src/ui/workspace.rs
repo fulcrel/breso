@@ -9,7 +9,9 @@ use crate::git_info::read_git_branch;
 use crate::git_ops::{self, GitCmdOutput, GitRepoStatus};
 use crate::git_worktree;
 use crate::hook_server::HookServer;
-use crate::im_bot::{ImAttentionAlert, ImBotActionReply, ImBotManagerHandle, ImBotWorkspaceAction};
+use crate::im_bot::{
+    ImAttentionAlert, ImBotActionReply, ImBotManagerHandle, ImBotWorkspaceAction, ImProjectMeta,
+};
 use crate::ipc_server::{
     IpcCommand, IpcEnvelope, IpcListResponse, IpcProjectSummary, IpcResponse, IpcSessionSummary,
 };
@@ -1276,6 +1278,9 @@ impl BresoWorkspace {
     }
 
     pub fn save_config_now(&mut self, cx: &mut Context<Self>) {
+        if let Some(ref im) = self.im_bot_manager {
+            im.set_projects(self.build_im_project_catalog());
+        }
         if let Err(e) = config_store::save_config(&self.config) {
             let msg = if self.config.language.is_zh() {
                 format!("保存配置失败：{e}")
@@ -3920,6 +3925,22 @@ impl BresoWorkspace {
         cx.notify();
     }
 
+    fn build_im_project_catalog(&self) -> HashMap<String, ImProjectMeta> {
+        self.config
+            .projects
+            .iter()
+            .map(|p| {
+                (
+                    p.id.clone(),
+                    ImProjectMeta {
+                        name: p.name.clone(),
+                        path: p.path.clone(),
+                    },
+                )
+            })
+            .collect()
+    }
+
     pub fn restart_im_bot_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(old) = self.im_bot_manager.take() {
             old.shutdown();
@@ -3927,11 +3948,13 @@ impl BresoWorkspace {
         if !self.config.remote_control.im_bots.any_enabled() {
             return;
         }
+        let projects_meta = self.build_im_project_catalog();
         let (handle, action_rx) = ImBotManagerHandle::start(
             &self.runtime,
             &self.config.remote_control.im_bots,
             self.config.remote_control.prevent_sleep_while_active,
             self.config.language,
+            projects_meta,
             Arc::clone(&self.sessions),
             Arc::clone(&self.sessions.ui_version),
         );
@@ -3986,40 +4009,43 @@ impl BresoWorkspace {
                 ImBotActionReply::Ack
             }
             ImBotWorkspaceAction::ListProjectsAndAgents => {
+                let home = std::env::var("HOME").unwrap_or_default();
                 let mut out = String::new();
-                out.push_str(if is_zh {
-                    "📁 可用项目：\n"
-                } else {
-                    "📁 Projects:\n"
-                });
                 if self.config.projects.is_empty() {
                     out.push_str(if is_zh {
-                        "  （暂无项目，请在桌面端添加）\n"
+                        "（暂无项目，请在桌面端添加）\n"
                     } else {
-                        "  (No projects yet — add one on desktop)\n"
+                        "(No projects yet — add one on desktop)\n"
                     });
                 } else {
                     for (idx, p) in self.config.projects.iter().enumerate() {
-                        let ssh_tag = if p.target.is_ssh() { " [SSH]" } else { "" };
-                        out.push_str(&format!("  {}. {}{}\n", idx + 1, p.name, ssh_tag));
+                        let loc = if let Some(host) = p.target.ssh_host() {
+                            format!("🌐 `SSH {host}:{}`", p.path)
+                        } else if !home.is_empty() && p.path.starts_with(&home) {
+                            format!("`~{}`", &p.path[home.len()..])
+                        } else {
+                            format!("`{}`", p.path)
+                        };
+                        out.push_str(&format!("{}. **{}** · {loc}\n", idx + 1, p.name));
                     }
                 }
                 out.push_str(if is_zh {
-                    "\n🤖 可用 Agent：\n"
+                    "\n**🤖 可用 Agent**\n"
                 } else {
-                    "\n🤖 Agents:\n"
+                    "\n**🤖 Available Agents**\n"
                 });
                 let agent_list: Vec<String> = self
                     .config
                     .agents
                     .iter()
-                    .map(|a| format!("{} ({})", a.id, a.name))
+                    .filter(|a| !a.hidden)
+                    .map(|a| format!("`{}` ({})", a.id, a.name))
                     .collect();
-                out.push_str(&format!("  {}\n", agent_list.join(" · ")));
+                out.push_str(&format!("{}\n", agent_list.join(" · ")));
                 out.push_str(if is_zh {
-                    "\n示例：/new <项目名> [agent] [任务指令]"
+                    "\n示例：`/new <项目名> [agent] [任务指令]`"
                 } else {
-                    "\nExample: /new <project> [agent] [prompt]"
+                    "\nExample: `/new <project> [agent] [prompt]`"
                 });
                 ImBotActionReply::Text(out)
             }
@@ -4066,13 +4092,13 @@ impl BresoWorkspace {
                     format!("📝 [{}] Git Changes ({} files):\n", info.title, total)
                 };
                 for ch in act.git_changes.iter().take(15) {
-                    let code = match ch.kind {
-                        ChangeKind::Added => "A",
-                        ChangeKind::Modified => "M",
-                        ChangeKind::Deleted => "D",
-                        ChangeKind::Renamed => "R",
+                    let badge = match ch.kind {
+                        ChangeKind::Added => "🟢 `A`",
+                        ChangeKind::Modified => "🟡 `M`",
+                        ChangeKind::Deleted => "🔴 `D`",
+                        ChangeKind::Renamed => "🔵 `R`",
                     };
-                    out.push_str(&format!("  {} {}\n", code, ch.rel_path));
+                    out.push_str(&format!("• {badge} `{}`\n", ch.rel_path));
                 }
                 if total > 15 {
                     out.push_str(&format!(

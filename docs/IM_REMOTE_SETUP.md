@@ -27,18 +27,18 @@ Breso 通过 **100% 桌面出站 IM 机器人连接** 实现手机远程操控�
 1. Open [Feishu Open Platform](https://open.feishu.cn/app) (or [Lark Open Platform](https://open.larksuite.com/app) for international accounts — toggle **Lark** in Breso).
 2. Click **Create Custom App (创建企业自建应用)** → under **Add Features (添加应用能力)** enable **Bot (机器人)**.
 3. Copy **App ID (`cli_...`)** and **App Secret** from **Credentials & Basic Info (凭证与基础信息)**.
-4. Under **Permissions & Scopes (权限管理)**, enable:
+4. Under **Permissions & Scopes (权限管理)**, enable (no extra permission is needed for card button callbacks):
    - `im:message`
    - `im:message.p2p_msg:readonly`
    - `im:message:send_as_bot`
 5. **Start the connection in Breso FIRST**: paste App ID + App Secret into Breso **Settings → Mobile Remote → Feishu / Lark** and click **Save & Enable** (status turns **Online**).
 6. Back in the Feishu console, open **Events & Callbacks (事件与回调)**:
-   - Choose **Receive events through persistent connection (使用长连接接收事件)** and click **Save** *(requires Step 5 to be online)*.
-   - Click **Add Events (添加事件)** and subscribe to **`im.message.receive_v1`**.
+   - **Event Subscriptions (事件配置)**: choose **Receive events through persistent connection (使用长连接接收事件)**, save, and add **`im.message.receive_v1`**.
+   - **Callbacks (回调配置)**: also choose **Receive callbacks through persistent connection (使用长连接接收回调)**, save, and add **`card.action.trigger`** (enables 1-tap buttons directly inside Feishu cards — Switch Task, Approve/Deny, Refresh Output, View Diff).
 7. Open **Version Management & Release (版本管理与发布)**, create a version, and **Publish (发布)** it.
 8. Search for your bot inside Feishu, open a private chat, and send `/pair <CODE>` shown in Breso.
 
-**常见卡点**：飞书控制台提示「未建立长连接」时，先在 Breso 里点启动待状态变绿再点飞书后台保存；机器人收不到消息时，检查第 7 步是否已创建并发布版本。
+**常见卡点**：飞书控制台提示「未建立长连接」时，先在 Breso 里点启动待状态变绿再点飞书后台保存；若已配对成功但点卡片按钮提示无回调，检查第 6 步「回调配置」是否已添加 `card.action.trigger` 并重新发布版本。
 
 ---
 

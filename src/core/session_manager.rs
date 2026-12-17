@@ -1857,8 +1857,50 @@ fn is_transient_spinner_only(trimmed: &str) -> bool {
         })
 }
 
-/// Strips TUI frame borders, repeated blank runs, and spinner-only noise so narrow phone screens
-/// and IM Bot messages show clean, scannable prose, lists, diffs, and commands.
+fn is_cli_tui_chrome_line(trimmed: &str) -> bool {
+    if matches!(
+        trimmed,
+        "❯" | "›" | ">" | "➜" | "$" | "%" | "⏎" | "Esc to cancel" | "esc to cancel"
+    ) {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let noisy_markers = [
+        "? for shortcuts",
+        "shift+tab to cycle",
+        "esc to interrupt",
+        "ctrl+c to interrupt",
+        "ctrl+d to exit",
+        "ctrl+o to expand",
+        "ctrl+r to ",
+        "bypass permissions on",
+        "auto-accept edits",
+        "accept edits on",
+        "plan mode on",
+        "context left",
+        "type a message",
+        "send a message",
+        "enter to send",
+        "⏎ send",
+        "press enter to send",
+        "for more commands",
+    ];
+    if noisy_markers.iter().any(|m| lower.contains(m)) {
+        return true;
+    }
+    // Single status-bar row combining token/cost/model counters with separators (`·` / `|`)
+    if trimmed.len() <= 120
+        && (lower.contains("tokens") || lower.contains("context"))
+        && (trimmed.contains(" · ") || trimmed.contains(" | "))
+        && (lower.contains('%') || lower.contains("ctx") || lower.contains("cost"))
+    {
+        return true;
+    }
+    false
+}
+
+/// Strips TUI frame borders, CLI footer/shortcut chrome, repeated blank runs, and spinner-only noise
+/// so narrow phone screens and IM Bot cards show clean, scannable prose, lists, diffs, and commands.
 pub fn extract_clean_reader_lines(plain_lines: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(plain_lines.len());
     let mut prev_blank = true;
@@ -1872,7 +1914,10 @@ pub fn extract_clean_reader_lines(plain_lines: &[String]) -> Vec<String> {
             }
             continue;
         }
-        if is_decorative_box_line(trimmed) || is_transient_spinner_only(trimmed) {
+        if is_decorative_box_line(trimmed)
+            || is_transient_spinner_only(trimmed)
+            || is_cli_tui_chrome_line(trimmed)
+        {
             continue;
         }
         // Unwrap box-drawn left/right vertical borders (`│ content │`)
@@ -1886,7 +1931,7 @@ pub fn extract_clean_reader_lines(plain_lines: &[String]) -> Vec<String> {
             } else {
                 s = s.trim_start();
             }
-            if s.is_empty() || is_decorative_box_line(s) {
+            if s.is_empty() || is_decorative_box_line(s) || is_cli_tui_chrome_line(s) {
                 continue;
             }
         }
@@ -1896,7 +1941,65 @@ pub fn extract_clean_reader_lines(plain_lines: &[String]) -> Vec<String> {
     while out.last().is_some_and(|l| l.is_empty()) {
         out.pop();
     }
+    // Trim common uniform 2-space TUI gutter indentation when every non-empty line shares it
+    let min_indent = out
+        .iter()
+        .filter(|l| !l.is_empty())
+        .map(|l| l.bytes().take_while(|&b| b == b' ').count())
+        .min()
+        .unwrap_or(0);
+    if min_indent >= 2 {
+        for l in &mut out {
+            if l.len() >= min_indent {
+                l.drain(..min_indent);
+            }
+        }
+    }
     out
+}
+
+/// Extracts only the newly generated lines from `after` compared against a pre-prompt `before`
+/// screen snapshot so IM Bot conversational auto-replies avoid dumping stale history.
+pub fn extract_new_turn_lines(before: &[String], after: &[String]) -> Vec<String> {
+    if after.is_empty() {
+        return Vec::new();
+    }
+    if before.is_empty() {
+        let start = after.len().saturating_sub(24);
+        return after[start..].to_vec();
+    }
+    // 1) Look for the last non-empty anchor line from `before` still present in `after`
+    if let Some(anchor) = before.iter().rev().find(|l| !l.trim().is_empty()) {
+        if let Some(pos) = after.iter().rposition(|l| l == anchor) {
+            let tail = &after[pos + 1..];
+            let trimmed: Vec<String> = tail
+                .iter()
+                .skip_while(|l| l.trim().is_empty())
+                .cloned()
+                .collect();
+            if !trimmed.is_empty() {
+                return trimmed;
+            }
+        }
+    }
+    // 2) Fallback: longest common prefix length
+    let common = before
+        .iter()
+        .zip(after.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    if common > 0 && common < after.len() {
+        let trimmed: Vec<String> = after[common..]
+            .iter()
+            .skip_while(|l| l.trim().is_empty())
+            .cloned()
+            .collect();
+        if !trimmed.is_empty() {
+            return trimmed;
+        }
+    }
+    let start = after.len().saturating_sub(24);
+    after[start..].to_vec()
 }
 
 /// Inspects the bottom visible terminal lines for interactive CLI confirmation / numbered menus
@@ -2234,5 +2337,30 @@ mod tests {
             .map(|a| a.key)
             .collect();
         assert_eq!(yn_keys, vec!["yes".to_string(), "no".to_string()]);
+
+        // Chrome footer stripping & new-turn delta extraction
+        let noisy = vec![
+            "  Old previous answer".to_string(),
+            "  ❯".to_string(),
+            "  ? for shortcuts · shift+tab to cycle".to_string(),
+            "  18% context left | 12k tokens".to_string(),
+        ];
+        let cleaned = extract_clean_reader_lines(&noisy);
+        assert_eq!(cleaned, vec!["Old previous answer".to_string()]);
+
+        let after = vec![
+            "Old previous answer".to_string(),
+            "".to_string(),
+            "All 98 tests passed!".to_string(),
+            "No warnings found.".to_string(),
+        ];
+        let delta = extract_new_turn_lines(&cleaned, &after);
+        assert_eq!(
+            delta,
+            vec![
+                "All 98 tests passed!".to_string(),
+                "No warnings found.".to_string(),
+            ]
+        );
     }
 }
