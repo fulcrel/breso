@@ -31,6 +31,28 @@ use tokio::sync::{broadcast, Notify};
 
 const REMOTE_OUTPUT_RING_MAX_BYTES: usize = 128 * 1024;
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct RemoteQuickAction {
+    pub label: String,
+    pub key: String,
+    /// Visual style hint: "primary" | "neutral" | "danger"
+    pub style: &'static str,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteScreenFrame {
+    pub seq: u64,
+    pub cols: u16,
+    pub rows: u16,
+    /// Rendered ANSI lines directly from `alacritty_terminal` (already resolved all cursor/TUI redraws).
+    pub lines: Vec<String>,
+    /// Box-stripped, mobile-friendly clean text lines for Reader view & IM Bot messages.
+    pub clean_lines: Vec<String>,
+    /// Context-aware quick approval/choice buttons detected from the active bottom prompt.
+    pub actions: Vec<RemoteQuickAction>,
+}
+
+#[allow(dead_code)]
 pub type RemoteOutputSubscription = (
     u64,
     Option<String>,
@@ -61,6 +83,7 @@ impl OutputRingBuffer {
         }
     }
 
+    #[allow(dead_code)]
     fn collect_since(&self, since_seq: u64) -> Option<Vec<(u64, String)>> {
         let first_seq = self.chunks.front().map(|(s, _)| *s)?;
         if since_seq.saturating_add(1) < first_seq {
@@ -217,6 +240,7 @@ impl LiveTerminalSession {
 
     /// Subscribe a mobile WebSocket client to live PTY output without disturbing desktop rendering
     /// or resizing the desktop PTY. Returns `(current_seq, full_snapshot_if_needed, delta_chunks, rx)`.
+    #[allow(dead_code)]
     pub fn subscribe_remote_output(&self, since_seq: Option<u64>) -> RemoteOutputSubscription {
         let rx = self.output_tx.subscribe();
         let cur_seq = self.output_seq.load(Ordering::Acquire);
@@ -561,6 +585,152 @@ impl LiveTerminalSession {
             lines_out.pop();
         }
         lines_out.join("\r\n")
+    }
+
+    pub fn subscribe_output_notifier(&self) -> broadcast::Receiver<(u64, String)> {
+        self.output_tx.subscribe()
+    }
+
+    pub fn current_output_seq(&self) -> u64 {
+        self.output_seq.load(Ordering::Acquire)
+    }
+
+    /// Serializes a clean, already-rendered 2D terminal frame directly from `alacritty_terminal`
+    /// so mobile WebSockets & IM Bots NEVER suffer from raw PTY TUI cursor-redraw/spinner spam.
+    pub fn serialize_remote_screen(&self, max_lines: usize) -> RemoteScreenFrame {
+        let seq = self.output_seq.load(Ordering::Acquire);
+        let term = self.term.lock();
+        let grid = term.grid();
+        let total_lines = grid.total_lines();
+        let screen_lines = grid.screen_lines();
+        let history = total_lines.saturating_sub(screen_lines);
+        let cols = grid.columns();
+
+        let start_line_i32 = -(history.min(max_lines.saturating_sub(screen_lines)) as i32);
+        let end_line_i32 = screen_lines as i32;
+
+        let mut lines_out: Vec<String> = Vec::with_capacity(max_lines.min(total_lines));
+        let mut plain_lines: Vec<String> = Vec::with_capacity(max_lines.min(total_lines));
+
+        for line_i in start_line_i32..end_line_i32 {
+            let row = &grid[Line(line_i)];
+            let mut last_non_empty = None;
+            for col in (0..cols).rev() {
+                let cell = &row[Column(col)];
+                if cell.c != ' '
+                    || cell.bg != Color::Named(NamedColor::Background)
+                    || cell.flags.contains(Flags::INVERSE)
+                {
+                    last_non_empty = Some(col);
+                    break;
+                }
+            }
+            let Some(end_col) = last_non_empty else {
+                lines_out.push(String::new());
+                plain_lines.push(String::new());
+                continue;
+            };
+
+            let mut out = String::new();
+            let mut plain = String::new();
+            let mut cur_fg = Color::Named(NamedColor::Foreground);
+            let mut cur_bg = Color::Named(NamedColor::Background);
+            let mut cur_bold = false;
+            let mut cur_underline = false;
+            let mut cur_inverse = false;
+            for col in 0..=end_col {
+                let cell = &row[Column(col)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                let bold = cell.flags.contains(Flags::BOLD);
+                let underline = cell.flags.contains(Flags::UNDERLINE);
+                let inverse = cell.flags.contains(Flags::INVERSE);
+                if cell.fg != cur_fg
+                    || cell.bg != cur_bg
+                    || bold != cur_bold
+                    || underline != cur_underline
+                    || inverse != cur_inverse
+                {
+                    out.push_str("\x1b[0");
+                    if bold {
+                        out.push_str(";1");
+                    }
+                    if underline {
+                        out.push_str(";4");
+                    }
+                    if inverse {
+                        out.push_str(";7");
+                    }
+                    match cell.fg {
+                        Color::Spec(rgb) => {
+                            out.push_str(&format!(";38;2;{};{};{}", rgb.r, rgb.g, rgb.b));
+                        }
+                        Color::Indexed(idx) => {
+                            out.push_str(&format!(";38;5;{idx}"));
+                        }
+                        Color::Named(named) => {
+                            if let Some(code) = named_fg_sgr(named) {
+                                out.push_str(&format!(";{code}"));
+                            }
+                        }
+                    }
+                    match cell.bg {
+                        Color::Spec(rgb) => {
+                            out.push_str(&format!(";48;2;{};{};{}", rgb.r, rgb.g, rgb.b));
+                        }
+                        Color::Indexed(idx) => {
+                            out.push_str(&format!(";48;5;{idx}"));
+                        }
+                        Color::Named(named) => {
+                            if let Some(code) = named_bg_sgr(named) {
+                                out.push_str(&format!(";{code}"));
+                            }
+                        }
+                    }
+                    out.push('m');
+                    cur_fg = cell.fg;
+                    cur_bg = cell.bg;
+                    cur_bold = bold;
+                    cur_underline = underline;
+                    cur_inverse = inverse;
+                }
+                out.push(cell.c);
+                plain.push(cell.c);
+                if let Some(zw) = cell.zerowidth() {
+                    for &ch in zw {
+                        out.push(ch);
+                        plain.push(ch);
+                    }
+                }
+            }
+            if cur_fg != Color::Named(NamedColor::Foreground)
+                || cur_bg != Color::Named(NamedColor::Background)
+                || cur_bold
+                || cur_underline
+                || cur_inverse
+            {
+                out.push_str("\x1b[0m");
+            }
+            lines_out.push(out);
+            plain_lines.push(plain.trim_end().to_string());
+        }
+
+        while lines_out.last().is_some_and(|l| l.is_empty()) {
+            lines_out.pop();
+            plain_lines.pop();
+        }
+
+        let clean_lines = extract_clean_reader_lines(&plain_lines);
+        let actions = detect_remote_prompt_actions(&plain_lines);
+        RemoteScreenFrame {
+            seq,
+            cols: cols as u16,
+            rows: screen_lines as u16,
+            lines: lines_out,
+            clean_lines,
+            actions,
+        }
     }
 
     /// Returns the last `max_lines` clean plain-text lines from the terminal scrollback + screen
@@ -1632,6 +1802,198 @@ fn apply_deterministic_status(
     }
 }
 
+fn is_decorative_box_line(trimmed: &str) -> bool {
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed.chars().all(|c| {
+        matches!(
+            c,
+            '─' | '━'
+                | '═'
+                | '╌'
+                | '╍'
+                | '┄'
+                | '┅'
+                | '╭'
+                | '╮'
+                | '╰'
+                | '╯'
+                | '┌'
+                | '┐'
+                | '└'
+                | '┘'
+                | '├'
+                | '┤'
+                | '┬'
+                | '┴'
+                | '┼'
+                | '┃'
+                | '│'
+                | '║'
+                | '-'
+                | '='
+                | '_'
+                | ' '
+        )
+    })
+}
+
+fn is_transient_spinner_only(trimmed: &str) -> bool {
+    let chars: Vec<char> = trimmed.chars().collect();
+    !chars.is_empty()
+        && chars.len() <= 2
+        && chars.iter().all(|&c| {
+            matches!(
+                c,
+                '⠋' | '⠙'
+                    | '⠹'
+                    | '⠸'
+                    | '⠼'
+                    | '⠴'
+                    | '⠦'
+                    | '⠧'
+                    | '⠇'
+                    | '⠏'
+                    | '◐'
+                    | '◓'
+                    | '◑'
+                    | '◒'
+                    | '·'
+                    | '•'
+            )
+        })
+}
+
+/// Strips TUI frame borders, repeated blank runs, and spinner-only noise so narrow phone screens
+/// and IM Bot messages show clean, scannable prose, lists, diffs, and commands.
+pub fn extract_clean_reader_lines(plain_lines: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(plain_lines.len());
+    let mut prev_blank = true;
+    for raw in plain_lines {
+        let mut s = raw.trim_end();
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            if !prev_blank {
+                out.push(String::new());
+                prev_blank = true;
+            }
+            continue;
+        }
+        if is_decorative_box_line(trimmed) || is_transient_spinner_only(trimmed) {
+            continue;
+        }
+        // Unwrap box-drawn left/right vertical borders (`│ content │`)
+        if let Some(rest) = trimmed
+            .strip_prefix('│')
+            .or_else(|| trimmed.strip_prefix('┃'))
+        {
+            s = rest.trim_end();
+            if let Some(inner) = s.strip_suffix('│').or_else(|| s.strip_suffix('┃')) {
+                s = inner.trim();
+            } else {
+                s = s.trim_start();
+            }
+            if s.is_empty() || is_decorative_box_line(s) {
+                continue;
+            }
+        }
+        out.push(s.to_string());
+        prev_blank = false;
+    }
+    while out.last().is_some_and(|l| l.is_empty()) {
+        out.pop();
+    }
+    out
+}
+
+/// Inspects the bottom visible terminal lines for interactive CLI confirmation / numbered menus
+/// so Mobile PWA & IM Bots can surface 1-tap contextual approval buttons automatically.
+pub fn detect_remote_prompt_actions(plain_lines: &[String]) -> Vec<RemoteQuickAction> {
+    let tail_start = plain_lines.len().saturating_sub(14);
+    let tail = &plain_lines[tail_start..];
+    let joined = tail.join("\n");
+    let lower = joined.to_ascii_lowercase();
+
+    let mut actions: Vec<RemoteQuickAction> = Vec::new();
+
+    // 1. Numbered interactive choice menus (e.g. Claude Code / Codex / Gemini CLI approvals)
+    let mut numbered: Vec<(u8, String)> = Vec::new();
+    for line in tail {
+        let clean = line
+            .trim()
+            .trim_start_matches(['│', '┃', '❯', '›', '>', '•', '●', ' '])
+            .trim_end_matches(['│', '┃', ' ']);
+        for n in 1u8..=4u8 {
+            let prefix_dot = format!("{n}. ");
+            let prefix_paren = format!("{n}) ");
+            if let Some(rest) = clean
+                .strip_prefix(&prefix_dot)
+                .or_else(|| clean.strip_prefix(&prefix_paren))
+            {
+                let label_text: String = rest.trim().chars().take(26).collect();
+                if !label_text.is_empty() && !numbered.iter().any(|(x, _)| *x == n) {
+                    numbered.push((n, label_text));
+                }
+            }
+        }
+    }
+    if numbered.len() >= 2 {
+        numbered.sort_by_key(|(n, _)| *n);
+        for (n, txt) in numbered.into_iter().take(4) {
+            let style = if n == 1 {
+                "primary"
+            } else if txt.to_ascii_lowercase().starts_with("no")
+                || txt.to_ascii_lowercase().contains("deny")
+                || txt.to_ascii_lowercase().contains("cancel")
+            {
+                "danger"
+            } else {
+                "neutral"
+            };
+            actions.push(RemoteQuickAction {
+                label: format!("{n}. {txt}"),
+                key: n.to_string(),
+                style,
+            });
+        }
+    } else if lower.contains("[y/n]")
+        || lower.contains("(y/n)")
+        || lower.contains("[yes/no]")
+        || (lower.contains("allow") && lower.contains("deny"))
+        || (lower.contains("approve") && lower.contains("reject"))
+    {
+        actions.push(RemoteQuickAction {
+            label: "Yes ⏎".to_string(),
+            key: "yes".to_string(),
+            style: "primary",
+        });
+        actions.push(RemoteQuickAction {
+            label: "No ⏎".to_string(),
+            key: "no".to_string(),
+            style: "danger",
+        });
+    } else if lower.contains("press enter") || lower.contains("hit enter") {
+        actions.push(RemoteQuickAction {
+            label: "Enter ⏎".to_string(),
+            key: "enter".to_string(),
+            style: "primary",
+        });
+    }
+
+    if !actions.is_empty()
+        && (lower.contains("esc to cancel") || lower.contains("esc to interrupt"))
+        && !actions.iter().any(|a| a.key == "esc")
+    {
+        actions.push(RemoteQuickAction {
+            label: "Esc".to_string(),
+            key: "esc".to_string(),
+            style: "neutral",
+        });
+    }
+    actions
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1844,5 +2206,41 @@ mod tests {
         assert_eq!(silence_decay_threshold(false, true), Duration::from_secs(6));
         // Claude: symmetric fail-safe ceiling if Stop hook is missed
         assert_eq!(silence_decay_threshold(true, true), Duration::from_secs(25));
+    }
+
+    #[test]
+    fn remote_reader_and_prompt_action_detection_clean_tui_noise() {
+        let raw = vec![
+            "╭───────────────────────────────╮".to_string(),
+            "│  Do you want to run cargo?    │".to_string(),
+            "│  ❯ 1. Yes                     │".to_string(),
+            "│    2. Yes, always allow       │".to_string(),
+            "│    3. No, tell Claude what... │".to_string(),
+            "╰───────────────────────────────╯".to_string(),
+            "⠋".to_string(),
+            "".to_string(),
+            "".to_string(),
+            "Esc to cancel".to_string(),
+        ];
+        let clean = extract_clean_reader_lines(&raw);
+        assert!(clean.iter().all(|l| !l.contains('╭') && !l.contains('╰')));
+        assert!(clean
+            .iter()
+            .any(|l| l.contains("Do you want to run cargo?")));
+        assert!(!clean.iter().any(|l| l.trim() == "⠋"));
+
+        let actions = detect_remote_prompt_actions(&raw);
+        let keys: Vec<&str> = actions.iter().map(|a| a.key.as_str()).collect();
+        assert!(keys.contains(&"1"));
+        assert!(keys.contains(&"2"));
+        assert!(keys.contains(&"3"));
+        assert!(keys.contains(&"esc"));
+
+        let yn = vec!["Apply migration to staging? [y/N]".to_string()];
+        let yn_keys: Vec<String> = detect_remote_prompt_actions(&yn)
+            .into_iter()
+            .map(|a| a.key)
+            .collect();
+        assert_eq!(yn_keys, vec!["yes".to_string(), "no".to_string()]);
     }
 }

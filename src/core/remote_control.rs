@@ -12,7 +12,7 @@ use crate::models::{
     PairedMobileDevice, RemoteAccessMode, RemoteControlConfig, RemoteTransportKind, UiLanguage,
 };
 use crate::platform;
-use crate::session_manager::SessionManager;
+use crate::session_manager::{RemoteScreenFrame, SessionManager};
 use base64::Engine as _;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -2212,6 +2212,10 @@ pub fn encode_mobile_quick_key(key: &str) -> Option<&'static [u8]> {
         "space" => Some(b" "),
         "yes" => Some(b"y\r"),
         "no" => Some(b"n\r"),
+        "1" => Some(b"1"),
+        "2" => Some(b"2"),
+        "3" => Some(b"3"),
+        "4" => Some(b"4"),
         _ => None,
     }
 }
@@ -2349,17 +2353,70 @@ async fn handle_websocket_upgrade(
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum WsClientMsg {
-    Subscribe {
-        session_id: String,
-        #[serde(default)]
-        since_seq: Option<u64>,
-    },
+    Subscribe { session_id: String },
     Ping,
+}
+
+fn build_screen_ws_message(
+    session_id: &str,
+    prev: Option<&RemoteScreenFrame>,
+    next: &RemoteScreenFrame,
+) -> Option<String> {
+    if let Some(old) = prev {
+        if old == next {
+            return None;
+        }
+        // Send compact line-level incremental patch when grid width is unchanged and changes are localized
+        if old.cols == next.cols && !next.lines.is_empty() {
+            let mut changed: Vec<(usize, &str)> = Vec::new();
+            for (idx, line) in next.lines.iter().enumerate() {
+                if old.lines.get(idx) != Some(line) {
+                    changed.push((idx, line.as_str()));
+                }
+            }
+            let threshold = (next.lines.len() * 3 / 5).max(8);
+            if changed.len() <= threshold {
+                return Some(
+                    serde_json::json!({
+                        "type": "screen_patch",
+                        "session_id": session_id,
+                        "seq": next.seq,
+                        "cols": next.cols,
+                        "rows": next.rows,
+                        "total_lines": next.lines.len(),
+                        "changed": changed,
+                        "clean_lines": next.clean_lines,
+                        "actions": next.actions,
+                    })
+                    .to_string(),
+                );
+            }
+        }
+    }
+    Some(
+        serde_json::json!({
+            "type": "screen",
+            "session_id": session_id,
+            "seq": next.seq,
+            "cols": next.cols,
+            "rows": next.rows,
+            "lines": next.lines,
+            "clean_lines": next.clean_lines,
+            "actions": next.actions,
+        })
+        .to_string(),
+    )
 }
 
 async fn run_ws_session(mut stream: TcpStream, device_id: String, shared: Arc<ServerShared>) {
     let mut active_sid: Option<String> = None;
     let mut output_rx: Option<tokio::sync::broadcast::Receiver<(u64, String)>> = None;
+    let mut last_frame: Option<RemoteScreenFrame> = None;
+    let mut frame_dirty = false;
+    let mut flush_tick = tokio::time::interval(Duration::from_millis(130));
+    flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut sync_tick = tokio::time::interval(Duration::from_millis(1200));
+    sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         // Check if desktop stopped server or revoked this device
@@ -2395,39 +2452,45 @@ async fn run_ws_session(mut stream: TcpStream, device_id: String, shared: Arc<Se
                 }
             } => {
                 match out_evt {
-                    Ok((seq, chunk)) => {
-                        if let Some(ref sid) = active_sid {
-                            let payload = serde_json::json!({
-                                "type": "output",
-                                "session_id": sid,
-                                "seq": seq,
-                                "chunk": chunk,
-                            }).to_string();
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        frame_dirty = true;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        output_rx = None;
+                        frame_dirty = true;
+                    }
+                }
+            }
+            _ = flush_tick.tick(), if frame_dirty => {
+                frame_dirty = false;
+                if let Some(ref sid) = active_sid {
+                    if let Some(sess) = shared.sessions.get(sid) {
+                        let next = sess.serialize_remote_screen(220);
+                        if let Some(payload) = build_screen_ws_message(sid, last_frame.as_ref(), &next) {
                             if ws_write_frame(&mut stream, 0x1, payload.as_bytes()).await.is_err() {
                                 break;
                             }
                         }
+                        last_frame = Some(next);
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        // Client fell behind: send fresh full ANSI snapshot
-                        if let Some(ref sid) = active_sid {
-                            if let Some(sess) = shared.sessions.get(sid) {
-                                let (seq, snap, _, new_rx) = sess.subscribe_remote_output(None);
-                                output_rx = Some(new_rx);
-                                let payload = serde_json::json!({
-                                    "type": "snapshot",
-                                    "session_id": sid,
-                                    "seq": seq,
-                                    "ansi": snap.unwrap_or_default(),
-                                }).to_string();
+                }
+            }
+            _ = sync_tick.tick() => {
+                if let Some(ref sid) = active_sid {
+                    if let Some(sess) = shared.sessions.get(sid) {
+                        if output_rx.is_none() {
+                            output_rx = Some(sess.subscribe_output_notifier());
+                        }
+                        let cur_seq = sess.current_output_seq();
+                        if last_frame.as_ref().is_none_or(|f| f.seq != cur_seq) {
+                            let next = sess.serialize_remote_screen(220);
+                            if let Some(payload) = build_screen_ws_message(sid, last_frame.as_ref(), &next) {
                                 if ws_write_frame(&mut stream, 0x1, payload.as_bytes()).await.is_err() {
                                     break;
                                 }
                             }
+                            last_frame = Some(next);
                         }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                        output_rx = None;
                     }
                 }
             }
@@ -2458,34 +2521,19 @@ async fn run_ws_session(mut stream: TcpStream, device_id: String, shared: Arc<Se
                                     break;
                                 }
                             }
-                            WsClientMsg::Subscribe { session_id, since_seq } => {
+                            WsClientMsg::Subscribe { session_id } => {
                                 active_sid = Some(session_id.clone());
+                                last_frame = None;
+                                frame_dirty = false;
                                 if let Some(sess) = shared.sessions.get(&session_id) {
-                                    let (seq, snap_opt, deltas, rx) = sess.subscribe_remote_output(since_seq);
-                                    output_rx = Some(rx);
-                                    if let Some(ansi) = snap_opt {
-                                        let msg = serde_json::json!({
-                                            "type": "snapshot",
-                                            "session_id": session_id,
-                                            "seq": seq,
-                                            "ansi": ansi,
-                                        }).to_string();
+                                    output_rx = Some(sess.subscribe_output_notifier());
+                                    let frame = sess.serialize_remote_screen(220);
+                                    if let Some(msg) = build_screen_ws_message(&session_id, None, &frame) {
                                         if ws_write_frame(&mut stream, 0x1, msg.as_bytes()).await.is_err() {
                                             break;
                                         }
-                                    } else {
-                                        for (dseq, chunk) in deltas {
-                                            let msg = serde_json::json!({
-                                                "type": "output",
-                                                "session_id": session_id,
-                                                "seq": dseq,
-                                                "chunk": chunk,
-                                            }).to_string();
-                                            if ws_write_frame(&mut stream, 0x1, msg.as_bytes()).await.is_err() {
-                                                return;
-                                            }
-                                        }
                                     }
+                                    last_frame = Some(frame);
                                 }
                             }
                         }

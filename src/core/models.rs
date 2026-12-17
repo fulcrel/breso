@@ -388,6 +388,122 @@ pub struct PairedMobileDevice {
     pub last_ip: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum ImBotKind {
+    #[default]
+    Telegram,
+    Discord,
+    Slack,
+    Feishu,
+    DingTalk,
+    Webhook,
+}
+
+impl ImBotKind {
+    pub const ALL: [Self; 6] = [
+        Self::Telegram,
+        Self::Discord,
+        Self::Slack,
+        Self::Feishu,
+        Self::DingTalk,
+        Self::Webhook,
+    ];
+
+    pub fn label(self, is_zh: bool) -> &'static str {
+        match (self, is_zh) {
+            (Self::Telegram, _) => "Telegram",
+            (Self::Discord, _) => "Discord",
+            (Self::Slack, _) => "Slack",
+            (Self::Feishu, false) => "Feishu / Lark",
+            (Self::Feishu, true) => "飞书 / Lark",
+            (Self::DingTalk, false) => "DingTalk",
+            (Self::DingTalk, true) => "钉钉",
+            (Self::Webhook, false) => "WeCom / Webhook",
+            (Self::Webhook, true) => "企微 / Webhook",
+        }
+    }
+}
+
+/// Configuration for a single outbound IM Bot or Webhook notification channel.
+/// Stored strictly in owner-only `0600` `config.json`; tokens are NEVER logged or passed in argv.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ImBotChannelConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Primary credential:
+    /// - Telegram / Discord: Bot Token
+    /// - Slack: Bot Token (`xoxb-...`)
+    /// - Feishu / Lark: App ID (`cli_...`)
+    /// - DingTalk: Client ID (AppKey)
+    /// - Webhook: Target URL (`https://qyapi.weixin.qq.com/...` or custom URL)
+    #[serde(default)]
+    pub primary_secret: String,
+    /// Secondary credential (when required by the platform):
+    /// - Slack: App-Level Token (`xapp-...`) for outbound Socket Mode
+    /// - Feishu / Lark: App Secret
+    /// - DingTalk: Client Secret (AppSecret)
+    /// - Telegram: Optional HTTP proxy URL (e.g. `http://127.0.0.1:7897`)
+    #[serde(default)]
+    pub secondary_secret: String,
+    /// Use international endpoint (e.g. `open.larksuite.com` instead of `open.feishu.cn`)
+    #[serde(default)]
+    pub international: bool,
+    /// Authorized user/chat IDs bound via 1-time `/pair <CODE>` from Breso Desktop
+    #[serde(default)]
+    pub allowed_ids: Vec<String>,
+    /// Last active chat/channel/webhook reply target for proactive Attention push alerts
+    #[serde(default)]
+    pub push_target: Option<String>,
+    /// Push proactive notification when a background agent waits for approval / finishes a turn
+    #[serde(default = "default_true")]
+    pub push_on_attention: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ImBotsConfig {
+    #[serde(default)]
+    pub telegram: ImBotChannelConfig,
+    #[serde(default)]
+    pub discord: ImBotChannelConfig,
+    #[serde(default)]
+    pub slack: ImBotChannelConfig,
+    #[serde(default)]
+    pub feishu: ImBotChannelConfig,
+    #[serde(default)]
+    pub dingtalk: ImBotChannelConfig,
+    #[serde(default)]
+    pub webhook: ImBotChannelConfig,
+}
+
+impl ImBotsConfig {
+    pub fn get(&self, kind: ImBotKind) -> &ImBotChannelConfig {
+        match kind {
+            ImBotKind::Telegram => &self.telegram,
+            ImBotKind::Discord => &self.discord,
+            ImBotKind::Slack => &self.slack,
+            ImBotKind::Feishu => &self.feishu,
+            ImBotKind::DingTalk => &self.dingtalk,
+            ImBotKind::Webhook => &self.webhook,
+        }
+    }
+
+    pub fn get_mut(&mut self, kind: ImBotKind) -> &mut ImBotChannelConfig {
+        match kind {
+            ImBotKind::Telegram => &mut self.telegram,
+            ImBotKind::Discord => &mut self.discord,
+            ImBotKind::Slack => &mut self.slack,
+            ImBotKind::Feishu => &mut self.feishu,
+            ImBotKind::DingTalk => &mut self.dingtalk,
+            ImBotKind::Webhook => &mut self.webhook,
+        }
+    }
+
+    pub fn any_enabled(&self) -> bool {
+        ImBotKind::ALL.iter().any(|&k| self.get(k).enabled)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteControlConfig {
     #[serde(default)]
@@ -408,6 +524,9 @@ pub struct RemoteControlConfig {
     pub prevent_sleep_while_active: bool,
     #[serde(default)]
     pub paired_devices: Vec<PairedMobileDevice>,
+    /// Outbound IM Bot & Webhook remote channels (Telegram, Discord, Slack, Feishu/Lark, DingTalk, WeCom/Webhook)
+    #[serde(default)]
+    pub im_bots: ImBotsConfig,
 }
 
 impl RemoteControlConfig {
@@ -429,6 +548,7 @@ impl Default for RemoteControlConfig {
             default_access_mode: RemoteAccessMode::FullControl,
             prevent_sleep_while_active: true,
             paired_devices: Vec::new(),
+            im_bots: ImBotsConfig::default(),
         }
     }
 }

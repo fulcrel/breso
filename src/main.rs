@@ -10,7 +10,7 @@ mod ui;
 // Re-export core modules at crate root so all backend modules & unit tests resolve seamlessly
 pub(crate) use core::{
     artifacts, config_store, env_probe, external_terminal, git_info, git_ops, git_worktree,
-    hook_server, ipc_server, iterm_profile, local_preview, models, notifications, platform,
+    hook_server, im_bot, ipc_server, iterm_profile, local_preview, models, notifications, platform,
     proxy_router, pty_protocol, pty_shell, qr_code, remote_control, remote_ssh, session_manager,
     task_store,
 };

@@ -6,6 +6,7 @@ pub mod git_info;
 pub mod git_ops;
 pub mod git_worktree;
 pub mod hook_server;
+pub mod im_bot;
 pub mod ipc_server;
 pub mod iterm_profile;
 pub mod local_preview;

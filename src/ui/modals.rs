@@ -2,10 +2,11 @@ use crate::artifacts::{
     is_safe_http_url, open_path_in_system, open_url_in_browser, parse_file_uri, reveal_in_finder,
     ChangeKind, DiffLineKind, FileDiffPreview, FilePreview,
 };
+use crate::im_bot::ImBotStatus;
 use crate::local_preview::{is_browser_previewable_path, open_local_html_preview};
 use crate::models::{
-    AgentHookKind, AppSkin, ExternalTerminalKind, LaunchMode, ProxyMode, RemoteTransportKind,
-    SessionStatus, UiLanguage,
+    AgentHookKind, AppSkin, ExternalTerminalKind, ImBotKind, LaunchMode, ProxyMode,
+    RemoteTransportKind, SessionStatus, UiLanguage,
 };
 use crate::platform;
 use crate::pty_shell::FolderHistoryState;
@@ -2967,6 +2968,429 @@ impl BresoWorkspace {
                             cx.stop_propagation();
                         }),
                     )),
+            )
+            .child(self.render_settings_im_bots(cx))
+    }
+
+    fn render_settings_im_bots(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.config.language;
+        let chrome = self.chrome();
+        let kind = self.im_bot_selected_kind;
+        let ch_cfg = self.config.remote_control.im_bots.get(kind);
+        let im_snap = self.im_bot_manager.as_ref().map(|m| m.snapshot());
+
+        let mut platform_row = div().flex().flex_wrap().items_center().gap_1p5();
+        for k in ImBotKind::ALL {
+            let active = k == kind;
+            let k_cfg = self.config.remote_control.im_bots.get(k);
+            let st_dot = im_snap
+                .as_ref()
+                .and_then(|s| s.statuses.get(&k))
+                .map(|st| match st {
+                    ImBotStatus::Online => palette::status_running(),
+                    ImBotStatus::Connecting => palette::diff_amber(),
+                    ImBotStatus::Error(_) => palette::status_danger(),
+                    ImBotStatus::Stopped => palette::text_muted(),
+                })
+                .filter(|_| k_cfg.enabled);
+
+            platform_row = platform_row.child(
+                div()
+                    .px_2p5()
+                    .py_1()
+                    .rounded(px(7.0))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .bg(if active {
+                        palette::accent_soft()
+                    } else {
+                        palette::surface()
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        palette::accent()
+                    } else {
+                        palette::border()
+                    })
+                    .hover(|s| s.border_color(palette::accent_border()))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _w, cx| {
+                            this.select_im_bot_kind(k, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .when_some(st_dot, |d, col| {
+                        d.child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(col))
+                    })
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if active {
+                                palette::accent()
+                            } else {
+                                palette::text_primary()
+                            })
+                            .child(k.label(lang.is_zh())),
+                    ),
+            );
+        }
+
+        let (primary_lbl, secondary_lbl_opt, setup_hint) = match kind {
+            ImBotKind::Telegram => (
+                lang.t("BOT TOKEN (FROM @BOTFATHER)", "BOT TOKEN（来自 @BotFather）"),
+                Some(lang.t(
+                    "OPTIONAL HTTP PROXY (E.G. HTTP://127.0.0.1:7897)",
+                    "可选 HTTP 代理（例如 http://127.0.0.1:7897，直连可留空）",
+                )),
+                lang.t(
+                    "Uses outbound HTTPS Long Polling (zero public URL needed). Supports inline approval buttons.",
+                    "桌面端主动 HTTPS 长轮询（无需公网域名），支持原生审批按钮与锁屏通知。",
+                ),
+            ),
+            ImBotKind::Discord => (
+                lang.t("BOT TOKEN (DISCORD DEVELOPER PORTAL)", "BOT TOKEN（Discord 开发者后台）"),
+                None,
+                lang.t(
+                    "Enable 'Message Content Intent' in Bot settings. Uses outbound Gateway WebSocket with interactive buttons.",
+                    "需在 Discord Bot 设置中开启 Message Content Intent；走桌面出站 Gateway 长连接，支持按钮审批。",
+                ),
+            ),
+            ImBotKind::Slack => (
+                lang.t("BOT USER OAUTH TOKEN (XOXB-...)", "BOT TOKEN（xoxb-...）"),
+                Some(lang.t(
+                    "APP-LEVEL TOKEN FOR SOCKET MODE (XAPP-...)",
+                    "SOCKET MODE 应用级 TOKEN（xapp-...）",
+                )),
+                lang.t(
+                    "Enable Socket Mode in Slack App settings (connections:write) and subscribe to message.im / app_mention.",
+                    "在 Slack App 中开启 Socket Mode（无需公网 Webhook），订阅私聊消息与 @提及事件即可。",
+                ),
+            ),
+            ImBotKind::Feishu => (
+                lang.t("APP ID (CLI_...)", "APP ID（cli_...）"),
+                Some(lang.t("APP SECRET", "APP SECRET")),
+                lang.t(
+                    "Choose 'Long Connection' under Event Subscriptions and add im.message.receive_v1 (zero public server needed).",
+                    "飞书开放平台事件订阅选择「使用长连接接收事件」并勾选 im.message.receive_v1，无需任何公网服务器。",
+                ),
+            ),
+            ImBotKind::DingTalk => (
+                lang.t("CLIENT ID (APPKEY)", "CLIENT ID（AppKey）"),
+                Some(lang.t("CLIENT SECRET (APPSECRET)", "CLIENT SECRET（AppSecret）")),
+                lang.t(
+                    "Enable 'Stream Mode' under Robot Message Receiving in DingTalk Open Platform (zero public URL).",
+                    "钉钉开放平台机器人消息接收模式选择「Stream 模式」，桌面主动建连，零公网配置。",
+                ),
+            ),
+            ImBotKind::Webhook => (
+                lang.t(
+                    "WEBHOOK URL (WECOM / DINGTALK / FEISHU / CUSTOM)",
+                    "WEBHOOK 地址（支持企微群机器人 / 钉钉 / 飞书 / 自定义 JSON）",
+                ),
+                None,
+                lang.t(
+                    "1-way push alerts when any background agent waits for approval or finishes a turn (auto-detects WeCom markdown).",
+                    "单向推送提醒：后台 Agent 等待审批或完成任务时自动发送通知，自动适配企业微信 Markdown 格式。",
+                ),
+            ),
+        };
+
+        let cur_status = im_snap
+            .as_ref()
+            .and_then(|s| s.statuses.get(&kind))
+            .cloned()
+            .unwrap_or(ImBotStatus::Stopped);
+        let (st_col, st_lbl) = match &cur_status {
+            ImBotStatus::Online => (
+                palette::status_running(),
+                lang.t("Online", "在线").to_string(),
+            ),
+            ImBotStatus::Connecting => (
+                palette::diff_amber(),
+                lang.t("Connecting…", "连接中…").to_string(),
+            ),
+            ImBotStatus::Error(e) => (
+                palette::status_danger(),
+                if lang.is_zh() {
+                    format!("异常：{e}")
+                } else {
+                    format!("Error: {e}")
+                },
+            ),
+            ImBotStatus::Stopped => (
+                palette::text_muted(),
+                lang.t("Stopped", "未启用").to_string(),
+            ),
+        };
+
+        let pair_code_opt = im_snap
+            .as_ref()
+            .map(|s| s.pairing_code.clone())
+            .filter(|_| kind != ImBotKind::Webhook && ch_cfg.enabled);
+
+        div()
+            .mt_3()
+            .pt_3()
+            .border_t_1()
+            .border_color(palette::border())
+            .flex()
+            .flex_col()
+            .gap_2p5()
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette::text_muted())
+                    .child(lang.t(
+                        "IM BOT CHANNELS (ZERO TUNNEL · NATIVE MOBILE PUSH · 6 PLATFORMS)",
+                        "IM 机器人远程通道（免公网隧道 · 原生锁屏推送 · 覆盖 6 大平台）",
+                    )),
+            )
+            .child(platform_row)
+            .child(
+                div()
+                    .p_3()
+                    .rounded(px(8.0))
+                    .bg(palette::surface())
+                    .border_1()
+                    .border_color(palette::border())
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .min_w_0()
+                                    .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(st_col))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(palette::text_primary())
+                                            .truncate()
+                                            .child(format!(
+                                                "{} · {}",
+                                                kind.label(lang.is_zh()),
+                                                st_lbl
+                                            )),
+                                    ),
+                            )
+                            .when(kind == ImBotKind::Feishu, |d| {
+                                d.child(mode_pill(
+                                    if ch_cfg.international {
+                                        "Lark (larksuite.com)"
+                                    } else {
+                                        lang.t("Feishu (feishu.cn)", "飞书国内 (feishu.cn)")
+                                    },
+                                    ch_cfg.international,
+                                    cx.listener(|this, _, _w, cx| {
+                                        this.toggle_im_bot_international(cx);
+                                        cx.stop_propagation();
+                                    }),
+                                ))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(palette::text_muted())
+                            .child(setup_hint),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette::text_muted())
+                                    .child(primary_lbl),
+                            )
+                            .child(self.im_bot_primary_input.clone()),
+                    )
+                    .when_some(secondary_lbl_opt, |d, lbl| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(palette::text_muted())
+                                        .child(lbl),
+                                )
+                                .child(self.im_bot_secondary_input.clone()),
+                        )
+                    })
+                    .when_some(pair_code_opt, |d, code| {
+                        let cmd_copy = format!("/pair {code}");
+                        let paired_cnt = ch_cfg.allowed_ids.len();
+                        d.child(
+                            div()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded(px(6.5))
+                                .bg(palette::app_bg())
+                                .border_1()
+                                .border_color(palette::border())
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_0p5()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .font_family(self.font_family.clone())
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(palette::accent())
+                                                .child(if lang.is_zh() {
+                                                    format!("向机器人发送：/pair {code}")
+                                                } else {
+                                                    format!("Send to bot: /pair {code}")
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(palette::text_muted())
+                                                .child(if lang.is_zh() {
+                                                    format!("已授权 {paired_cnt} 个账号（未配对陌生人无法操作）")
+                                                } else {
+                                                    format!("{paired_cnt} authorized chat(s) — strangers are blocked")
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(preview_action_btn(
+                                            lang.t("Copy", "复制"),
+                                            false,
+                                            chrome,
+                                            cx.listener(move |this, _, _w, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    cmd_copy.clone(),
+                                                ));
+                                                let msg = this.t(
+                                                    "Copied /pair command",
+                                                    "已复制 /pair 配对指令",
+                                                );
+                                                this.set_toast(msg, false, cx);
+                                                cx.stop_propagation();
+                                            }),
+                                        ))
+                                        .child(preview_action_btn(
+                                            lang.t("Rotate", "刷新"),
+                                            false,
+                                            chrome,
+                                            cx.listener(|this, _, _w, cx| {
+                                                this.refresh_im_bot_pairing_code(cx);
+                                                cx.stop_propagation();
+                                            }),
+                                        ))
+                                        .when(paired_cnt > 0, |dd| {
+                                            dd.child(preview_action_btn(
+                                                lang.t("Revoke", "解绑"),
+                                                false,
+                                                chrome,
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.clear_im_bot_paired_users(window, cx);
+                                                    cx.stop_propagation();
+                                                }),
+                                            ))
+                                        }),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .pt_1()
+                            .child(mode_pill(
+                                if ch_cfg.push_on_attention {
+                                    lang.t("Auto-push Waiting Alerts: On", "待审批自动推送：开")
+                                } else {
+                                    lang.t("Auto-push Waiting Alerts: Off", "待审批自动推送：关")
+                                },
+                                ch_cfg.push_on_attention,
+                                cx.listener(|this, _, _w, cx| {
+                                    this.toggle_im_bot_push_attention(cx);
+                                    cx.stop_propagation();
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .when(ch_cfg.enabled, |d| {
+                                        d.child(preview_action_btn(
+                                            lang.t("Disable", "停用"),
+                                            false,
+                                            chrome,
+                                            cx.listener(|this, _, window, cx| {
+                                                this.save_and_toggle_im_bot(false, window, cx);
+                                                cx.stop_propagation();
+                                            }),
+                                        ))
+                                    })
+                                    .child(
+                                        div()
+                                            .px_3()
+                                            .py_1()
+                                            .rounded(px(6.5))
+                                            .bg(chrome.cta_bg)
+                                            .cursor_pointer()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(chrome.cta_fg)
+                                            .hover(|s| s.opacity(0.90))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.save_and_toggle_im_bot(true, window, cx);
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child(if ch_cfg.enabled {
+                                                lang.t("Save & Reconnect", "保存并重连")
+                                            } else {
+                                                lang.t("Save & Enable", "保存并启用")
+                                            }),
+                                    ),
+                            ),
+                    ),
             )
     }
 

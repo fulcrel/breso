@@ -9,13 +9,14 @@ use crate::git_info::read_git_branch;
 use crate::git_ops::{self, GitCmdOutput, GitRepoStatus};
 use crate::git_worktree;
 use crate::hook_server::HookServer;
+use crate::im_bot::{ImAttentionAlert, ImBotManagerHandle, ImBotWorkspaceAction};
 use crate::ipc_server::{
     IpcCommand, IpcEnvelope, IpcListResponse, IpcProjectSummary, IpcResponse, IpcSessionSummary,
 };
 use crate::iterm_profile::{load_iterm2_default_visual_profile, ItermVisualProfile};
 use crate::models::{
     AgentHookKind, AgentPreset, AppConfig, AppSkin, DetectedAgent, DetectedEnvironment,
-    ExternalTerminalKind, LaunchMode, PersistedTask, Project, ProjectGroup, ProxyMode,
+    ExternalTerminalKind, ImBotKind, LaunchMode, PersistedTask, Project, ProjectGroup, ProxyMode,
     ProxyProbeResult, ProxyProfile, RemoteAccessMode, RemoteTransportKind, SessionInfo,
     SessionStatus, UiLanguage, WorkspaceTarget,
 };
@@ -321,6 +322,14 @@ pub struct BresoWorkspace {
     pub remote_tailscale_probing: bool,
     last_remote_devices_gen: u64,
     last_remote_was_running: bool,
+
+    // Multi-Platform Outbound IM Bots & Webhook Remote Channels
+    pub im_bot_manager: Option<ImBotManagerHandle>,
+    pub im_bot_selected_kind: ImBotKind,
+    pub im_bot_primary_input: Entity<TextInput>,
+    pub im_bot_secondary_input: Entity<TextInput>,
+    last_im_bots_dirty_gen: u64,
+    im_notified_attention_sessions: HashSet<String>,
 
     // Font family, local iTerm2 visual profile & discovered system monospace/Nerd fonts
     pub iterm_profile: Option<ItermVisualProfile>,
@@ -757,6 +766,15 @@ impl BresoWorkspace {
                 } else {
                     this.last_remote_was_running = false;
                 }
+                if let Some(ref im) = this.im_bot_manager {
+                    let snap = im.snapshot();
+                    if snap.config_dirty_gen != this.last_im_bots_dirty_gen {
+                        this.last_im_bots_dirty_gen = snap.config_dirty_gen;
+                        this.config.remote_control.im_bots = snap.config;
+                        this.save_config_now(cx);
+                        dirty = true;
+                    }
+                }
                 // Tick living glyph equalizer ONLY when at least one session is actively Running (0% idle CPU)
                 if this
                     .sessions
@@ -1057,6 +1075,24 @@ impl BresoWorkspace {
             ti.set_text(initial_remote_port, cx);
             ti
         });
+        let initial_im_kind = ImBotKind::Telegram;
+        let initial_im_ch = config.remote_control.im_bots.get(initial_im_kind).clone();
+        let im_bot_primary_input = cx.new(|cx| {
+            let mut ti =
+                TextInput::new("Bot Token / App ID / Webhook URL", cx).with_font_size(11.5);
+            if !initial_im_ch.primary_secret.is_empty() {
+                ti.set_text(initial_im_ch.primary_secret.clone(), cx);
+            }
+            ti
+        });
+        let im_bot_secondary_input = cx.new(|cx| {
+            let mut ti =
+                TextInput::new("App Secret / App Token / Optional Proxy", cx).with_font_size(11.5);
+            if !initial_im_ch.secondary_secret.is_empty() {
+                ti.set_text(initial_im_ch.secondary_secret.clone(), cx);
+            }
+            ti
+        });
 
         let first_session_id = tasks.first().map(|t| t.id.clone());
         let mut ws = Self {
@@ -1156,6 +1192,12 @@ impl BresoWorkspace {
             remote_tailscale_probing: false,
             last_remote_devices_gen: 0,
             last_remote_was_running: false,
+            im_bot_manager: None,
+            im_bot_selected_kind: initial_im_kind,
+            im_bot_primary_input,
+            im_bot_secondary_input,
+            last_im_bots_dirty_gen: 0,
+            im_notified_attention_sessions: HashSet::new(),
             iterm_profile,
             font_family,
             available_mono_fonts,
@@ -1172,6 +1214,9 @@ impl BresoWorkspace {
         // Populate initial right-hand Artifacts (git changes) & Files tree since panel opens by default
         ws.refresh_git_changes_now(cx);
         ws.refresh_active_files_root(cx);
+        if ws.config.remote_control.im_bots.any_enabled() {
+            ws.restart_im_bot_manager(window, cx);
+        }
 
         ws
     }
@@ -1193,6 +1238,9 @@ impl BresoWorkspace {
             .update(cx, |tv, cx| tv.set_language(language, cx));
         if let Some(ref rc) = self.remote_control {
             rc.set_language(language);
+        }
+        if let Some(ref im) = self.im_bot_manager {
+            im.set_language(language);
         }
         self.sync_input_placeholders(cx);
         let msg = language.t("Switched language to English", "界面语言已切换为简体中文");
@@ -2988,8 +3036,48 @@ impl BresoWorkspace {
                 .get(sid)
                 .is_some_and(|i| i.status == SessionStatus::Attention)
         });
+        self.im_notified_attention_sessions.retain(|sid| {
+            infos
+                .get(sid)
+                .is_some_and(|i| i.status == SessionStatus::Attention)
+        });
         let lang = self.config.language;
         for (sid, info) in infos {
+            let proj_name = self
+                .config
+                .projects
+                .iter()
+                .find(|p| p.id == info.project_id)
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| "Breso".to_string());
+
+            // Push proactive Attention alerts to enabled outbound IM Bots / Webhook (even when desktop is focused)
+            if info.status == SessionStatus::Attention
+                && info.agent_id != "shell"
+                && !self.im_notified_attention_sessions.contains(&sid)
+            {
+                self.im_notified_attention_sessions.insert(sid.clone());
+                if let Some(ref im) = self.im_bot_manager {
+                    let (clean_tail, actions) = self
+                        .sessions
+                        .get(&sid)
+                        .map(|sess| {
+                            let f = sess.serialize_remote_screen(80);
+                            let start = f.clean_lines.len().saturating_sub(14);
+                            (f.clean_lines[start..].join("\n"), f.actions)
+                        })
+                        .unwrap_or_default();
+                    im.notify_attention(ImAttentionAlert {
+                        session_id: sid.clone(),
+                        project_name: proj_name.clone(),
+                        agent_name: info.agent_name.clone(),
+                        title: info.title.clone(),
+                        clean_tail,
+                        actions,
+                    });
+                }
+            }
+
             let is_currently_viewed =
                 self.window_is_active && self.active_session_id.as_deref() == Some(sid.as_str());
             let already_notified = self.notified_attention_sessions.contains(&sid);
@@ -3009,13 +3097,6 @@ impl BresoWorkspace {
                     self.notified_attention_sessions.insert(sid.clone());
                 }
             }
-            let proj_name = self
-                .config
-                .projects
-                .iter()
-                .find(|p| p.id == info.project_id)
-                .map(|p| p.name.clone())
-                .unwrap_or_else(|| "Breso".to_string());
             let notif = notifications::build_attention_notification(
                 &sid,
                 &proj_name,
@@ -3981,6 +4062,175 @@ impl BresoWorkspace {
             .to_string();
         self.set_toast(msg, false, cx);
         cx.notify();
+    }
+
+    // ─── Multi-Platform Outbound IM Bots & Webhook Controls ────────────────────────────
+
+    pub fn select_im_bot_kind(&mut self, kind: ImBotKind, cx: &mut Context<Self>) {
+        self.im_bot_selected_kind = kind;
+        let ch = self.config.remote_control.im_bots.get(kind).clone();
+        self.im_bot_primary_input
+            .update(cx, |ti, cx| ti.set_text(ch.primary_secret, cx));
+        self.im_bot_secondary_input
+            .update(cx, |ti, cx| ti.set_text(ch.secondary_secret, cx));
+        cx.notify();
+    }
+
+    pub fn toggle_im_bot_international(&mut self, cx: &mut Context<Self>) {
+        let ch = self
+            .config
+            .remote_control
+            .im_bots
+            .get_mut(self.im_bot_selected_kind);
+        ch.international = !ch.international;
+        self.save_config_now(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_im_bot_push_attention(&mut self, cx: &mut Context<Self>) {
+        let ch = self
+            .config
+            .remote_control
+            .im_bots
+            .get_mut(self.im_bot_selected_kind);
+        ch.push_on_attention = !ch.push_on_attention;
+        self.save_config_now(cx);
+        cx.notify();
+    }
+
+    pub fn clear_im_bot_paired_users(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let kind = self.im_bot_selected_kind;
+        let ch = self.config.remote_control.im_bots.get_mut(kind);
+        ch.allowed_ids.clear();
+        ch.push_target = None;
+        self.save_config_now(cx);
+        if self.im_bot_manager.is_some() {
+            self.restart_im_bot_manager(window, cx);
+        }
+        let msg = self
+            .t("Paired IM accounts cleared", "已清除该平台的已绑定账号")
+            .to_string();
+        self.set_toast(msg, false, cx);
+        cx.notify();
+    }
+
+    pub fn refresh_im_bot_pairing_code(&mut self, cx: &mut Context<Self>) {
+        if let Some(ref im) = self.im_bot_manager {
+            im.refresh_pairing_code();
+            let msg = self
+                .t(
+                    "Generated fresh 6-digit IM pairing code",
+                    "已刷新 6 位 IM 配对码",
+                )
+                .to_string();
+            self.set_toast(msg, false, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn save_and_toggle_im_bot(
+        &mut self,
+        enable: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let kind = self.im_bot_selected_kind;
+        let primary = self.im_bot_primary_input.read(cx).text().trim().to_string();
+        let secondary = self
+            .im_bot_secondary_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        if enable && primary.is_empty() {
+            let msg = self
+                .t(
+                    "Please enter the required token / App ID / Webhook URL first",
+                    "请先填写该平台所需的 Token / App ID / Webhook 地址",
+                )
+                .to_string();
+            self.set_toast(msg, true, cx);
+            cx.notify();
+            return;
+        }
+        {
+            let ch = self.config.remote_control.im_bots.get_mut(kind);
+            ch.primary_secret = primary;
+            ch.secondary_secret = secondary;
+            ch.enabled = enable;
+        }
+        self.save_config_now(cx);
+        self.restart_im_bot_manager(window, cx);
+        let msg = if enable {
+            format!(
+                "{} {}",
+                kind.label(self.config.language.is_zh()),
+                self.t("bot enabled", "机器人已启动")
+            )
+        } else {
+            format!(
+                "{} {}",
+                kind.label(self.config.language.is_zh()),
+                self.t("bot stopped", "机器人已停止")
+            )
+        };
+        self.set_toast(msg, false, cx);
+        cx.notify();
+    }
+
+    pub fn restart_im_bot_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(old) = self.im_bot_manager.take() {
+            old.shutdown();
+        }
+        if !self.config.remote_control.im_bots.any_enabled() {
+            return;
+        }
+        let (handle, action_rx) = ImBotManagerHandle::start(
+            &self.runtime,
+            &self.config.remote_control.im_bots,
+            self.config.language,
+            Arc::clone(&self.sessions),
+            Arc::clone(&self.sessions.ui_version),
+        );
+        self.last_im_bots_dirty_gen = 0;
+        self.im_bot_manager = Some(handle);
+
+        let weak_im = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(60))
+                    .await;
+                let mut batch = Vec::new();
+                let mut disconnected = false;
+                loop {
+                    match action_rx.try_recv() {
+                        Ok(env) => batch.push(env),
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            disconnected = true;
+                            break;
+                        }
+                    }
+                }
+                for env in batch {
+                    let _ = cx.update(|window, app| {
+                        let ok = weak_im
+                            .update(app, |this, cx| match env.action {
+                                ImBotWorkspaceAction::ResumeSession { session_id } => {
+                                    this.resume_session(&session_id, false, window, cx);
+                                    true
+                                }
+                            })
+                            .unwrap_or(false);
+                        let _ = env.reply.send(ok);
+                    });
+                }
+                if disconnected {
+                    break;
+                }
+            })
+            .detach();
     }
 
     fn handle_remote_action(
