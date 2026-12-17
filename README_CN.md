@@ -27,7 +27,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/social-preview.png" alt="Breso — 面向多 CLI 编程 Agent 的纯 Rust 原生 GPU 桌面工作区" width="100%" />
+  <img src="assets/screenshot.png" alt="Breso — 面向多 CLI 编程 Agent 的纯 Rust 原生 GPU 桌面工作区" width="100%" />
 </p>
 
 ---

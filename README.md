@@ -27,7 +27,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/social-preview.png" alt="Breso — Native GPU workspace for parallel CLI coding agents" width="100%" />
+  <img src="assets/screenshot.png" alt="Breso — Native GPU workspace for parallel CLI coding agents" width="100%" />
 </p>
 
 ---
