@@ -2030,11 +2030,14 @@ impl BresoWorkspace {
             })
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
                     if ev.modifiers.shift || ev.modifiers.platform || ev.modifiers.control {
                         this.toggle_mission_selection(&sid_open, cx);
                     } else {
-                        this.select_session(&sid_open, window, cx);
+                        // Card body click only focuses the card; the explicit Open/Wake
+                        // button (or Enter in Peek/keyboard navigation) enters the terminal.
+                        this.mission_focus_id = Some(sid_open.clone());
+                        cx.notify();
                     }
                     cx.stop_propagation();
                 }),
