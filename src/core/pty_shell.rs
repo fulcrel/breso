@@ -3028,7 +3028,10 @@ mod tests {
         fs::create_dir_all(&empty_dir).unwrap();
 
         fs::write(old_dir.join("store.db"), "old").unwrap();
-        let old_file = File::open(old_dir.join("store.db")).unwrap();
+        let old_file = fs::OpenOptions::new()
+            .write(true)
+            .open(old_dir.join("store.db"))
+            .unwrap();
         old_file
             .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(120))
             .unwrap();
