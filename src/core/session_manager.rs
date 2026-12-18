@@ -1,13 +1,18 @@
 use crate::artifacts::{SessionArtifactTracker, SessionArtifactsSnapshot};
+use crate::core::events::{FleetEvent, FleetEventLog};
+use crate::core::preview::{capture_tail, TerminalPreview};
+use crate::credential_guard;
 use crate::git_info::read_git_branch;
 use crate::hook_server::DeterministicStatus;
 use crate::models::{
-    AgentPreset, PersistedTask, ProxyMode, RuntimeKind, SessionInfo, SessionStatus, WorkspaceTarget,
+    AgentPreset, AttentionKind, PersistedTask, ProxyMode, RuntimeKind, SessionDigest, SessionInfo,
+    SessionStatus, WorkspaceTarget,
 };
 use crate::platform::{self, ProcessGuard};
 use crate::pty_protocol::{
-    extract_osc7_cwd, extract_osc_status, extract_osc_title, sanitize_auto_title,
-    summarize_prompt_to_title, BelOscState, OutputActivityTracker, PromptInputCapture,
+    extract_osc7501_queries, extract_osc7_cwd, extract_osc_status, extract_osc_title,
+    sanitize_auto_title, summarize_prompt_to_title, BelOscState, OutputActivityTracker,
+    PromptInputCapture, OSC7501_CAPABILITY_REPLY,
 };
 use crate::pty_shell::{cleanup_stale_runtime_dirs, prepare_shell_launch, ShellLaunchParams};
 use crate::task_store;
@@ -46,7 +51,7 @@ pub struct RemoteScreenFrame {
     pub rows: u16,
     /// Rendered ANSI lines directly from `alacritty_terminal` (already resolved all cursor/TUI redraws).
     pub lines: Vec<String>,
-    /// Box-stripped, mobile-friendly clean text lines for Reader view & IM Bot messages.
+    /// Box-stripped, mobile-friendly clean text lines for Reader view & mobile action detection.
     pub clean_lines: Vec<String>,
     /// Context-aware quick approval/choice buttons detected from the active bottom prompt.
     pub actions: Vec<RemoteQuickAction>,
@@ -188,6 +193,43 @@ impl DetachedProcess {
     }
 }
 
+/// Who is writing input to a session — controls side effects (auto-title / Attention ack).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputOrigin {
+    /// Human typing/pasting in the terminal or a direct `/send` to one session.
+    User,
+    /// Batch broadcast to several sessions: never rewrites auto-titles or clears Attention.
+    Broadcast,
+    /// Programmatic/agent automation.
+    Automation,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteError {
+    /// The bounded PTY writer queue is full; the caller may retry.
+    QueueFull,
+    /// Session has no attached PTY (dormant or exited).
+    Closed,
+}
+
+impl std::fmt::Display for WriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::QueueFull => write!(f, "PTY input queue is full"),
+            Self::Closed => write!(f, "session PTY is closed"),
+        }
+    }
+}
+
+struct PreviewCacheEntry {
+    dirty_gen: u64,
+    cols: usize,
+    rows: usize,
+    max_lines: usize,
+    max_cols: usize,
+    preview: TerminalPreview,
+}
+
 pub struct LiveTerminalSession {
     pub info: Mutex<SessionInfo>,
     pub term: Arc<FairMutex<Term<TermEventProxy>>>,
@@ -216,12 +258,153 @@ pub struct LiveTerminalSession {
     output_seq: AtomicU64,
     output_ring: Mutex<OutputRingBuffer>,
     output_tx: broadcast::Sender<(u64, String)>,
+    last_output_at_ms: AtomicU64,
+    status_since_ms: AtomicU64,
+    attention_kind: Mutex<Option<AttentionKind>>,
+    fleet_notify: Arc<Notify>,
+    event_log: Arc<Mutex<FleetEventLog>>,
+    /// Cached `capture_tail` result keyed by dirty generation + grid geometry + preview bounds.
+    preview_cache: Mutex<Option<PreviewCacheEntry>>,
+}
+
+pub(crate) fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 impl LiveTerminalSession {
     pub fn mark_dirty(&self) {
         self.dirty_gen.fetch_add(1, Ordering::Release);
         self.dirty_notify.notify_one();
+        self.fleet_notify.notify_one();
+    }
+
+    /// Record recent visible PTY output for fleet digest / activity-driven UI.
+    fn note_output(&self) {
+        self.last_output_at_ms
+            .store(now_epoch_ms(), Ordering::Release);
+    }
+
+    /// Transition the session status, maintaining digest timestamps and notifying fleet watchers.
+    /// Returns `true` when the visible status or Attention kind actually changed.
+    pub fn transition_status(&self, next: SessionStatus, kind: Option<AttentionKind>) -> bool {
+        let mut info = self.info.lock().unwrap_or_else(|e| e.into_inner());
+        self.apply_status_transition(&mut info, next, kind)
+    }
+
+    /// Core transition under an already-held `info` lock so status, digest timestamp,
+    /// Attention kind and the event log are updated as one consistent snapshot.
+    fn apply_status_transition(
+        &self,
+        info: &mut SessionInfo,
+        next: SessionStatus,
+        kind: Option<AttentionKind>,
+    ) -> bool {
+        let kind = if next == SessionStatus::Attention {
+            kind
+        } else {
+            None
+        };
+        if info.status == next {
+            if next == SessionStatus::Attention && kind.is_some() {
+                let mut ak = self
+                    .attention_kind
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if *ak != kind {
+                    *ak = kind;
+                    drop(ak);
+                    self.fleet_notify.notify_one();
+                    return true;
+                }
+            }
+            return false;
+        }
+        let (session_id, title) = (info.id.clone(), info.title.clone());
+        let now_ms = now_epoch_ms();
+        info.status = next.clone();
+        self.status_since_ms.store(now_ms, Ordering::Release);
+        *self
+            .attention_kind
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = kind;
+        self.event_log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record(now_ms, session_id, title, next, kind);
+        self.fleet_notify.notify_one();
+        true
+    }
+
+    /// Atomically acknowledge a waiting session: Attention -> Idle only. Returns true when cleared.
+    pub fn acknowledge_attention(&self) -> bool {
+        let mut info = self.info.lock().unwrap_or_else(|e| e.into_inner());
+        if info.status != SessionStatus::Attention {
+            return false;
+        }
+        self.apply_status_transition(&mut info, SessionStatus::Idle, None)
+    }
+
+    pub fn digest(&self) -> SessionDigest {
+        let info = self.info.lock().unwrap_or_else(|e| e.into_inner());
+        let attention_kind = if info.status == SessionStatus::Attention {
+            *self
+                .attention_kind
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        } else {
+            None
+        };
+        let status_since_ms = self.status_since_ms.load(Ordering::Acquire);
+        let status = info.status.clone();
+        drop(info);
+        let last_output = self.last_output_at_ms.load(Ordering::Acquire);
+        SessionDigest {
+            last_output_at_ms: (last_output > 0).then_some(last_output),
+            status_since_ms,
+            attention_kind: if status == SessionStatus::Attention {
+                attention_kind
+            } else {
+                None
+            },
+        }
+    }
+
+    /// Bounded styled tail preview (no full-scrollback scan), cached per dirty generation + geometry.
+    pub fn tail_styled(&self, max_lines: usize, max_cols: usize) -> TerminalPreview {
+        let gen = self.dirty_gen.load(Ordering::Acquire);
+        let cols = *self.last_cols.lock().unwrap_or_else(|e| e.into_inner());
+        let rows = *self.last_rows.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = self
+            .preview_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            if cached.dirty_gen == gen
+                && cached.cols == cols
+                && cached.rows == rows
+                && cached.max_lines == max_lines
+                && cached.max_cols == max_cols
+            {
+                return cached.preview.clone();
+            }
+        }
+        let preview = {
+            let t = self.term.lock();
+            capture_tail(&*t, max_lines, Some(max_cols))
+        };
+        *self.preview_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(PreviewCacheEntry {
+            dirty_gen: gen,
+            cols,
+            rows,
+            max_lines,
+            max_cols,
+            preview: preview.clone(),
+        });
+        preview
     }
 
     /// Push raw PTY output into the non-blocking mobile broadcast stream + 128 KiB ring buffer.
@@ -236,6 +419,14 @@ impl LiveTerminalSession {
             ring.push(seq, text.clone());
         }
         let _ = self.output_tx.send((seq, text));
+    }
+
+    pub fn subscribe_output_notifier(&self) -> broadcast::Receiver<(u64, String)> {
+        self.output_tx.subscribe()
+    }
+
+    pub fn current_output_seq(&self) -> u64 {
+        self.output_seq.load(Ordering::Acquire)
     }
 
     /// Subscribe a mobile WebSocket client to live PTY output without disturbing desktop rendering
@@ -298,68 +489,103 @@ impl LiveTerminalSession {
             && info.status != SessionStatus::Stopped
     }
 
-    /// Write raw protocol bytes (e.g. mouse wheel SGR reports, redraw control) straight to PTY
-    /// without clearing selection, jumping scrollback, or polluting prompt/activity trackers.
-    pub fn write_raw_pty(&self, bytes: &[u8]) {
+    /// Send raw bytes to the PTY writer queue, reporting backpressure instead of silently dropping.
+    pub fn write_raw_pty_checked(&self, bytes: &[u8]) -> Result<(), WriteError> {
         if bytes.is_empty() {
-            return;
+            return Ok(());
         }
         let tx = self
             .pty_tx
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        if let Some(tx) = tx {
-            let _ = tx.try_send(bytes.to_vec());
+        match tx {
+            None => Err(WriteError::Closed),
+            Some(tx) => tx.try_send(bytes.to_vec()).map_err(|err| match err {
+                mpsc::TrySendError::Full(_) => WriteError::QueueFull,
+                mpsc::TrySendError::Disconnected(_) => WriteError::Closed,
+            }),
         }
     }
 
+    /// Write raw protocol bytes (e.g. mouse wheel SGR reports, redraw control) straight to PTY
+    /// without clearing selection, jumping scrollback, or polluting prompt/activity trackers.
+    pub fn write_raw_pty(&self, bytes: &[u8]) {
+        let _ = self.write_raw_pty_checked(bytes);
+    }
+
     pub fn write_bytes(&self, bytes: &[u8]) {
+        let _ = self.write_input(bytes, InputOrigin::User);
+    }
+
+    /// Write input with explicit origin. Only `InputOrigin::User` scrolls to bottom, updates
+    /// activity/auto-title and acknowledges Attention; broadcast/automation leave side effects
+    /// untouched. Returns queue-full/closed errors instead of dropping input silently.
+    pub fn write_input(&self, bytes: &[u8], origin: InputOrigin) -> Result<(), WriteError> {
         if bytes.is_empty() {
-            return;
+            return Ok(());
         }
-        {
-            let mut t = self.term.lock();
-            if t.grid().display_offset() > 0 {
-                t.scroll_display(Scroll::Bottom);
-            }
-            t.selection = None;
-        }
-        if let Ok(s) = std::str::from_utf8(bytes) {
-            self.activity
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .note_input(s, Instant::now());
-            let should_auto_title = {
-                let mut info = self.info.lock().unwrap_or_else(|e| e.into_inner());
-                if info.status == SessionStatus::Attention {
-                    info.status = SessionStatus::Idle;
+        let is_user = origin == InputOrigin::User;
+        if is_user {
+            {
+                let mut t = self.term.lock();
+                if t.grid().display_offset() > 0 {
+                    t.scroll_display(Scroll::Bottom);
                 }
-                !info.custom_title
-            };
-            if should_auto_title {
-                let maybe_prompt = self
-                    .input_capture
+                t.selection = None;
+            }
+            if let Ok(s) = std::str::from_utf8(bytes) {
+                self.activity
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .feed(s);
-                if let Some(prompt_line) = maybe_prompt {
-                    if let Some(summary) = summarize_prompt_to_title(&prompt_line) {
-                        let sid = {
-                            let mut info = self.info.lock().unwrap_or_else(|e| e.into_inner());
-                            info.title = summary.clone();
-                            info.id.clone()
-                        };
-                        // Persist auto-title off the UI thread so typing Enter never stalls on disk I/O
-                        std::thread::spawn(move || {
-                            task_store::update_task_title(&sid, &summary, false);
-                        });
+                    .note_input(s, Instant::now());
+                // Typing into an Attention session is a real response: atomically clear Attention.
+                self.acknowledge_attention();
+                let should_auto_title = !self
+                    .info
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .custom_title;
+                if should_auto_title {
+                    let sensitive_screen =
+                        credential_guard::looks_like_sensitive_prompt(&self.tail_plain_text(16));
+                    let mut capture = self.input_capture.lock().unwrap_or_else(|e| e.into_inner());
+                    if sensitive_screen {
+                        // A password/API-key prompt is visible. Suppress this line even if
+                        // the TUI redraws and hides the label before Enter arrives.
+                        capture.suppress_current_line();
+                    }
+                    if let Some(prompt_line) = capture.feed(s) {
+                        drop(capture);
+                        if let Some(summary) = summarize_prompt_to_title(&prompt_line) {
+                            let sid = {
+                                let mut info = self.info.lock().unwrap_or_else(|e| e.into_inner());
+                                info.title = summary.clone();
+                                info.id.clone()
+                            };
+                            // Persist auto-title off the UI thread so typing Enter never stalls on disk I/O
+                            std::thread::spawn(move || {
+                                task_store::update_task_title(&sid, &summary, false);
+                            });
+                        }
                     }
                 }
             }
+        } else if origin == InputOrigin::Automation {
+            // Programmatic prompt injection still starts an agent turn: mark it as a real
+            // submission so heuristic/hookless agents can enter Attention when they finish.
+            if let Ok(s) = std::str::from_utf8(bytes) {
+                if s.ends_with('\r') || s.ends_with('\n') {
+                    self.activity
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .note_input(s, Instant::now());
+                }
+            }
         }
-        self.write_raw_pty(bytes);
+        let result = self.write_raw_pty_checked(bytes);
         self.mark_dirty();
+        result
     }
 
     pub fn resize(&self, cols: usize, rows: usize) {
@@ -588,7 +814,7 @@ impl LiveTerminalSession {
     }
 
     /// Serializes a clean, already-rendered 2D terminal frame directly from `alacritty_terminal`
-    /// so mobile WebSockets & IM Bots NEVER suffer from raw PTY TUI cursor-redraw/spinner spam.
+    /// so mobile WebSockets NEVER suffer from raw PTY TUI cursor-redraw/spinner spam.
     pub fn serialize_remote_screen(&self, max_lines: usize) -> RemoteScreenFrame {
         let seq = self.output_seq.load(Ordering::Acquire);
         let term = self.term.lock();
@@ -726,33 +952,10 @@ impl LiveTerminalSession {
     }
 
     /// Returns the last `max_lines` clean plain-text lines from the terminal scrollback + screen
-    /// (used by the `Breso tail` CLI control-plane command).
+    /// (used by the `Breso tail` CLI control-plane command). Bounded to bottom rows only.
     pub fn tail_plain_text(&self, max_lines: usize) -> String {
-        let max_lines = max_lines.clamp(1, 500);
         let t = self.term.lock();
-        let grid = t.grid();
-        let top_line = grid.topmost_line().0;
-        let bottom_line = grid.bottommost_line().0;
-        let cols = grid.columns();
-
-        let mut all_lines = Vec::new();
-        for line_i in top_line..=bottom_line {
-            let row = &grid[Line(line_i)];
-            let mut s = String::with_capacity(cols);
-            for col in 0..cols {
-                let cell = &row[Column(col)];
-                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
-                    continue;
-                }
-                s.push(cell.c);
-            }
-            all_lines.push(s.trim_end().to_string());
-        }
-        while all_lines.last().is_some_and(|l| l.is_empty()) {
-            all_lines.pop();
-        }
-        let start = all_lines.len().saturating_sub(max_lines);
-        all_lines[start..].join("\n")
+        capture_tail(&*t, max_lines, None).plain_text()
     }
 
     fn detach_process(&self) -> DetachedProcess {
@@ -891,6 +1094,8 @@ pub struct SessionManager {
     next_run_id: AtomicU64,
     shutdown_flag: Arc<AtomicBool>,
     pub ui_version: Arc<AtomicU64>,
+    fleet_notify: Arc<Notify>,
+    event_log: Arc<Mutex<FleetEventLog>>,
 }
 
 impl SessionManager {
@@ -901,6 +1106,8 @@ impl SessionManager {
         let exited_ids = Arc::new(Mutex::new(Vec::new()));
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let ui_version = Arc::new(AtomicU64::new(1));
+        let fleet_notify = Arc::new(Notify::new());
+        let event_log = Arc::new(Mutex::new(FleetEventLog::new()));
 
         // Single shared background watcher thread (replaces N per-session watcher threads):
         // handles git branch sync, foreground agent detection (true tcgetpgrp / Toolhelp32),
@@ -1001,19 +1208,20 @@ impl SessionManager {
                         if quiet_for >= decay_threshold {
                             let (ran_for, user_initiated) = act.clear_running_with_origin();
                             drop(act);
-                            let mut info = sess.info.lock().unwrap_or_else(|e| e.into_inner());
-                            let is_agent = info.agent_id != "shell";
-                            let next = if is_agent
+                            let is_agent =
+                                sess.info.lock().unwrap_or_else(|e| e.into_inner()).agent_id
+                                    != "shell";
+                            let (next, kind) = if is_agent
                                 && user_initiated
                                 && ran_for.unwrap_or_default() >= Duration::from_secs(4)
                             {
-                                SessionStatus::Attention
+                                (SessionStatus::Attention, Some(AttentionKind::Heuristic))
                             } else {
-                                SessionStatus::Idle
+                                (SessionStatus::Idle, None)
                             };
-                            info.status = next;
-                            drop(info);
-                            ui_ver_w.fetch_add(1, Ordering::Release);
+                            if sess.transition_status(next, kind) {
+                                ui_ver_w.fetch_add(1, Ordering::Release);
+                            }
                         }
                     }
                 }
@@ -1025,7 +1233,49 @@ impl SessionManager {
             next_run_id: AtomicU64::new(1),
             shutdown_flag,
             ui_version,
+            fleet_notify,
+            event_log,
         }
+    }
+
+    /// Wake-up signal fired when any session changes dirty/status state (for the live wall).
+    #[allow(dead_code)] // consumed by MissionWall in the next Wave 1 slice
+    pub fn fleet_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.fleet_notify)
+    }
+
+    /// Runtime digests for the requested session ids (missing ids are omitted).
+    #[allow(dead_code)] // consumed by MissionWall in the next Wave 1 slice
+    pub fn digests(&self, ids: Option<&[String]>) -> HashMap<String, SessionDigest> {
+        let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = HashMap::new();
+        match ids {
+            Some(list) => {
+                for id in list {
+                    if let Some(sess) = guard.get(id) {
+                        out.insert(id.clone(), sess.digest());
+                    }
+                }
+            }
+            None => {
+                for (id, sess) in guard.iter() {
+                    out.insert(id.clone(), sess.digest());
+                }
+            }
+        }
+        out
+    }
+
+    /// Status transition events newer than `since_seq` (bounded ring buffer, in-memory only).
+    pub fn events_since(
+        &self,
+        since_seq: u64,
+        session_id: Option<&str>,
+        limit: usize,
+    ) -> (Vec<FleetEvent>, u64) {
+        let log = self.event_log.lock().unwrap_or_else(|e| e.into_inner());
+        let events = log.since(since_seq, session_id, limit);
+        (events, log.latest_seq())
     }
 
     pub fn bump_ui(&self) {
@@ -1104,6 +1354,12 @@ impl SessionManager {
             output_seq: AtomicU64::new(0),
             output_ring: Mutex::new(OutputRingBuffer::new()),
             output_tx: broadcast::channel(256).0,
+            last_output_at_ms: AtomicU64::new(0),
+            status_since_ms: AtomicU64::new(task.last_active_at.saturating_mul(1000)),
+            attention_kind: Mutex::new(None),
+            fleet_notify: Arc::clone(&self.fleet_notify),
+            event_log: Arc::clone(&self.event_log),
+            preview_cache: Mutex::new(None),
         });
         guard.insert(task.id.clone(), Arc::clone(&handle));
         handle
@@ -1288,7 +1544,32 @@ impl SessionManager {
                     .known_agents
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = req.all_agents.clone();
+                let evt_id = info.id.clone();
+                let evt_title = info.title.clone();
+                let evt_status = info.status.clone();
                 *existing.info.lock().unwrap_or_else(|e| e.into_inner()) = info;
+                let restart_ms = now_epoch_ms();
+                existing
+                    .status_since_ms
+                    .store(restart_ms, Ordering::Release);
+                existing.last_output_at_ms.store(0, Ordering::Release);
+                *existing
+                    .attention_kind
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+                *existing
+                    .preview_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+                *existing
+                    .input_capture
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = PromptInputCapture::default();
+                existing
+                    .event_log
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record(restart_ms, evt_id, evt_title, evt_status, None);
                 *existing.pty_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(pty_tx);
                 *existing.master.lock().unwrap_or_else(|e| e.into_inner()) = Some(pair.master);
                 *existing.child.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
@@ -1316,6 +1597,7 @@ impl SessionManager {
                     );
                 }
                 existing.resize(cols, rows);
+                existing.mark_dirty();
                 existing
             } else {
                 let tx_arc = Arc::new(Mutex::new(Some(pty_tx)));
@@ -1363,8 +1645,25 @@ impl SessionManager {
                     output_seq: AtomicU64::new(0),
                     output_ring: Mutex::new(OutputRingBuffer::new()),
                     output_tx: broadcast::channel(256).0,
+                    last_output_at_ms: AtomicU64::new(0),
+                    status_since_ms: AtomicU64::new(now_epoch_ms()),
+                    attention_kind: Mutex::new(None),
+                    fleet_notify: Arc::clone(&self.fleet_notify),
+                    event_log: Arc::clone(&self.event_log),
+                    preview_cache: Mutex::new(None),
                 });
                 if register_in_manager {
+                    let info_snap = s.info_snapshot();
+                    self.event_log
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record(
+                            now_epoch_ms(),
+                            info_snap.id,
+                            info_snap.title,
+                            info_snap.status,
+                            None,
+                        );
                     guard.insert(req.session_id.clone(), Arc::clone(&s));
                 }
                 s
@@ -1391,6 +1690,7 @@ impl SessionManager {
                 let mut processor: ansi::Processor = ansi::Processor::new();
                 let mut buf = [0u8; 32 * 1024];
                 let mut osc_status_carry = Vec::new();
+                let mut osc_query_carry = Vec::new();
                 let mut osc7_carry = Vec::new();
                 let mut osc_title_carry = Vec::new();
                 let mut bel_state = BelOscState::default();
@@ -1409,6 +1709,7 @@ impl SessionManager {
                                 processor.advance(&mut *t, slice);
                             }
                             session_for_reader.publish_remote_output(slice);
+                            session_for_reader.note_output();
                             session_for_reader.mark_dirty();
 
                             // Real-time structured link & file extraction (cached stat/canonicalize)
@@ -1425,6 +1726,12 @@ impl SessionManager {
                                 .ingest(slice, &cur_cwd_for_art)
                             {
                                 ui_ver_reader.fetch_add(1, Ordering::Release);
+                            }
+
+                            // Answer OSC 7501 capability queries so terminals-aware agents
+                            // (Pi, agy, OpenCode) emit native working/blocked/done reports.
+                            if extract_osc7501_queries(&mut osc_query_carry, slice) {
+                                session_for_reader.write_raw_pty(OSC7501_CAPABILITY_REPLY);
                             }
 
                             // Layer 1: Native OSC 7501 / OSC 9;4 deterministic status
@@ -1493,15 +1800,11 @@ impl SessionManager {
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .note_output(slice, now);
-                                if active {
-                                    let mut info = session_for_reader
-                                        .info
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner());
-                                    if info.status != SessionStatus::Running {
-                                        info.status = SessionStatus::Running;
-                                        ui_ver_reader.fetch_add(1, Ordering::Release);
-                                    }
+                                if active
+                                    && session_for_reader
+                                        .transition_status(SessionStatus::Running, None)
+                                {
+                                    ui_ver_reader.fetch_add(1, Ordering::Release);
                                 }
                             } else {
                                 session_for_reader
@@ -1510,21 +1813,27 @@ impl SessionManager {
                                     .unwrap_or_else(|e| e.into_inner())
                                     .touch_visible_output(slice, now);
                             }
-                            if saw_real_bel {
-                                let user_initiated = session_for_reader
+                            if saw_real_bel
+                                && session_for_reader
                                     .activity
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
-                                    .running_was_user_initiated();
-                                let mut info = session_for_reader
-                                    .info
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner());
-                                if info.status == SessionStatus::Running
-                                    && info.agent_id != "shell"
-                                    && user_initiated
+                                    .running_was_user_initiated()
+                            {
+                                let is_running_agent = {
+                                    let info = session_for_reader
+                                        .info
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    info.status == SessionStatus::Running
+                                        && info.agent_id != "shell"
+                                };
+                                if is_running_agent
+                                    && session_for_reader.transition_status(
+                                        SessionStatus::Attention,
+                                        Some(AttentionKind::Heuristic),
+                                    )
                                 {
-                                    info.status = SessionStatus::Attention;
                                     ui_ver_reader.fetch_add(1, Ordering::Release);
                                 }
                             }
@@ -1568,13 +1877,12 @@ impl SessionManager {
                     {
                         let _ = fs::remove_dir_all(dir);
                     }
-                    let mut info = session_for_reader
+                    session_for_reader.transition_status(SessionStatus::Exited, None);
+                    session_for_reader
                         .info
                         .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    info.status = SessionStatus::Exited;
-                    info.is_live = false;
-                    drop(info);
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_live = false;
                     exited_ids_reader
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -1605,12 +1913,10 @@ impl SessionManager {
         apply_deterministic_status(&sess, &self.ui_version, signal);
     }
 
+    /// Explicitly dismiss a waiting session (Attention -> Idle only); viewing never calls this.
     pub fn clear_attention(&self, session_id: &str) {
         if let Some(sess) = self.get(session_id) {
-            let mut info = sess.info.lock().unwrap_or_else(|e| e.into_inner());
-            if info.status == SessionStatus::Attention {
-                info.status = SessionStatus::Idle;
-                drop(info);
+            if sess.acknowledge_attention() {
                 self.bump_ui();
             }
         }
@@ -1742,13 +2048,13 @@ fn apply_deterministic_status(
         let info = sess.info.lock().unwrap_or_else(|e| e.into_inner());
         (info.status.clone(), info.agent_id != "shell")
     };
-    let next = match signal {
+    let (next, kind) = match signal {
         DeterministicStatus::Working => {
             sess.activity
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .note_running_external(Instant::now());
-            SessionStatus::Running
+            (SessionStatus::Running, None)
         }
         DeterministicStatus::Attention => {
             sess.activity
@@ -1756,9 +2062,9 @@ fn apply_deterministic_status(
                 .unwrap_or_else(|e| e.into_inner())
                 .clear_running();
             if is_agent {
-                SessionStatus::Attention
+                (SessionStatus::Attention, Some(AttentionKind::Approval))
             } else {
-                SessionStatus::Idle
+                (SessionStatus::Idle, None)
             }
         }
         DeterministicStatus::Done => {
@@ -1773,23 +2079,31 @@ fn apply_deterministic_status(
                 && prev_status == SessionStatus::Running
                 && (uses_done_hook || user_initiated)
             {
-                SessionStatus::Attention
+                (SessionStatus::Attention, Some(AttentionKind::TurnFinished))
             } else {
-                SessionStatus::Idle
+                (SessionStatus::Idle, None)
             }
         }
         DeterministicStatus::Idle => {
-            sess.activity
+            let (_, user_initiated) = sess
+                .activity
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .clear_running();
-            SessionStatus::Idle
+                .clear_running_with_origin();
+            // Agents such as OpenCode report `state=idle` when a turn returns to the prompt
+            // (without a separate `done` report unless the user is away). Treat idle after a
+            // user-initiated run as a finished turn, matching OSC 7501 `done`.
+            if is_agent
+                && prev_status == SessionStatus::Running
+                && (uses_done_hook || user_initiated)
+            {
+                (SessionStatus::Attention, Some(AttentionKind::TurnFinished))
+            } else {
+                (SessionStatus::Idle, None)
+            }
         }
     };
-    let mut info = sess.info.lock().unwrap_or_else(|e| e.into_inner());
-    if info.status != next {
-        info.status = next;
-        drop(info);
+    if sess.transition_status(next, kind) {
         ui_version.fetch_add(1, Ordering::Release);
     }
 }
@@ -1900,7 +2214,7 @@ fn is_cli_tui_chrome_line(trimmed: &str) -> bool {
 }
 
 /// Strips TUI frame borders, CLI footer/shortcut chrome, repeated blank runs, and spinner-only noise
-/// so narrow phone screens and IM Bot cards show clean, scannable prose, lists, diffs, and commands.
+/// so narrow phone screens show clean, scannable prose, lists, diffs, and commands.
 pub fn extract_clean_reader_lines(plain_lines: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(plain_lines.len());
     let mut prev_blank = true;
@@ -1958,52 +2272,8 @@ pub fn extract_clean_reader_lines(plain_lines: &[String]) -> Vec<String> {
     out
 }
 
-/// Extracts only the newly generated lines from `after` compared against a pre-prompt `before`
-/// screen snapshot so IM Bot conversational auto-replies avoid dumping stale history.
-pub fn extract_new_turn_lines(before: &[String], after: &[String]) -> Vec<String> {
-    if after.is_empty() {
-        return Vec::new();
-    }
-    if before.is_empty() {
-        let start = after.len().saturating_sub(24);
-        return after[start..].to_vec();
-    }
-    // 1) Look for the last non-empty anchor line from `before` still present in `after`
-    if let Some(anchor) = before.iter().rev().find(|l| !l.trim().is_empty()) {
-        if let Some(pos) = after.iter().rposition(|l| l == anchor) {
-            let tail = &after[pos + 1..];
-            let trimmed: Vec<String> = tail
-                .iter()
-                .skip_while(|l| l.trim().is_empty())
-                .cloned()
-                .collect();
-            if !trimmed.is_empty() {
-                return trimmed;
-            }
-        }
-    }
-    // 2) Fallback: longest common prefix length
-    let common = before
-        .iter()
-        .zip(after.iter())
-        .take_while(|(a, b)| a == b)
-        .count();
-    if common > 0 && common < after.len() {
-        let trimmed: Vec<String> = after[common..]
-            .iter()
-            .skip_while(|l| l.trim().is_empty())
-            .cloned()
-            .collect();
-        if !trimmed.is_empty() {
-            return trimmed;
-        }
-    }
-    let start = after.len().saturating_sub(24);
-    after[start..].to_vec()
-}
-
 /// Inspects the bottom visible terminal lines for interactive CLI confirmation / numbered menus
-/// so Mobile PWA & IM Bots can surface 1-tap contextual approval buttons automatically.
+/// so Mobile PWA can surface 1-tap contextual approval buttons automatically.
 pub fn detect_remote_prompt_actions(plain_lines: &[String]) -> Vec<RemoteQuickAction> {
     let tail_start = plain_lines.len().saturating_sub(14);
     let tail = &plain_lines[tail_start..];
@@ -2012,13 +2282,20 @@ pub fn detect_remote_prompt_actions(plain_lines: &[String]) -> Vec<RemoteQuickAc
 
     let mut actions: Vec<RemoteQuickAction> = Vec::new();
 
-    // 1. Numbered interactive choice menus (e.g. Claude Code / Codex / Gemini CLI approvals)
+    // 1. Numbered interactive choice menus (e.g. Claude Code / Codex / Gemini CLI approvals).
+    // Require a genuine interactive selector or confirmation cue so ordinary Markdown numbered
+    // lists in normal Agent prose (`1. Step A\n2. Step B`) are NEVER misclassified as approvals!
     let mut numbered: Vec<(u8, String)> = Vec::new();
+    let mut has_selector_glyph = false;
     for line in tail {
-        let clean = line
+        let trimmed_box = line
             .trim()
-            .trim_start_matches(['│', '┃', '❯', '›', '>', '•', '●', ' '])
+            .trim_start_matches(['│', '┃', ' '])
             .trim_end_matches(['│', '┃', ' ']);
+        if trimmed_box.starts_with('❯') || trimmed_box.starts_with('›') {
+            has_selector_glyph = true;
+        }
+        let clean = trimmed_box.trim_start_matches(['❯', '›', '>', '•', '●', ' ']);
         for n in 1u8..=4u8 {
             let prefix_dot = format!("{n}. ");
             let prefix_paren = format!("{n}) ");
@@ -2033,7 +2310,20 @@ pub fn detect_remote_prompt_actions(plain_lines: &[String]) -> Vec<RemoteQuickAc
             }
         }
     }
-    if numbered.len() >= 2 {
+    let has_prompt_cue = has_selector_glyph
+        || lower.contains("do you want")
+        || lower.contains("would you like")
+        || lower.contains("proceed?")
+        || lower.contains("always allow")
+        || lower.contains("don't ask again")
+        || lower.contains("esc to cancel")
+        || lower.contains("enter to confirm")
+        || lower.contains("select an option")
+        || lower.contains("approve")
+        || lower.contains("deny")
+        || lower.contains("是否继续")
+        || lower.contains("是否允许");
+    if numbered.len() >= 2 && has_prompt_cue {
         numbered.sort_by_key(|(n, _)| *n);
         for (n, txt) in numbered.into_iter().take(4) {
             let style = if n == 1 {
@@ -2156,6 +2446,12 @@ mod tests {
             output_seq: AtomicU64::new(0),
             output_ring: Mutex::new(OutputRingBuffer::new()),
             output_tx: broadcast::channel(256).0,
+            last_output_at_ms: AtomicU64::new(0),
+            status_since_ms: AtomicU64::new(0),
+            attention_kind: Mutex::new(None),
+            fleet_notify: Arc::new(Notify::new()),
+            event_log: Arc::new(Mutex::new(FleetEventLog::new())),
+            preview_cache: Mutex::new(None),
         };
 
         let snap = sess.serialize_ansi_snapshot(100);
@@ -2242,6 +2538,12 @@ mod tests {
             output_seq: AtomicU64::new(0),
             output_ring: Mutex::new(OutputRingBuffer::new()),
             output_tx: broadcast::channel(256).0,
+            last_output_at_ms: AtomicU64::new(0),
+            status_since_ms: AtomicU64::new(now_epoch_ms()),
+            attention_kind: Mutex::new(None),
+            fleet_notify: Arc::new(Notify::new()),
+            event_log: Arc::new(Mutex::new(FleetEventLog::new())),
+            preview_cache: Mutex::new(None),
         }
     }
 
@@ -2292,6 +2594,248 @@ mod tests {
     }
 
     #[test]
+    fn osc7501_idle_after_user_turn_counts_as_finished_attention() {
+        let ui_ver = Arc::new(AtomicU64::new(0));
+
+        // Startup / resting idle never raises attention.
+        let resting = make_test_session("opencode", SessionStatus::Idle, false);
+        apply_deterministic_status(&resting, &ui_ver, DeterministicStatus::Idle);
+        assert_eq!(resting.info_snapshot().status, SessionStatus::Idle);
+
+        // OpenCode reports state=idle when a user-initiated turn returns to the prompt.
+        let agent = make_test_session("opencode", SessionStatus::Idle, false);
+        agent
+            .activity
+            .lock()
+            .unwrap()
+            .note_input("\r", Instant::now());
+        apply_deterministic_status(&agent, &ui_ver, DeterministicStatus::Working);
+        apply_deterministic_status(&agent, &ui_ver, DeterministicStatus::Idle);
+        assert_eq!(agent.info_snapshot().status, SessionStatus::Attention);
+        assert_eq!(
+            agent.digest().attention_kind,
+            Some(AttentionKind::TurnFinished)
+        );
+
+        // Unprompted replay/background idle stays Idle.
+        let replay = make_test_session("opencode", SessionStatus::Idle, false);
+        apply_deterministic_status(&replay, &ui_ver, DeterministicStatus::Working);
+        apply_deterministic_status(&replay, &ui_ver, DeterministicStatus::Idle);
+        assert_eq!(replay.info_snapshot().status, SessionStatus::Idle);
+
+        // Blocked -> idle (user denied/cancelled a prompt) does not raise TurnFinished.
+        let cancelled = make_test_session("opencode", SessionStatus::Idle, false);
+        cancelled
+            .activity
+            .lock()
+            .unwrap()
+            .note_input("\r", Instant::now());
+        apply_deterministic_status(&cancelled, &ui_ver, DeterministicStatus::Working);
+        apply_deterministic_status(&cancelled, &ui_ver, DeterministicStatus::Attention);
+        apply_deterministic_status(&cancelled, &ui_ver, DeterministicStatus::Idle);
+        assert_eq!(cancelled.info_snapshot().status, SessionStatus::Idle);
+    }
+
+    #[test]
+    fn digest_tracks_status_since_and_attention_kind() {
+        let ui_ver = Arc::new(AtomicU64::new(0));
+        let agent = make_test_session("claude", SessionStatus::Idle, true);
+        agent
+            .activity
+            .lock()
+            .unwrap()
+            .note_input("\r", Instant::now());
+
+        apply_deterministic_status(&agent, &ui_ver, DeterministicStatus::Working);
+        assert_eq!(agent.info_snapshot().status, SessionStatus::Running);
+        assert_eq!(agent.digest().attention_kind, None);
+
+        // Done signal -> Attention with TurnFinished origin
+        apply_deterministic_status(&agent, &ui_ver, DeterministicStatus::Done);
+        let done_digest = agent.digest();
+        assert_eq!(agent.info_snapshot().status, SessionStatus::Attention);
+        assert_eq!(
+            done_digest.attention_kind,
+            Some(AttentionKind::TurnFinished)
+        );
+        assert!(done_digest.status_since_ms > 0);
+
+        // Explicit approval signal -> Approval origin
+        apply_deterministic_status(&agent, &ui_ver, DeterministicStatus::Attention);
+        assert_eq!(agent.digest().attention_kind, Some(AttentionKind::Approval));
+
+        // Same status but a more specific Attention kind change is reported as changed.
+        assert!(agent.transition_status(SessionStatus::Attention, Some(AttentionKind::Heuristic)));
+        assert_eq!(
+            agent.digest().attention_kind,
+            Some(AttentionKind::Heuristic)
+        );
+        assert!(agent.transition_status(SessionStatus::Attention, Some(AttentionKind::Approval)));
+
+        // User response clears Attention and resets kind
+        agent.write_bytes(b"y");
+        assert_eq!(agent.info_snapshot().status, SessionStatus::Idle);
+        assert_eq!(agent.digest().attention_kind, None);
+
+        // Each real transition is appended to the shared fleet event log.
+        let events = agent.event_log.lock().unwrap().since(0, None, 10);
+        let statuses: Vec<SessionStatus> = events.iter().map(|e| e.status.clone()).collect();
+        assert_eq!(
+            statuses,
+            vec![
+                SessionStatus::Running,
+                SessionStatus::Attention,
+                SessionStatus::Idle
+            ]
+        );
+        assert_eq!(events[1].attention_kind, Some(AttentionKind::TurnFinished));
+        assert_eq!(events[0].attention_kind, None);
+    }
+
+    #[test]
+    fn bounded_tail_preview_reads_visible_grid_and_keeps_plain_text() {
+        let sess = make_test_session("codex", SessionStatus::Idle, false);
+        {
+            let mut term = sess.term.lock();
+            let mut proc: ansi::Processor = ansi::Processor::new();
+            proc.advance(&mut *term, b"first\r\nsecond\r\n");
+        }
+        let preview = sess.tail_styled(4, 20);
+        assert_eq!(preview.plain_lines(), vec!["first", "second"]);
+        assert_eq!(sess.tail_plain_text(4), "first\nsecond");
+    }
+
+    #[test]
+    fn write_input_respects_origin_and_reports_queue_full() {
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(2);
+        let agent = make_test_session("claude", SessionStatus::Attention, true);
+        *agent.pty_tx.lock().unwrap() = Some(tx);
+        let title_before = agent.info_snapshot().title;
+
+        // Broadcast must not clear Attention or rewrite auto-title.
+        assert_eq!(
+            agent.write_input(b"git status\r", InputOrigin::Broadcast),
+            Ok(())
+        );
+        assert_eq!(agent.info_snapshot().status, SessionStatus::Attention);
+        assert_eq!(agent.info_snapshot().title, title_before);
+        assert_eq!(rx.try_recv().unwrap(), b"git status\r".to_vec());
+
+        // User input is a real response: clears Attention.
+        assert_eq!(agent.write_input(b"y", InputOrigin::User), Ok(()));
+        assert_eq!(agent.info_snapshot().status, SessionStatus::Idle);
+
+        // Fill the 2-slot queue: one item queued from User, one from Automation -> full.
+        assert_eq!(agent.write_input(b"a", InputOrigin::Automation), Ok(()));
+        assert_eq!(
+            agent.write_input(b"b", InputOrigin::Automation),
+            Err(WriteError::QueueFull)
+        );
+    }
+
+    #[test]
+    fn secret_cli_input_never_becomes_auto_title() {
+        let (tx, _rx) = mpsc::sync_channel::<Vec<u8>>(8);
+        let agent = make_test_session("cline", SessionStatus::Idle, false);
+        *agent.pty_tx.lock().unwrap() = Some(tx);
+        {
+            let mut term = agent.term.lock();
+            let mut proc: ansi::Processor = ansi::Processor::new();
+            proc.advance(&mut *term, b"Sign in\r\nPassword: ");
+        }
+        assert_eq!(agent.write_input(b"hunter2\r", InputOrigin::User), Ok(()));
+        assert_eq!(agent.info_snapshot().title, "Test");
+
+        {
+            let mut term = agent.term.lock();
+            let mut proc: ansi::Processor = ansi::Processor::new();
+            proc.advance(&mut *term, b"\r\nEnter your API key:\r\n");
+        }
+        assert_eq!(
+            agent.write_input(b"sk-ant-api03-AbCdEf1234567890\r", InputOrigin::User),
+            Ok(())
+        );
+        assert_eq!(agent.info_snapshot().title, "Test");
+
+        // Secret-like input is rejected even when no auth prompt is visible on screen.
+        let (tx2, _rx2) = mpsc::sync_channel::<Vec<u8>>(8);
+        let agent2 = make_test_session("cline", SessionStatus::Idle, false);
+        *agent2.pty_tx.lock().unwrap() = Some(tx2);
+        {
+            let mut term = agent2.term.lock();
+            let mut proc: ansi::Processor = ansi::Processor::new();
+            proc.advance(&mut *term, b"How can I help?\r\n> ");
+        }
+        assert_eq!(
+            agent2.write_input(b"ghp_1234567890abcdefABCDEF1234567890\r", InputOrigin::User),
+            Ok(())
+        );
+        assert_eq!(agent2.info_snapshot().title, "Test");
+
+        // Cline password field: the label is visible when typing starts, then the TUI redraws
+        // before Enter. The suppressed line must still never become a title.
+        let (tx3, _rx3) = mpsc::sync_channel::<Vec<u8>>(8);
+        let agent3 = make_test_session("cline", SessionStatus::Idle, false);
+        *agent3.pty_tx.lock().unwrap() = Some(tx3);
+        {
+            let mut term = agent3.term.lock();
+            let mut proc: ansi::Processor = ansi::Processor::new();
+            proc.advance(
+                &mut *term,
+                "Sign in\r\n◆ API Key\r\nEnter API key...\r\n".as_bytes(),
+            );
+        }
+        assert_eq!(
+            agent3.write_input(b"correct horse ", InputOrigin::User),
+            Ok(())
+        );
+        {
+            let mut term = agent3.term.lock();
+            let mut proc: ansi::Processor = ansi::Processor::new();
+            proc.advance(&mut *term, b"\x1b[2J\x1b[H");
+        }
+        assert_eq!(
+            agent3.write_input(b"battery staple\r", InputOrigin::User),
+            Ok(())
+        );
+        assert_eq!(agent3.info_snapshot().title, "Test");
+
+        // Device-code prompt from OAuth login; a two-word code would pass the natural-language
+        // gate if the screen prompt were not checked.
+        {
+            let mut term = agent3.term.lock();
+            let mut proc: ansi::Processor = ansi::Processor::new();
+            proc.advance(&mut *term, b"\r\nEnter code: ABCD-1234\r\n");
+        }
+        assert_eq!(
+            agent3.write_input(b"ABCD 1234\r", InputOrigin::User),
+            Ok(())
+        );
+        assert_eq!(agent3.info_snapshot().title, "Test");
+    }
+
+    #[test]
+    fn automation_prompt_marks_turn_user_initiated_for_hookless_agents() {
+        let (tx, _rx) = mpsc::sync_channel::<Vec<u8>>(4);
+        let agent = make_test_session("agy", SessionStatus::Idle, false);
+        *agent.pty_tx.lock().unwrap() = Some(tx);
+        let ui_ver = Arc::new(AtomicU64::new(0));
+
+        assert_eq!(
+            agent.write_input(b"fix the failing test\r", InputOrigin::Automation),
+            Ok(())
+        );
+        apply_deterministic_status(&agent, &ui_ver, DeterministicStatus::Working);
+        assert_eq!(agent.info_snapshot().status, SessionStatus::Running);
+        apply_deterministic_status(&agent, &ui_ver, DeterministicStatus::Done);
+        assert_eq!(agent.info_snapshot().status, SessionStatus::Attention);
+        assert_eq!(
+            agent.digest().attention_kind,
+            Some(AttentionKind::TurnFinished)
+        );
+    }
+
+    #[test]
     fn silence_decay_always_bounds_asymmetric_codex_and_symmetric_claude_hooks() {
         assert_eq!(
             silence_decay_threshold(false, false),
@@ -2338,7 +2882,16 @@ mod tests {
             .collect();
         assert_eq!(yn_keys, vec!["yes".to_string(), "no".to_string()]);
 
-        // Chrome footer stripping & new-turn delta extraction
+        // Ordinary numbered Markdown prose must NEVER trigger approval buttons
+        let normal_prose = vec![
+            "已完成以下优化：".to_string(),
+            "1. 重构了飞书原生对话流".to_string(),
+            "2. 修复了引用回复自动切换任务".to_string(),
+            "3. 补充了回归单元测试".to_string(),
+        ];
+        assert!(detect_remote_prompt_actions(&normal_prose).is_empty());
+
+        // Chrome footer stripping
         let noisy = vec![
             "  Old previous answer".to_string(),
             "  ❯".to_string(),
@@ -2347,20 +2900,5 @@ mod tests {
         ];
         let cleaned = extract_clean_reader_lines(&noisy);
         assert_eq!(cleaned, vec!["Old previous answer".to_string()]);
-
-        let after = vec![
-            "Old previous answer".to_string(),
-            "".to_string(),
-            "All 98 tests passed!".to_string(),
-            "No warnings found.".to_string(),
-        ];
-        let delta = extract_new_turn_lines(&cleaned, &after);
-        assert_eq!(
-            delta,
-            vec![
-                "All 98 tests passed!".to_string(),
-                "No warnings found.".to_string(),
-            ]
-        );
     }
 }

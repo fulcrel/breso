@@ -1,4 +1,5 @@
 use crate::config_store::backup_corrupt_file;
+use crate::credential_guard;
 use crate::models::{PersistedTask, ProxyMode};
 use crate::platform;
 use serde::{Deserialize, Serialize};
@@ -74,6 +75,7 @@ fn load_tasks_from_path(path: &Path) -> Vec<PersistedTask> {
             task.title.contains('\x1b') || is_unambiguous_escape_garbage(&task.title)
         } else {
             looks_like_escape_garbage(&task.title)
+                || credential_guard::is_sensitive_auto_title(&task.title)
         };
         if should_repair {
             task.title = task.agent_name.clone();
@@ -169,7 +171,10 @@ fn save_tasks_to_path(path: &Path, tasks: &[PersistedTask]) -> Result<(), String
     Ok(())
 }
 
-pub fn upsert_task(task: PersistedTask) -> Result<(), String> {
+pub fn upsert_task(mut task: PersistedTask) -> Result<(), String> {
+    if !task.custom_title && credential_guard::is_sensitive_auto_title(&task.title) {
+        task.title = task.agent_name.clone();
+    }
     let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = tasks_file_path()?;
     let mut tasks = load_tasks_from_path(&path);
@@ -182,6 +187,9 @@ pub fn upsert_task(task: PersistedTask) -> Result<(), String> {
 }
 
 pub fn update_task_title(task_id: &str, title: &str, custom_title: bool) {
+    if !custom_title && credential_guard::is_sensitive_auto_title(title) {
+        return;
+    }
     let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(path) = tasks_file_path() else {
         return;
@@ -429,6 +437,37 @@ mod tests {
         let truncated = std::str::from_utf8(truncate_snapshot_line_safe(&big)).unwrap();
         assert!(truncated.len() <= MAX_SNAPSHOT_BYTES);
         assert!(truncated.starts_with("\x1b[38;2;100;200;255mline-"));
+    }
+
+    #[test]
+    fn repairs_leaked_secret_auto_titles_on_load() {
+        let dir = std::env::temp_dir().join(format!(
+            "breso-taskstore-secret-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let file = dir.join("tasks.json");
+        let leaked = PersistedTask {
+            id: "task-secret".into(),
+            project_id: "proj-1".into(),
+            agent_id: "cline".into(),
+            agent_name: "Cline CLI".into(),
+            title: "sk-ant-api03-AbCdEf1234567890".into(),
+            custom_title: false,
+            cwd: "/tmp/demo".into(),
+            target: crate::models::WorkspaceTarget::Local,
+            worktree_path: None,
+            worktree_branch: None,
+            proxy_mode: ProxyMode::Direct,
+            created_at: 1000,
+            last_active_at: 1200,
+        };
+        save_tasks_to_path(&file, &[leaked]).unwrap();
+        let repaired = load_tasks_from_path(&file);
+        assert_eq!(repaired[0].title, "Cline CLI");
+        assert!(!repaired[0].custom_title);
+        let raw = fs::read_to_string(&file).unwrap();
+        assert!(!raw.contains("sk-ant-api03"));
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

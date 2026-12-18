@@ -37,6 +37,7 @@ New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 
 Copy-Item $BinPath (Join-Path $StageDir "Breso.exe")
 Copy-Item (Join-Path $RootDir "LICENSE") (Join-Path $StageDir "LICENSE")
+Copy-Item (Join-Path $RootDir "THIRD_PARTY_NOTICES.md") (Join-Path $StageDir "THIRD_PARTY_NOTICES.md")
 Copy-Item (Join-Path $RootDir "README.md") (Join-Path $StageDir "README.md")
 
 # Optional: bundle modern ConPTY (conpty.dll + OpenConsole.exe) alongside Breso.exe when provided

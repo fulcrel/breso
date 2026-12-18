@@ -1,7 +1,9 @@
 pub mod code_highlight;
+pub mod demo_app;
 pub mod icons;
 pub mod mission_control;
 pub mod modals;
+pub mod remote_modal;
 pub mod right_panel;
 pub mod sidebar;
 pub mod terminal_view;
@@ -14,6 +16,56 @@ use crate::themes::TerminalTheme;
 use gpui::{
     div, prelude::*, px, rgba, FontWeight, IntoElement, MouseButton, Rgba, WindowControlArea,
 };
+
+/// Semantic status tokens shared by fleet cards, docks and chrome (skin-aware, never hardcoded).
+#[derive(Clone, Copy)]
+pub struct StatusTokens {
+    pub running: Rgba,
+    pub attention: Rgba,
+    pub attention_soft: Rgba,
+    pub attention_border: Rgba,
+    /// Starting is intentionally cyan-blue so it never reads as Attention amber.
+    pub starting: Rgba,
+    pub idle: Rgba,
+    pub stopped: Rgba,
+}
+
+impl ThemeChrome {
+    pub fn status_tokens(&self) -> StatusTokens {
+        if self.is_light {
+            StatusTokens {
+                running: rgba(0x15803dff),
+                attention: rgba(0xb45309ff),
+                attention_soft: rgba(0xb4530918),
+                attention_border: rgba(0xb4530966),
+                starting: rgba(0x0369a1ff),
+                idle: self.text_secondary,
+                stopped: self.text_muted,
+            }
+        } else if self.skin == AppSkin::WarmObsidian {
+            // Warm skin: shift Attention toward orange-red so it separates from chrome accent.
+            StatusTokens {
+                running: rgba(0x34d399ff),
+                attention: rgba(0xfb923cff),
+                attention_soft: rgba(0xfb923c22),
+                attention_border: rgba(0xfb923c73),
+                starting: rgba(0x38bdf8ff),
+                idle: self.text_secondary,
+                stopped: self.text_muted,
+            }
+        } else {
+            StatusTokens {
+                running: rgba(0x22c55eff),
+                attention: rgba(0xf59e0bff),
+                attention_soft: rgba(0xf59e0b22),
+                attention_border: rgba(0xf59e0b73),
+                starting: rgba(0x38bdf8ff),
+                idle: self.text_secondary,
+                stopped: self.text_muted,
+            }
+        }
+    }
+}
 
 /// Full semantic chrome palette derived from `AppSkin` so Left Rail, Sidebar, Topbar,
 /// Mission Control Bento Grid, Welcome Canvas, and Right Panel share a tactile, harmonious visual identity.
@@ -41,6 +93,7 @@ pub struct ThemeChrome {
     pub cta_bg: Rgba,
     pub cta_fg: Rgba,
     pub is_light: bool,
+    pub skin: AppSkin,
 }
 
 impl ThemeChrome {
@@ -70,6 +123,7 @@ impl ThemeChrome {
                 cta_bg: rgba(0xf2f2f5ff),
                 cta_fg: rgba(0x111114ff),
                 is_light: false,
+                skin,
             },
             // Warm Tactile Charcoal + Amber
             AppSkin::WarmObsidian => Self {
@@ -95,6 +149,7 @@ impl ThemeChrome {
                 cta_bg: rgba(0xf6f1eaff),
                 cta_fg: rgba(0x161412ff),
                 is_light: false,
+                skin,
             },
             // Deep Indigo Studio + Electric Violet
             AppSkin::VibrantStudio => Self {
@@ -120,6 +175,7 @@ impl ThemeChrome {
                 cta_bg: rgba(0xf0f2ffff),
                 cta_fg: rgba(0x111322ff),
                 is_light: false,
+                skin,
             },
             // Crisp Swiss Daylight Ivory + Deep Ink
             AppSkin::SwissPaper => Self {
@@ -145,6 +201,7 @@ impl ThemeChrome {
                 cta_bg: rgba(0x141418ff),
                 cta_fg: rgba(0xffffffff),
                 is_light: true,
+                skin,
             },
         }
     }
@@ -207,7 +264,7 @@ pub fn living_agent_glyph(
         .flex()
         .items_center()
         .justify_center()
-        .child(icons::agent_totem(agent_id, totem_size, fg))
+        .child(icons::agent_logo(agent_id, totem_size, fg))
         // Running: live 3-bar kinetic pulse strip at bottom-right
         .when(is_running, |d| {
             d.child(
@@ -384,7 +441,13 @@ pub fn agent_badge_colors(agent_id: &str) -> (Rgba, Rgba) {
         "agy" => (rgba(0x60a5faff), rgba(0x3b82f628)),
         "gemini" => (rgba(0xa78bfaff), rgba(0x8b5cf628)),
         "opencode" => (rgba(0x22d3eeff), rgba(0x06b6d426)),
-        "aider" => (rgba(0xfb7185ff), rgba(0xf43f5e26)),
+        "pi" => (rgba(0xf09082ff), rgba(0xf0908226)),
+        "copilot" => (rgba(0x818cf8ff), rgba(0x6366f126)),
+        "cursor" => (rgba(0x94a3b8ff), rgba(0x64748b28)),
+        "qwen" => (rgba(0x6d6afcff), rgba(0x5b5bf026)),
+        "amp" => (rgba(0xff6b35ff), rgba(0xff6b3526)),
+        "cline" => (rgba(0x14b8a6ff), rgba(0x14b8a626)),
+        "kilo" => (rgba(0xeab308ff), rgba(0xeab30826)),
         "shell" => (rgba(0x4ade80ff), rgba(0x22c55e20)),
         _ => (rgba(0x94a3b8ff), rgba(0x64748b28)),
     }

@@ -9,23 +9,25 @@ use crate::git_info::read_git_branch;
 use crate::git_ops::{self, GitCmdOutput, GitRepoStatus};
 use crate::git_worktree;
 use crate::hook_server::HookServer;
-use crate::im_bot::{
-    ImAttentionAlert, ImBotActionReply, ImBotManagerHandle, ImBotWorkspaceAction, ImProjectMeta,
-};
 use crate::ipc_server::{
     IpcCommand, IpcEnvelope, IpcListResponse, IpcProjectSummary, IpcResponse, IpcSessionSummary,
 };
 use crate::iterm_profile::{load_iterm2_default_visual_profile, ItermVisualProfile};
 use crate::models::{
     AgentHookKind, AgentPreset, AppConfig, AppSkin, DetectedAgent, DetectedEnvironment,
-    ExternalTerminalKind, ImBotKind, LaunchMode, PersistedTask, Project, ProjectGroup, ProxyMode,
-    ProxyProbeResult, ProxyProfile, SessionInfo, SessionStatus, UiLanguage, WorkspaceTarget,
+    ExternalTerminalKind, LaunchMode, PersistedTask, Project, ProjectGroup, ProxyMode,
+    ProxyProbeResult, ProxyProfile, RemoteAccessMode, RemoteTransportKind, SessionInfo,
+    SessionStatus, UiLanguage, WorkspaceTarget,
 };
 use crate::notifications;
 use crate::platform;
 use crate::proxy_router::{resolve_route_policy, ProxyRouterManager, RoutePolicy};
 use crate::pty_shell::{
     probe_agent_folder_history, resolve_agent_folder_resume, FolderHistoryState, FolderResumePlan,
+};
+use crate::remote_control::{
+    probe_tailscale_status, RemoteAction, RemoteControlHandle, RemoteServerPhase,
+    TailscaleProbeResult,
 };
 use crate::remote_ssh::{self, SshConfigHost};
 use crate::session_manager::{LiveTerminalSession, SessionManager, SpawnSessionRequest};
@@ -77,6 +79,12 @@ pub enum MissionFilter {
     Active,
     Waiting,
     All,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MissionSort {
+    Status,
+    Project,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -162,6 +170,9 @@ pub enum ActiveModal {
     },
     FileDiff(FileDiffPreview),
     RemoteControl,
+    Broadcast {
+        targets: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -227,7 +238,19 @@ pub struct BresoWorkspace {
     // Left Icon Rail & View Mode
     pub view_mode: WorkspaceViewMode,
     pub mission_filter: MissionFilter,
+    /// Mission Control grouping: urgency sections or per-project sections.
+    pub mission_sort: MissionSort,
     pub pulse_tick: u8,
+    /// Keyboard-focused card in Mission Control / Waiting Inbox.
+    pub mission_focus_id: Option<String>,
+    /// Session currently shown in the Peek overlay (Space key).
+    pub peek_session_id: Option<String>,
+    /// Fleet view to return to after opening a terminal from the wall/inbox.
+    pub return_view: Option<WorkspaceViewMode>,
+    /// Multi-selected live sessions for Broadcast in Mission Control / Waiting Inbox.
+    pub mission_selected_ids: Vec<String>,
+    /// Text field rendered inside the Broadcast modal.
+    pub broadcast_input: Entity<TextInput>,
 
     // Sidebar state
     pub sidebar_open: bool,
@@ -310,15 +333,15 @@ pub struct BresoWorkspace {
     pub agent_resume_input: Entity<TextInput>,
     pub agent_hook_kind: AgentHookKind,
 
-    // Multi-Platform Outbound IM Bots & Webhook Remote Channels
-    pub im_bot_manager: Option<ImBotManagerHandle>,
-    pub im_bot_selected_kind: ImBotKind,
-    pub im_bot_primary_input: Entity<TextInput>,
-    pub im_bot_secondary_input: Entity<TextInput>,
-    pub im_bot_reveal_secrets: bool,
-    pub im_bot_guide_expanded: bool,
-    last_im_bots_dirty_gen: u64,
-    im_notified_attention_sessions: HashSet<String>,
+    // Mobile Remote Control (zero-server embedded PWA + Auto / Tailscale / Cloudflare Named / Custom)
+    pub remote_control: Option<RemoteControlHandle>,
+    pub remote_custom_url_input: Entity<TextInput>,
+    pub remote_cf_token_input: Entity<TextInput>,
+    pub remote_local_port_input: Entity<TextInput>,
+    pub remote_tailscale_probe: Option<TailscaleProbeResult>,
+    pub remote_tailscale_probing: bool,
+    last_remote_devices_gen: u64,
+    last_remote_was_running: bool,
 
     // Font family, local iTerm2 visual profile & discovered system monospace/Nerd fonts
     pub iterm_profile: Option<ItermVisualProfile>,
@@ -523,6 +546,24 @@ impl BresoWorkspace {
                 })
         });
 
+        let weak_b_sub = cx.weak_entity();
+        let weak_b_esc = cx.weak_entity();
+        let broadcast_input = cx.new(|cx| {
+            TextInput::new("Message to broadcast... (Enter to send)", cx)
+                .with_font_size(12.5)
+                .on_submit(move |val, window, cx| {
+                    let text = val.to_string();
+                    let _ = weak_b_sub.update(cx, |this, cx| {
+                        this.submit_broadcast_modal(text, window, cx);
+                    });
+                })
+                .on_escape(move |window, cx| {
+                    let _ = weak_b_esc.update(cx, |this, cx| {
+                        this.close_modal(window, cx);
+                    });
+                })
+        });
+
         let weak_nt_sub = cx.weak_entity();
         let weak_nt_esc = cx.weak_entity();
         let new_task_title_input = cx.new(|cx| {
@@ -710,59 +751,111 @@ impl BresoWorkspace {
 
         // Loop 1: Lightweight UI-version sync, exited-session proxy cleanup, and toast expiry (200ms)
         let sessions_for_poll = Arc::clone(&sessions);
-        cx.spawn(async move |weak, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(200))
-                .await;
-            let current_ver = sessions_for_poll.ui_version.load(Ordering::Acquire);
-            let exited_ids = sessions_for_poll.drain_exited_session_ids();
-            let ok = weak.update(cx, |this, cx| {
-                let mut dirty = false;
-                if current_ver != this.last_ui_version {
-                    this.last_ui_version = current_ver;
-                    this.check_and_send_attention_notifications(cx);
-                    dirty = true;
-                }
-                if let Some(ref im) = this.im_bot_manager {
-                    let snap = im.snapshot();
-                    if snap.config_dirty_gen != this.last_im_bots_dirty_gen {
-                        this.last_im_bots_dirty_gen = snap.config_dirty_gen;
-                        this.config.remote_control.im_bots = snap.config;
-                        this.save_config_now(cx);
+        cx.spawn(async move |weak, cx| {
+            let mut last_fleet_refresh = Instant::now();
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+                let current_ver = sessions_for_poll.ui_version.load(Ordering::Acquire);
+                let exited_ids = sessions_for_poll.drain_exited_session_ids();
+                let ok = weak.update(cx, |this, cx| {
+                    let mut dirty = false;
+                    if current_ver != this.last_ui_version {
+                        this.last_ui_version = current_ver;
+                        this.check_and_send_attention_notifications(cx);
                         dirty = true;
                     }
-                }
-                // Tick living glyph equalizer ONLY when at least one session is actively Running (0% idle CPU)
-                if this
-                    .sessions
-                    .list_infos()
-                    .values()
-                    .any(|i| i.status == SessionStatus::Running)
-                {
-                    this.pulse_tick = this.pulse_tick.wrapping_add(1);
-                    dirty = true;
-                }
-                if !exited_ids.is_empty() {
-                    let pm = Arc::clone(&this.proxy_manager);
-                    this.runtime.spawn(async move {
-                        for sid in exited_ids {
-                            pm.remove_session(&sid).await;
+                    if let Some(ref rc) = this.remote_control {
+                        let snap = rc.snapshot();
+                        match snap.phase {
+                            RemoteServerPhase::Running => {
+                                this.last_remote_was_running = true;
+                            }
+                            RemoteServerPhase::Error { .. } => {
+                                if this.last_remote_was_running {
+                                    this.last_remote_was_running = false;
+                                    let msg = this
+                                        .t(
+                                            "Phone remote disconnected — click the phone icon to reconnect",
+                                            "手机远程连接已断开，点击顶栏手机图标重连",
+                                        )
+                                        .to_string();
+                                    this.set_toast(msg, true, cx);
+                                    dirty = true;
+                                }
+                            }
+                            RemoteServerPhase::Starting | RemoteServerPhase::Stopped => {
+                                this.last_remote_was_running = false;
+                            }
                         }
+                        if snap.devices_dirty_gen != this.last_remote_devices_gen {
+                            this.last_remote_devices_gen = snap.devices_dirty_gen;
+                            this.config.remote_control.paired_devices = snap.paired_devices;
+                            this.save_config_now(cx);
+                            dirty = true;
+                        }
+                    } else {
+                        this.last_remote_was_running = false;
+                    }
+                    // Output-driven 5Hz pulse: only while a Running session emitted output recently
+                    // (<1.5s). Quiet Running and idle fleets stay at 0Hz. Fleet views get a 1Hz clock
+                    // so relative ages / fresh-Attention borders do not freeze when nothing is Running.
+                    let now_ms = crate::session_manager::now_epoch_ms();
+                    let infos_now = this.sessions.list_infos();
+                    let digests_now = this.sessions.digests(None);
+                    let has_recent_output = infos_now.values().any(|i| {
+                        i.status == SessionStatus::Running
+                            && digests_now
+                                .get(&i.id)
+                                .and_then(|d| d.last_output_at_ms)
+                                .is_some_and(|ts| now_ms.saturating_sub(ts) < 1_500)
                     });
-                    dirty = true;
-                }
-                if let Some((_, _, at)) = this.toast {
-                    if at.elapsed() > Duration::from_secs(5) {
-                        this.toast = None;
+                    // 5 Hz only when the focused terminal is actually producing output. Mission
+                    // Control is intentionally static (no pulsing/shimmering chrome) and only
+                    // refreshes its 1 Hz age clock or on real state/output events.
+                    let terminal_animating = this.view_mode == WorkspaceViewMode::Terminal
+                        && this.window_is_active
+                        && has_recent_output;
+                    if terminal_animating {
+                        this.pulse_tick = this.pulse_tick.wrapping_add(1);
                         dirty = true;
                     }
+                    if matches!(
+                        this.view_mode,
+                        WorkspaceViewMode::MissionControl | WorkspaceViewMode::WaitingInbox
+                    ) && last_fleet_refresh.elapsed() >= Duration::from_secs(1)
+                    {
+                        last_fleet_refresh = Instant::now();
+                        if infos_now
+                            .values()
+                            .any(|i| i.is_live || i.status == SessionStatus::Attention)
+                        {
+                            dirty = true;
+                        }
+                    }
+                    if !exited_ids.is_empty() {
+                        let pm = Arc::clone(&this.proxy_manager);
+                        this.runtime.spawn(async move {
+                            for sid in exited_ids {
+                                pm.remove_session(&sid).await;
+                            }
+                        });
+                        dirty = true;
+                    }
+                    if let Some((_, _, at)) = this.toast {
+                        if at.elapsed() > Duration::from_secs(5) {
+                            this.toast = None;
+                            dirty = true;
+                        }
+                    }
+                    if dirty {
+                        cx.notify();
+                    }
+                });
+                if ok.is_err() {
+                    break;
                 }
-                if dirty {
-                    cx.notify();
-                }
-            });
-            if ok.is_err() {
-                break;
             }
         })
         .detach();
@@ -923,8 +1016,13 @@ impl BresoWorkspace {
             this.window_is_active = active;
             if active {
                 if let Some(sid) = this.active_session_id.clone() {
-                    this.sessions.clear_attention(&sid);
-                    this.notified_attention_sessions.remove(&sid);
+                    if this
+                        .sessions
+                        .get(&sid)
+                        .is_some_and(|s| s.info_snapshot().status == SessionStatus::Attention)
+                    {
+                        this.notified_attention_sessions.insert(sid.clone());
+                    }
                     cx.dismiss_system_notification(&sid).detach();
                 }
             }
@@ -997,28 +1095,41 @@ impl BresoWorkspace {
                 })
         });
 
-        let initial_im_kind = ImBotKind::Telegram;
-        let initial_im_ch = config.remote_control.im_bots.get(initial_im_kind).clone();
-        let initial_im_guide_expanded = !initial_im_ch.enabled;
-        let im_bot_primary_input = cx.new(|cx| {
-            let mut ti = TextInput::new("Bot Token / App ID / Webhook URL", cx)
-                .with_font_size(11.5)
-                .with_masked(initial_im_kind.primary_is_secret());
-            if !initial_im_ch.primary_secret.is_empty() {
-                ti.set_text(initial_im_ch.primary_secret.clone(), cx);
+        let initial_custom_remote = config
+            .remote_control
+            .custom_public_url
+            .clone()
+            .unwrap_or_default();
+        let remote_custom_url_input = cx.new(|cx| {
+            let mut ti = TextInput::new("https://breso.yourdomain.com", cx).with_font_size(11.5);
+            if !initial_custom_remote.is_empty() {
+                ti.set_text(initial_custom_remote, cx);
             }
             ti
         });
-        let im_bot_secondary_input = cx.new(|cx| {
-            let mut ti = TextInput::new("App Secret / Optional HTTP Proxy", cx)
+        let initial_cf_token = config
+            .remote_control
+            .cloudflare_tunnel_token
+            .clone()
+            .unwrap_or_default();
+        let remote_cf_token_input = cx.new(|cx| {
+            let mut ti = TextInput::new("eyJhIjoi... (Cloudflare Zero Trust Tunnel Token)", cx)
                 .with_font_size(11.5)
-                .with_masked(initial_im_kind.secondary_is_secret());
-            if !initial_im_ch.secondary_secret.is_empty() {
-                ti.set_text(initial_im_ch.secondary_secret.clone(), cx);
+                .with_masked(true);
+            if !initial_cf_token.is_empty() {
+                ti.set_text(initial_cf_token, cx);
             }
             ti
         });
-
+        let initial_remote_port = config
+            .remote_control
+            .effective_fixed_local_port()
+            .to_string();
+        let remote_local_port_input = cx.new(|cx| {
+            let mut ti = TextInput::new("41900", cx).with_font_size(11.5);
+            ti.set_text(initial_remote_port, cx);
+            ti
+        });
         let first_session_id = tasks.first().map(|t| t.id.clone());
         let mut ws = Self {
             runtime,
@@ -1040,7 +1151,13 @@ impl BresoWorkspace {
             notified_attention_sessions: HashSet::new(),
             view_mode: WorkspaceViewMode::Terminal,
             mission_filter: MissionFilter::Active,
+            mission_sort: MissionSort::Project,
             pulse_tick: 0,
+            mission_focus_id: None,
+            peek_session_id: None,
+            return_view: None,
+            mission_selected_ids: Vec::new(),
+            broadcast_input,
             sidebar_open: true,
             sidebar_filter_input,
             sidebar_filter: String::new(),
@@ -1109,14 +1226,14 @@ impl BresoWorkspace {
             agent_args_input,
             agent_resume_input,
             agent_hook_kind: AgentHookKind::None,
-            im_bot_manager: None,
-            im_bot_selected_kind: initial_im_kind,
-            im_bot_primary_input,
-            im_bot_secondary_input,
-            im_bot_reveal_secrets: false,
-            im_bot_guide_expanded: initial_im_guide_expanded,
-            last_im_bots_dirty_gen: 0,
-            im_notified_attention_sessions: HashSet::new(),
+            remote_control: None,
+            remote_custom_url_input,
+            remote_cf_token_input,
+            remote_local_port_input,
+            remote_tailscale_probe: None,
+            remote_tailscale_probing: false,
+            last_remote_devices_gen: 0,
+            last_remote_was_running: false,
             iterm_profile,
             font_family,
             available_mono_fonts,
@@ -1133,9 +1250,6 @@ impl BresoWorkspace {
         // Populate initial right-hand Artifacts (git changes) & Files tree since panel opens by default
         ws.refresh_git_changes_now(cx);
         ws.refresh_active_files_root(cx);
-        if ws.config.remote_control.im_bots.any_enabled() {
-            ws.restart_im_bot_manager(window, cx);
-        }
 
         ws
     }
@@ -1155,8 +1269,8 @@ impl BresoWorkspace {
             .update(cx, |tv, cx| tv.set_language(language, cx));
         self.companion_terminal_view
             .update(cx, |tv, cx| tv.set_language(language, cx));
-        if let Some(ref im) = self.im_bot_manager {
-            im.set_language(language);
+        if let Some(ref rc) = self.remote_control {
+            rc.set_language(language);
         }
         self.sync_input_placeholders(cx);
         let msg = language.t("Switched language to English", "界面语言已切换为简体中文");
@@ -1278,9 +1392,6 @@ impl BresoWorkspace {
     }
 
     pub fn save_config_now(&mut self, cx: &mut Context<Self>) {
-        if let Some(ref im) = self.im_bot_manager {
-            im.set_projects(self.build_im_project_catalog());
-        }
         if let Err(e) = config_store::save_config(&self.config) {
             let msg = if self.config.language.is_zh() {
                 format!("保存配置失败：{e}")
@@ -1303,11 +1414,17 @@ impl BresoWorkspace {
                 out.push(task.to_stopped_session_info());
             }
         }
-        for (id, info) in live_map {
-            if !seen.contains(&id) {
-                out.push(info);
-            }
-        }
+        let mut leftovers: Vec<SessionInfo> = live_map
+            .into_iter()
+            .filter(|(id, _)| !seen.contains(id))
+            .map(|(_, info)| info)
+            .collect();
+        leftovers.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        out.extend(leftovers);
         out
     }
 
@@ -1334,6 +1451,38 @@ impl BresoWorkspace {
             .unwrap_or_else(|| self.env.shell.clone())
     }
 
+    /// Grouped Mission Control / Waiting Inbox board in exact rendered order.
+    pub(crate) fn mission_board(&self) -> Vec<crate::ui::mission_control::MissionBoardSection> {
+        let waiting_only = self.view_mode == WorkspaceViewMode::WaitingInbox;
+        let digests = self.sessions.digests(None);
+        let project_order: Vec<String> =
+            self.config.projects.iter().map(|p| p.id.clone()).collect();
+        let project_names: HashMap<String, String> = self
+            .config
+            .projects
+            .iter()
+            .map(|p| (p.id.clone(), p.name.clone()))
+            .collect();
+        crate::ui::mission_control::build_mission_board(
+            self.all_session_infos(),
+            &digests,
+            self.mission_filter,
+            waiting_only,
+            self.mission_sort,
+            &project_order,
+            &project_names,
+        )
+    }
+
+    /// Session ids currently visible in Mission Control / Waiting Inbox, in rendered board order.
+    pub(crate) fn visible_mission_session_ids(&self) -> Vec<String> {
+        self.mission_board()
+            .into_iter()
+            .flat_map(|section| section.into_sessions())
+            .map(|s| s.id)
+            .collect()
+    }
+
     /// Explicit session selection (Sidebar click, Quick Switcher, `⌘1..9`, Attention Queue):
     /// shows the saved ANSI snapshot immediately (no black screen) AND auto-resumes if dormant,
     /// matching VS Code / Claude Desktop ergonomics without requiring an extra Resume click.
@@ -1344,6 +1493,208 @@ impl BresoWorkspace {
         cx: &mut Context<Self>,
     ) {
         self.select_session_inner(session_id, true, window, cx);
+    }
+
+    /// True when keyboard focus is on the workspace root or its terminal view (not a text field).
+    fn root_or_terminal_focused(&self, window: &Window, cx: &App) -> bool {
+        match window.focused(cx) {
+            Some(fh) => fh == self.root_focus || fh == self.terminal_view.read(cx).focus_handle(cx),
+            None => true,
+        }
+    }
+
+    /// Switch fleet/terminal view mode, dropping transient overlays and stale return targets.
+    /// Moves keyboard focus to the root while a fleet view is active so card shortcuts work.
+    pub(crate) fn switch_view_mode(
+        &mut self,
+        mode: WorkspaceViewMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.peek_session_id = None;
+        self.return_view = None;
+        self.view_mode = mode;
+        if mode != WorkspaceViewMode::Terminal {
+            self.mission_focus_id = self.visible_mission_session_ids().first().cloned();
+        }
+        let fh = if mode == WorkspaceViewMode::Terminal {
+            self.terminal_view.read(cx).focus_handle(cx)
+        } else {
+            self.root_focus.clone()
+        };
+        fh.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Keep a visible keyboard focus on the wall after filters/hidden cards change.
+    pub(crate) fn ensure_mission_focus_visible(&mut self, cx: &mut Context<Self>) {
+        if !matches!(
+            self.view_mode,
+            WorkspaceViewMode::MissionControl | WorkspaceViewMode::WaitingInbox
+        ) {
+            return;
+        }
+        let ids = self.visible_mission_session_ids();
+        let still_visible = self
+            .mission_focus_id
+            .as_deref()
+            .is_some_and(|id| ids.iter().any(|x| x == id));
+        if !still_visible {
+            self.mission_focus_id = ids.first().cloned();
+            cx.notify();
+        }
+    }
+
+    /// Toggle a session in the Broadcast multi-selection.
+    pub fn toggle_mission_selection(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        if let Some(pos) = self
+            .mission_selected_ids
+            .iter()
+            .position(|id| id == session_id)
+        {
+            self.mission_selected_ids.remove(pos);
+        } else if !self
+            .sessions
+            .get(session_id)
+            .is_some_and(|s| s.info_snapshot().is_live)
+        {
+            let msg = self
+                .t(
+                    "Only live agents can be selected for Broadcast",
+                    "只有运行中的 Agent 可加入广播",
+                )
+                .to_string();
+            self.set_toast(msg, true, cx);
+            return;
+        } else if self.mission_selected_ids.len() < crate::core::broadcast::MAX_BROADCAST_TARGETS {
+            self.mission_selected_ids.push(session_id.to_string());
+        } else {
+            let msg = self
+                .t(
+                    "Broadcast supports up to 32 targets",
+                    "广播最多支持 32 个目标",
+                )
+                .to_string();
+            self.set_toast(msg, true, cx);
+        }
+        cx.notify();
+    }
+
+    /// Open the Broadcast modal for the selected live sessions (or the focused/first card).
+    pub fn open_broadcast_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let infos = self.all_session_infos();
+        let visible_ids = self.visible_mission_session_ids();
+        let live_visible_ids: Vec<String> = infos
+            .iter()
+            .filter(|s| s.is_live && visible_ids.iter().any(|v| v == &s.id))
+            .map(|s| s.id.clone())
+            .collect();
+        let had_selection = !self.mission_selected_ids.is_empty();
+        self.mission_selected_ids
+            .retain(|id| live_visible_ids.iter().any(|live| live == id));
+        if had_selection && self.mission_selected_ids.is_empty() {
+            let msg = self
+                .t(
+                    "Selected agents are hidden or offline — select live agents again",
+                    "选中的 Agent 已隐藏或不在线，请重新选择运行中的 Agent",
+                )
+                .to_string();
+            self.set_toast(msg, true, cx);
+            return;
+        }
+        if !had_selection && self.mission_selected_ids.is_empty() {
+            let focused_live = self
+                .mission_focus_id
+                .clone()
+                .filter(|id| live_visible_ids.iter().any(|live| live == id));
+            let fallback = focused_live.or_else(|| live_visible_ids.first().cloned());
+            if let Some(id) = fallback {
+                self.mission_selected_ids.push(id);
+            }
+        }
+        if self.mission_selected_ids.is_empty() {
+            let msg = self
+                .t(
+                    "Select one or more live agents first (x or Shift-click)",
+                    "请先选择一个或多个运行中的 Agent（x 或 Shift+点击）",
+                )
+                .to_string();
+            self.set_toast(msg, true, cx);
+            return;
+        }
+        let targets = self.mission_selected_ids.clone();
+        self.peek_session_id = None;
+        self.modal = ActiveModal::Broadcast { targets };
+        let placeholder = self
+            .t(
+                "Message to broadcast... (Enter to send)",
+                "输入广播消息…（回车发送）",
+            )
+            .to_string();
+        self.broadcast_input.update(cx, |i, cx| {
+            i.clear(cx);
+            i.set_placeholder(placeholder, cx);
+        });
+        let fh = self.broadcast_input.read(cx).focus_handle(cx);
+        fh.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Send the Broadcast modal text to its resolved live targets and close the modal.
+    pub fn submit_broadcast_modal(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ActiveModal::Broadcast { targets } = self.modal.clone() else {
+            return;
+        };
+        let trimmed = text.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let report =
+            crate::core::broadcast::broadcast_resolved(&self.sessions, &targets, &trimmed, true);
+        let delivered = report.delivered();
+        let total = report.results.len();
+        let msg = if self.config.language.is_zh() {
+            if delivered == total {
+                format!("广播已发送给 {delivered}/{total} 个 Agent")
+            } else {
+                format!(
+                    "广播已发送给 {delivered}/{total} 个 Agent（{} 个跳过）",
+                    total - delivered
+                )
+            }
+        } else if delivered == total {
+            format!("Broadcast delivered to {delivered}/{total} agents")
+        } else {
+            format!(
+                "Broadcast delivered to {delivered}/{total} agents ({} skipped)",
+                total - delivered
+            )
+        };
+        self.set_toast(msg, delivered == 0, cx);
+        self.mission_selected_ids.clear();
+        self.modal = ActiveModal::None;
+        self.root_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Explicitly acknowledge a waiting session without sending input to the agent.
+    pub fn dismiss_session_attention(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        let was_attention = self
+            .sessions
+            .get(session_id)
+            .is_some_and(|s| s.info_snapshot().status == SessionStatus::Attention);
+        self.sessions.clear_attention(session_id);
+        if was_attention {
+            self.notified_attention_sessions
+                .insert(session_id.to_string());
+            cx.dismiss_system_notification(session_id).detach();
+        }
+        cx.notify();
     }
 
     /// Lightweight session preview for rapid keyboard cycling (`⌘[` / `⌘]`):
@@ -1368,11 +1719,27 @@ impl BresoWorkspace {
         self.open_context_menu = None;
         self.proxy_menu_open = false;
         self.external_menu_open = false;
+        if matches!(
+            self.view_mode,
+            WorkspaceViewMode::MissionControl | WorkspaceViewMode::WaitingInbox
+        ) {
+            self.return_view = Some(self.view_mode);
+        }
+        self.peek_session_id = None;
         self.view_mode = WorkspaceViewMode::Terminal;
         self.active_session_id = Some(session_id.to_string());
-        self.sessions.clear_attention(session_id);
-        self.notified_attention_sessions.remove(session_id);
-        cx.dismiss_system_notification(session_id).detach();
+        // Viewing a task is not an acknowledgement: Attention persists until the agent is
+        // actually responded to (terminal/IM input or explicit dismiss) or resumes working.
+        // Mark only genuinely waiting tasks as seen so future Attention turns still notify.
+        let viewing_attention = self
+            .sessions
+            .get(session_id)
+            .is_some_and(|s| s.info_snapshot().status == SessionStatus::Attention);
+        if viewing_attention {
+            self.notified_attention_sessions
+                .insert(session_id.to_string());
+            cx.dismiss_system_notification(session_id).detach();
+        }
 
         let sess = self.sessions.get(session_id).or_else(|| {
             self.tasks
@@ -1979,6 +2346,75 @@ impl BresoWorkspace {
         );
     }
 
+    /// Inject a prompt into a freshly spawned agent once its TUI has painted and settled
+    /// (avoids `initial_command`, which intentionally skips agent launch and hook wiring).
+    pub fn schedule_prompt_injection(
+        &mut self,
+        session_id: String,
+        prompt: String,
+        cx: &mut Context<Self>,
+    ) {
+        if prompt.trim().is_empty() {
+            return;
+        }
+        let sessions = Arc::clone(&self.sessions);
+        cx.spawn(async move |weak, cx| {
+            let start = crate::core::session_manager::now_epoch_ms();
+            let mut dispatcher = crate::core::launch::PromptDispatcher::new(
+                start,
+                crate::core::launch::PROMPT_TIMEOUT_MS,
+            );
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let Some(sess) = sessions.get(&session_id) else {
+                    log::warn!("Prompt injection abandoned: session {session_id} gone");
+                    return;
+                };
+                let info = sess.info_snapshot();
+                let digest = sess.digest();
+                let now = crate::core::session_manager::now_epoch_ms();
+                match dispatcher.on_observe(&info, &digest, now) {
+                    crate::core::launch::PromptGate::Wait => continue,
+                    crate::core::launch::PromptGate::Send => {
+                        let payload = format!("{prompt}\r");
+                        if let Err(e) = sess.write_input(
+                            payload.as_bytes(),
+                            crate::core::session_manager::InputOrigin::Automation,
+                        ) {
+                            log::warn!("Prompt injection failed for {session_id}: {e}");
+                        }
+                        let _ = weak.update(cx, |_, cx| cx.notify());
+                        return;
+                    }
+                    crate::core::launch::PromptGate::Timeout => {
+                        // Fallback: if the CLI is live but keeps animating (so it never looks
+                        // "quiet"), still deliver once instead of dropping the user's prompt.
+                        let info = sess.info_snapshot();
+                        if sess.is_live() && info.status != crate::models::SessionStatus::Starting {
+                            let payload = format!("{prompt}\r");
+                            if let Err(e) = sess.write_input(
+                                payload.as_bytes(),
+                                crate::core::session_manager::InputOrigin::Automation,
+                            ) {
+                                log::warn!(
+                                    "Prompt injection fallback failed for {session_id}: {e}"
+                                );
+                            }
+                            let _ = weak.update(cx, |_, cx| cx.notify());
+                        } else {
+                            log::warn!("Prompt injection timed out for session {session_id}");
+                        }
+                        return;
+                    }
+                    crate::core::launch::PromptGate::AlreadySent => return,
+                }
+            }
+        })
+        .detach();
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn create_task_session(
         &mut self,
@@ -2057,12 +2493,13 @@ impl BresoWorkspace {
         let override_args = match launch_mode {
             LaunchMode::Fresh => None,
             LaunchMode::ContinueLast => {
-                if agent.resume_args.is_empty() || worktree_path.is_some() {
+                if worktree_path.is_some() {
                     None
                 } else if !project.target.is_ssh() {
                     // Unified strict folder-scoped rule across ALL built-in agents:
                     // - Resolve an exact verified session ID for this exact folder whenever supported
-                    //   (`agy --conversation <id>`, `codex resume <id>`, `opencode --session <id>`)
+                    //   (`agy --conversation <id>`, `codex resume <id>`, `opencode --session <id>`,
+                    //   `cursor --resume <id>`, `qwen --resume <id>`, `cline --id <id>`)
                     //   so NO CLI can ever cross-resume another directory's conversation.
                     // - If verified Fresh (or sibling live `agy` tab already occupies this folder): launch fresh.
                     match resolve_agent_folder_resume(&agent.id, &effective_cwd, &agent.resume_args)
@@ -2075,8 +2512,16 @@ impl BresoWorkspace {
                                 Some(exact_args)
                             }
                         }
-                        FolderResumePlan::FallbackToPreset => Some(agent.resume_args.clone()),
+                        FolderResumePlan::FallbackToPreset => {
+                            if agent.resume_args.is_empty() {
+                                None
+                            } else {
+                                Some(agent.resume_args.clone())
+                            }
+                        }
                     }
+                } else if agent.resume_args.is_empty() {
+                    None
                 } else {
                     // Remote SSH projects delegate resume checking to the remote host + 25s fallback wrapper
                     Some(agent.resume_args.clone())
@@ -2135,6 +2580,8 @@ impl BresoWorkspace {
 
                 self.active_session_id = Some(session_id.clone());
                 self.view_mode = WorkspaceViewMode::Terminal;
+                self.return_view = None;
+                self.peek_session_id = None;
                 self.modal = ActiveModal::None;
                 self.terminal_view
                     .update(cx, |tv, cx| tv.set_session(Some(sess), cx));
@@ -2268,13 +2715,15 @@ impl BresoWorkspace {
                     && other.is_live
             });
 
-        let override_args = if fresh_restart || agent.resume_args.is_empty() {
-            if fresh_restart {
-                task_store::remove_snapshot(session_id);
-            }
+        let override_args = if fresh_restart {
+            task_store::remove_snapshot(session_id);
             None
         } else if target.is_ssh() {
-            Some(agent.resume_args.clone())
+            if agent.resume_args.is_empty() {
+                None
+            } else {
+                Some(agent.resume_args.clone())
+            }
         } else {
             match resolve_agent_folder_resume(&agent.id, &target_cwd, &agent.resume_args) {
                 FolderResumePlan::Fresh => None,
@@ -2285,7 +2734,13 @@ impl BresoWorkspace {
                         Some(exact_args)
                     }
                 }
-                FolderResumePlan::FallbackToPreset => Some(agent.resume_args.clone()),
+                FolderResumePlan::FallbackToPreset => {
+                    if agent.resume_args.is_empty() {
+                        None
+                    } else {
+                        Some(agent.resume_args.clone())
+                    }
+                }
             }
         };
 
@@ -2955,11 +3410,6 @@ impl BresoWorkspace {
                 .get(sid)
                 .is_some_and(|i| i.status == SessionStatus::Attention)
         });
-        self.im_notified_attention_sessions.retain(|sid| {
-            infos
-                .get(sid)
-                .is_some_and(|i| i.status == SessionStatus::Attention)
-        });
         let lang = self.config.language;
         for (sid, info) in infos {
             let proj_name = self
@@ -2969,33 +3419,6 @@ impl BresoWorkspace {
                 .find(|p| p.id == info.project_id)
                 .map(|p| p.name.clone())
                 .unwrap_or_else(|| "Breso".to_string());
-
-            // Push proactive Attention alerts to enabled outbound IM Bots / Webhook (even when desktop is focused)
-            if info.status == SessionStatus::Attention
-                && info.agent_id != "shell"
-                && !self.im_notified_attention_sessions.contains(&sid)
-            {
-                self.im_notified_attention_sessions.insert(sid.clone());
-                if let Some(ref im) = self.im_bot_manager {
-                    let (clean_tail, actions) = self
-                        .sessions
-                        .get(&sid)
-                        .map(|sess| {
-                            let f = sess.serialize_remote_screen(80);
-                            let start = f.clean_lines.len().saturating_sub(14);
-                            (f.clean_lines[start..].join("\n"), f.actions)
-                        })
-                        .unwrap_or_default();
-                    im.notify_attention(ImAttentionAlert {
-                        session_id: sid.clone(),
-                        project_name: proj_name.clone(),
-                        agent_name: info.agent_name.clone(),
-                        title: info.title.clone(),
-                        clean_tail,
-                        actions,
-                    });
-                }
-            }
 
             let is_currently_viewed =
                 self.window_is_active && self.active_session_id.as_deref() == Some(sid.as_str());
@@ -3731,11 +4154,21 @@ impl BresoWorkspace {
             .map(|s| s.id.clone())
     }
 
-    pub fn open_remote_control_modal(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_remote_control_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_context_menu = None;
         self.proxy_menu_open = false;
         self.external_menu_open = false;
         self.modal = ActiveModal::RemoteControl;
+        // Always FullControl + keep-awake; preserve the user's chosen channel from Settings → Remote
+        // (defaults to Auto Zero-Config; legacy LanDirect normalizes to Auto).
+        if self.config.remote_control.preferred_transport == RemoteTransportKind::LanDirect {
+            self.config.remote_control.preferred_transport = RemoteTransportKind::CloudflareTunnel;
+        }
+        self.config.remote_control.default_access_mode = RemoteAccessMode::FullControl;
+        self.config.remote_control.prevent_sleep_while_active = true;
+        if self.remote_control.is_none() {
+            self.start_remote_control(window, cx);
+        }
         cx.notify();
     }
 
@@ -3743,453 +4176,500 @@ impl BresoWorkspace {
         self.open_context_menu = None;
         self.proxy_menu_open = false;
         self.external_menu_open = false;
-        self.im_bot_reveal_secrets = false;
-        self.sync_im_bot_input_masking(cx);
         self.modal = ActiveModal::Settings {
             tab: SettingsTab::Remote,
         };
+        self.probe_tailscale_async(cx);
         cx.notify();
     }
 
-    pub fn toggle_remote_prevent_sleep(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.config.remote_control.prevent_sleep_while_active =
-            !self.config.remote_control.prevent_sleep_while_active;
-        self.save_config_now(cx);
-        if self.config.remote_control.im_bots.any_enabled() {
-            self.restart_im_bot_manager(window, cx);
+    pub fn probe_tailscale_async(&mut self, cx: &mut Context<Self>) {
+        if self.remote_tailscale_probing {
+            return;
         }
-        let msg = if self.config.remote_control.prevent_sleep_while_active {
-            self.t(
-                "Sleep prevention enabled while IM bots run",
-                "已开启 IM 机器人运行期间防休眠",
-            )
-        } else {
-            self.t(
-                "Sleep prevention disabled",
-                "已关闭 IM 机器人运行期间防休眠",
-            )
+        self.remote_tailscale_probing = true;
+        cx.notify();
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { probe_tailscale_status() })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.remote_tailscale_probing = false;
+                this.remote_tailscale_probe = Some(res);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn set_remote_transport(&mut self, transport: RemoteTransportKind, cx: &mut Context<Self>) {
+        self.config.remote_control.preferred_transport = transport;
+        if transport == RemoteTransportKind::Tailscale {
+            self.probe_tailscale_async(cx);
         }
-        .to_string();
-        self.set_toast(msg, false, cx);
-        cx.notify();
-    }
-
-    // ─── Multi-Platform Outbound IM Bots & Webhook Controls ────────────────────────────
-
-    fn sync_im_bot_input_masking(&self, cx: &mut Context<Self>) {
-        let kind = self.im_bot_selected_kind;
-        let mask_primary = kind.primary_is_secret() && !self.im_bot_reveal_secrets;
-        let mask_secondary = kind.secondary_is_secret() && !self.im_bot_reveal_secrets;
-        self.im_bot_primary_input
-            .update(cx, |ti, cx| ti.set_masked(mask_primary, cx));
-        self.im_bot_secondary_input
-            .update(cx, |ti, cx| ti.set_masked(mask_secondary, cx));
-    }
-
-    pub fn toggle_im_bot_reveal_secrets(&mut self, cx: &mut Context<Self>) {
-        self.im_bot_reveal_secrets = !self.im_bot_reveal_secrets;
-        self.sync_im_bot_input_masking(cx);
-        cx.notify();
-    }
-
-    pub fn toggle_im_bot_guide(&mut self, cx: &mut Context<Self>) {
-        self.im_bot_guide_expanded = !self.im_bot_guide_expanded;
-        cx.notify();
-    }
-
-    pub fn select_im_bot_kind(&mut self, kind: ImBotKind, cx: &mut Context<Self>) {
-        self.im_bot_selected_kind = kind;
-        self.im_bot_reveal_secrets = false;
-        let ch = self.config.remote_control.im_bots.get(kind).clone();
-        self.im_bot_guide_expanded = !ch.enabled;
-        self.im_bot_primary_input
-            .update(cx, |ti, cx| ti.set_text(ch.primary_secret, cx));
-        self.im_bot_secondary_input
-            .update(cx, |ti, cx| ti.set_text(ch.secondary_secret, cx));
-        self.sync_im_bot_input_masking(cx);
-        cx.notify();
-    }
-
-    pub fn toggle_im_bot_international(&mut self, cx: &mut Context<Self>) {
-        let ch = self
-            .config
-            .remote_control
-            .im_bots
-            .get_mut(self.im_bot_selected_kind);
-        ch.international = !ch.international;
         self.save_config_now(cx);
         cx.notify();
     }
 
-    pub fn toggle_im_bot_push_attention(&mut self, cx: &mut Context<Self>) {
-        let ch = self
-            .config
-            .remote_control
-            .im_bots
-            .get_mut(self.im_bot_selected_kind);
-        ch.push_on_attention = !ch.push_on_attention;
-        self.save_config_now(cx);
-        cx.notify();
-    }
-
-    pub fn clear_im_bot_paired_users(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let kind = self.im_bot_selected_kind;
-        let ch = self.config.remote_control.im_bots.get_mut(kind);
-        ch.allowed_ids.clear();
-        ch.push_target = None;
-        self.save_config_now(cx);
-        if self.im_bot_manager.is_some() {
-            self.restart_im_bot_manager(window, cx);
-        }
-        let msg = self
-            .t("Paired IM accounts cleared", "已清除该平台的已绑定账号")
+    fn sync_remote_inputs_to_config(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let custom_txt = self
+            .remote_custom_url_input
+            .read(cx)
+            .text()
+            .trim()
             .to_string();
-        self.set_toast(msg, false, cx);
+        self.config.remote_control.custom_public_url = if custom_txt.is_empty() {
+            None
+        } else {
+            Some(custom_txt)
+        };
+
+        let token_txt = self
+            .remote_cf_token_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        self.config.remote_control.cloudflare_tunnel_token = if token_txt.is_empty() {
+            None
+        } else {
+            Some(token_txt)
+        };
+
+        let port_txt = self
+            .remote_local_port_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        if port_txt.is_empty() {
+            self.config.remote_control.custom_local_port = None;
+        } else {
+            let port = port_txt.parse::<u16>().map_err(|_| {
+                self.t(
+                    "Local port must be a number between 1024 and 65535",
+                    "本地固定端口必须是 1024–65535 之间的数字",
+                )
+                .to_string()
+            })?;
+            if port < 1024 {
+                return Err(self
+                    .t(
+                        "Local port must be between 1024 and 65535",
+                        "本地固定端口必须在 1024–65535 之间",
+                    )
+                    .to_string());
+            }
+            self.config.remote_control.custom_local_port = Some(port);
+        }
+        Ok(())
+    }
+
+    pub fn save_remote_settings_and_apply(
+        &mut self,
+        open_qr: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(err) = self.sync_remote_inputs_to_config(cx) {
+            self.set_toast(err, true, cx);
+            cx.notify();
+            return;
+        }
+        self.save_config_now(cx);
+        let was_active = self.remote_control.is_some();
+        if was_active || open_qr {
+            if was_active {
+                self.stop_remote_control(cx);
+            }
+            if open_qr {
+                self.modal = ActiveModal::RemoteControl;
+            }
+            self.start_remote_control(window, cx);
+        } else {
+            let msg = self
+                .t("Remote channel settings saved", "手机远程通道设置已保存")
+                .to_string();
+            self.set_toast(msg, false, cx);
+        }
         cx.notify();
     }
 
-    pub fn refresh_im_bot_pairing_code(&mut self, cx: &mut Context<Self>) {
-        if let Some(ref im) = self.im_bot_manager {
-            im.refresh_pairing_code();
+    pub fn start_remote_control(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.remote_control.is_some() {
+            return;
+        }
+        if let Err(err) = self.sync_remote_inputs_to_config(cx) {
+            self.set_toast(err, true, cx);
+            cx.notify();
+            return;
+        }
+        self.save_config_now(cx);
+
+        match RemoteControlHandle::start(
+            &self.runtime,
+            &self.config.remote_control,
+            self.config.language,
+            Arc::clone(&self.sessions),
+            Arc::clone(&self.sessions.ui_version),
+        ) {
+            Ok((handle, action_rx)) => {
+                self.last_remote_devices_gen = 0;
+                self.last_remote_was_running = false;
+                self.remote_control = Some(handle);
+                let weak_rc = cx.weak_entity();
+                window
+                    .spawn(cx, async move |cx| loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(35))
+                            .await;
+                        let mut batch = Vec::new();
+                        let mut disconnected = false;
+                        loop {
+                            match action_rx.try_recv() {
+                                Ok(env) => batch.push(env),
+                                Err(mpsc::TryRecvError::Empty) => break,
+                                Err(mpsc::TryRecvError::Disconnected) => {
+                                    disconnected = true;
+                                    break;
+                                }
+                            }
+                        }
+                        for env in batch {
+                            let _ = cx.update(|window, app| {
+                                let resp = weak_rc
+                                    .update(app, |this, cx| {
+                                        this.handle_remote_action(env.action, window, cx)
+                                    })
+                                    .unwrap_or_else(|_| {
+                                        serde_json::json!({ "ok": false, "error": "Workspace closed" })
+                                    });
+                                let _ = env.reply.send(resp);
+                            });
+                        }
+                        if disconnected {
+                            break;
+                        }
+                    })
+                    .detach();
+                let msg = self
+                    .t("Starting Mobile Remote Control...", "正在启动手机远程控制…")
+                    .to_string();
+                self.set_toast(msg, false, cx);
+                cx.notify();
+            }
+            Err(e) => {
+                self.set_toast(e, true, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn stop_remote_control(&mut self, cx: &mut Context<Self>) {
+        if let Some(rc) = self.remote_control.take() {
+            rc.shutdown();
             let msg = self
-                .t(
-                    "Generated fresh 6-digit IM pairing code",
-                    "已刷新 6 位 IM 配对码",
-                )
+                .t("Mobile Remote Control stopped", "手机远程控制已停止")
                 .to_string();
             self.set_toast(msg, false, cx);
             cx.notify();
         }
     }
 
-    pub fn save_and_toggle_im_bot(
-        &mut self,
-        enable: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let kind = self.im_bot_selected_kind;
-        let primary = self.im_bot_primary_input.read(cx).text().trim().to_string();
-        let secondary = self
-            .im_bot_secondary_input
-            .read(cx)
-            .text()
-            .trim()
-            .to_string();
-        if enable && primary.is_empty() {
-            let msg = self
-                .t(
-                    "Please enter the required token / App ID / Webhook URL first",
-                    "请先填写该平台所需的 Token / App ID / Webhook 地址",
-                )
-                .to_string();
-            self.set_toast(msg, true, cx);
-            cx.notify();
-            return;
+    pub fn revoke_paired_device(&mut self, device_id: &str, cx: &mut Context<Self>) {
+        if let Some(ref rc) = self.remote_control {
+            rc.revoke_device(device_id);
         }
-        if enable && kind == ImBotKind::Feishu && secondary.is_empty() {
-            let msg = self
-                .t(
-                    "Please enter both App ID and App Secret for Feishu / Lark",
-                    "请同时填写飞书 / Lark 的 App ID 与 App Secret",
-                )
-                .to_string();
-            self.set_toast(msg, true, cx);
-            cx.notify();
-            return;
-        }
-        {
-            let ch = self.config.remote_control.im_bots.get_mut(kind);
-            ch.primary_secret = primary;
-            ch.secondary_secret = secondary;
-            ch.enabled = enable;
-        }
-        self.im_bot_reveal_secrets = false;
-        self.sync_im_bot_input_masking(cx);
+        self.config
+            .remote_control
+            .paired_devices
+            .retain(|d| d.id != device_id);
         self.save_config_now(cx);
-        self.restart_im_bot_manager(window, cx);
-        let msg = if enable {
-            format!(
-                "{} {}",
-                kind.label(self.config.language.is_zh()),
-                self.t("bot enabled", "机器人已启动")
-            )
-        } else {
-            format!(
-                "{} {}",
-                kind.label(self.config.language.is_zh()),
-                self.t("bot stopped", "机器人已停止")
-            )
-        };
+        let msg = self
+            .t("Device revoked & disconnected", "已吊销并断开该设备")
+            .to_string();
         self.set_toast(msg, false, cx);
         cx.notify();
     }
 
-    fn build_im_project_catalog(&self) -> HashMap<String, ImProjectMeta> {
-        self.config
-            .projects
-            .iter()
-            .map(|p| {
-                (
-                    p.id.clone(),
-                    ImProjectMeta {
-                        name: p.name.clone(),
-                        path: p.path.clone(),
-                    },
-                )
-            })
-            .collect()
+    pub fn revoke_all_paired_devices(&mut self, cx: &mut Context<Self>) {
+        if let Some(ref rc) = self.remote_control {
+            rc.revoke_all_devices();
+        }
+        self.config.remote_control.paired_devices.clear();
+        self.save_config_now(cx);
+        let msg = self
+            .t("All mobile devices revoked", "已断开并吊销所有手机设备")
+            .to_string();
+        self.set_toast(msg, false, cx);
+        cx.notify();
     }
 
-    pub fn restart_im_bot_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(old) = self.im_bot_manager.take() {
-            old.shutdown();
-        }
-        if !self.config.remote_control.im_bots.any_enabled() {
-            return;
-        }
-        let projects_meta = self.build_im_project_catalog();
-        let (handle, action_rx) = ImBotManagerHandle::start(
-            &self.runtime,
-            &self.config.remote_control.im_bots,
-            self.config.remote_control.prevent_sleep_while_active,
-            self.config.language,
-            projects_meta,
-            Arc::clone(&self.sessions),
-            Arc::clone(&self.sessions.ui_version),
-        );
-        self.last_im_bots_dirty_gen = 0;
-        self.im_bot_manager = Some(handle);
-
-        let weak_im = cx.weak_entity();
-        window
-            .spawn(cx, async move |cx| loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(60))
-                    .await;
-                let mut batch = Vec::new();
-                let mut disconnected = false;
-                loop {
-                    match action_rx.try_recv() {
-                        Ok(env) => batch.push(env),
-                        Err(mpsc::TryRecvError::Empty) => break,
-                        Err(mpsc::TryRecvError::Disconnected) => {
-                            disconnected = true;
-                            break;
-                        }
-                    }
-                }
-                for env in batch {
-                    let _ = cx.update(|window, app| {
-                        let reply = weak_im
-                            .update(app, |this, cx| {
-                                this.handle_im_bot_action(env.action, window, cx)
-                            })
-                            .unwrap_or(ImBotActionReply::Ack);
-                        let _ = env.reply.send(reply);
-                    });
-                }
-                if disconnected {
-                    break;
-                }
-            })
-            .detach();
-    }
-
-    fn handle_im_bot_action(
+    fn handle_remote_action(
         &mut self,
-        action: ImBotWorkspaceAction,
+        action: RemoteAction,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> ImBotActionReply {
-        let is_zh = self.config.language.is_zh();
+    ) -> serde_json::Value {
         match action {
-            ImBotWorkspaceAction::ResumeSession { session_id } => {
-                self.resume_session(&session_id, false, window, cx);
-                ImBotActionReply::Ack
-            }
-            ImBotWorkspaceAction::ListProjectsAndAgents => {
-                let home = std::env::var("HOME").unwrap_or_default();
-                let mut out = String::new();
-                if self.config.projects.is_empty() {
-                    out.push_str(if is_zh {
-                        "（暂无项目，请在桌面端添加）\n"
-                    } else {
-                        "(No projects yet — add one on desktop)\n"
-                    });
-                } else {
-                    for (idx, p) in self.config.projects.iter().enumerate() {
-                        let loc = if let Some(host) = p.target.ssh_host() {
-                            format!("🌐 `SSH {host}:{}`", p.path)
-                        } else if !home.is_empty() && p.path.starts_with(&home) {
-                            format!("`~{}`", &p.path[home.len()..])
-                        } else {
-                            format!("`{}`", p.path)
-                        };
-                        out.push_str(&format!("{}. **{}** · {loc}\n", idx + 1, p.name));
-                    }
-                }
-                out.push_str(if is_zh {
-                    "\n**🤖 可用 Agent**\n"
-                } else {
-                    "\n**🤖 Available Agents**\n"
-                });
-                let agent_list: Vec<String> = self
-                    .config
-                    .agents
-                    .iter()
-                    .filter(|a| !a.hidden)
-                    .map(|a| format!("`{}` ({})", a.id, a.name))
-                    .collect();
-                out.push_str(&format!("{}\n", agent_list.join(" · ")));
-                out.push_str(if is_zh {
-                    "\n示例：`/new <项目名> [agent] [任务指令]`"
-                } else {
-                    "\nExample: `/new <project> [agent] [prompt]`"
-                });
-                ImBotActionReply::Text(out)
-            }
-            ImBotWorkspaceAction::GetSessionDiffSummary { session_id } => {
-                let Some(sess) = self.sessions.get(&session_id) else {
-                    return ImBotActionReply::Text(
-                        if is_zh {
-                            "未找到活跃任务，请先 /list 查看任务。"
-                        } else {
-                            "Active task not found. Send /list first."
-                        }
-                        .to_string(),
-                    );
-                };
-                let info = sess.info_snapshot();
-                if info.target.is_ssh() {
-                    return ImBotActionReply::Text(if is_zh {
-                        format!(
-                                "🌐 [{}] 为远程 SSH 项目，请直接发送 `git status` 或在桌面端查看 Diff。",
-                                info.title
-                            )
-                    } else {
-                        format!(
-                                "🌐 [{}] is an SSH workspace — send `git status` or inspect diff on desktop.",
-                                info.title
-                            )
-                    });
-                }
-                let act = read_workspace_file_activity(&info.cwd, sess.started_at_secs());
-                if act.git_changes.is_empty() {
-                    return ImBotActionReply::Text(if is_zh {
-                        format!("✨ [{}] 当前工作区没有未提交的 Git 变更。", info.title)
-                    } else {
-                        format!(
-                            "✨ [{}] Working tree is clean (no uncommitted changes).",
-                            info.title
-                        )
-                    });
-                }
-                let total = act.git_changes.len();
-                let mut out = if is_zh {
-                    format!("📝 [{}] Git 变更（共 {} 个文件）：\n", info.title, total)
-                } else {
-                    format!("📝 [{}] Git Changes ({} files):\n", info.title, total)
-                };
-                for ch in act.git_changes.iter().take(15) {
-                    let badge = match ch.kind {
-                        ChangeKind::Added => "🟢 `A`",
-                        ChangeKind::Modified => "🟡 `M`",
-                        ChangeKind::Deleted => "🔴 `D`",
-                        ChangeKind::Renamed => "🔵 `R`",
-                    };
-                    out.push_str(&format!("• {badge} `{}`\n", ch.rel_path));
-                }
-                if total > 15 {
-                    out.push_str(&format!(
-                        "  ... +{} {}\n",
-                        total - 15,
-                        if is_zh { "个文件" } else { "more" }
-                    ));
-                }
-                if let Some(first) = act.git_changes.first() {
-                    if let Ok(diff) =
-                        read_git_file_diff(&info.cwd, &first.rel_path, &first.abs_path, first.kind)
-                    {
-                        out.push_str(&format!(
-                            "\n--- {} (+{}/-{}) ---\n",
-                            diff.rel_path, diff.additions, diff.deletions
-                        ));
-                        for line in diff.lines.iter().take(28) {
-                            out.push_str(&line.text);
-                            out.push('\n');
-                        }
-                        if diff.lines.len() > 28 {
-                            out.push_str("...\n");
-                        }
-                    }
-                }
-                ImBotActionReply::Text(out)
-            }
-            ImBotWorkspaceAction::NewTask {
-                project_query,
-                agent_query,
-                prompt,
+            RemoteAction::GetState {
+                device_name,
+                access_mode,
             } => {
-                let pq = project_query.trim();
-                let pq_lower = pq.to_lowercase();
-                let proj = self
+                let proj_names: HashMap<&str, &str> = self
                     .config
                     .projects
                     .iter()
-                    .find(|p| p.id == pq || p.name.eq_ignore_ascii_case(pq))
-                    .or_else(|| {
-                        self.config
-                            .projects
-                            .iter()
-                            .find(|p| p.name.to_lowercase().contains(&pq_lower))
-                    })
-                    .cloned();
-                let Some(proj) = proj else {
-                    return ImBotActionReply::CreatedTask(Err(if is_zh {
-                        format!("未找到匹配项目「{}」，请先发送 /projects 查看项目名。", pq)
-                    } else {
-                        format!(
-                            "No project matching '{}'. Send /projects to list available projects.",
-                            pq
-                        )
-                    }));
-                };
-
-                let mut effective_prompt = prompt;
-                let matched_agent = agent_query.as_ref().and_then(|aq| {
-                    let aql = aq.trim().to_lowercase();
-                    self.config
-                        .agents
-                        .iter()
-                        .find(|a| {
-                            a.id.eq_ignore_ascii_case(&aql)
-                                || a.name.eq_ignore_ascii_case(&aql)
-                                || a.id.to_lowercase().starts_with(&aql)
+                    .map(|p| (p.id.as_str(), p.name.as_str()))
+                    .collect();
+                let projects: Vec<serde_json::Value> = self
+                    .config
+                    .projects
+                    .iter()
+                    .map(|p| {
+                        serde_json::json!({
+                            "id": p.id,
+                            "name": p.name,
+                            "path": p.path,
+                            "is_ssh": p.target.is_ssh(),
+                            "default_agent_id": p.default_agent_id,
                         })
-                        .cloned()
-                });
-                let (agent_id, agent_name) = if let Some(a) = matched_agent {
-                    (a.id, a.name)
+                    })
+                    .collect();
+                let agents: Vec<serde_json::Value> = self
+                    .config
+                    .agents
+                    .iter()
+                    .map(|a| serde_json::json!({ "id": a.id, "name": a.name }))
+                    .collect();
+                let sessions: Vec<serde_json::Value> = self
+                    .all_session_infos()
+                    .into_iter()
+                    .map(|s| {
+                        let status_str = match s.status {
+                            SessionStatus::Starting => "starting",
+                            SessionStatus::Running => "running",
+                            SessionStatus::Idle => "idle",
+                            SessionStatus::Attention => "attention",
+                            SessionStatus::Stopped => "stopped",
+                            SessionStatus::Exited => "exited",
+                        };
+                        let (tail_preview, artifacts_count, started_at) = self
+                            .sessions
+                            .get(&s.id)
+                            .map(|live| {
+                                (
+                                    live.tail_plain_text(4),
+                                    live.artifacts_count(),
+                                    live.started_at_secs(),
+                                )
+                            })
+                            .unwrap_or_default();
+                        serde_json::json!({
+                            "id": s.id,
+                            "project_id": s.project_id,
+                            "project_name": proj_names.get(s.project_id.as_str()).copied().unwrap_or("Workspace"),
+                            "title": s.title,
+                            "agent_id": s.agent_id,
+                            "agent_name": s.agent_name,
+                            "status": status_str,
+                            "cwd": s.cwd,
+                            "git_branch": s.git_branch,
+                            "worktree_branch": s.worktree_branch,
+                            "is_live": s.is_live,
+                            "is_ssh": s.target.is_ssh(),
+                            "is_active": self.active_session_id.as_deref() == Some(s.id.as_str()),
+                            "tail_preview": tail_preview,
+                            "artifacts_count": artifacts_count,
+                            "last_active_at": started_at,
+                        })
+                    })
+                    .collect();
+                let lang_str = if self.config.language.is_zh() {
+                    "zh-CN"
                 } else {
-                    // Second token wasn't an agent name — fold it into the prompt!
-                    if let Some(aq) = agent_query {
-                        effective_prompt = Some(match effective_prompt {
-                            Some(rest) if !rest.is_empty() => format!("{} {}", aq, rest),
-                            _ => aq,
-                        });
-                    }
-                    let fallback_id = proj.default_agent_id.as_deref().unwrap_or("claude");
-                    self.config
-                        .agents
-                        .iter()
-                        .find(|a| a.id == fallback_id)
-                        .or_else(|| self.config.agents.first())
-                        .map(|a| (a.id.clone(), a.name.clone()))
-                        .unwrap_or_else(|| ("claude".to_string(), "Claude Code".to_string()))
+                    "en"
                 };
-
-                let wt = self.config.default_git_worktree
+                serde_json::json!({
+                    "ok": true,
+                    "language": lang_str,
+                    "device_name": device_name,
+                    "access_mode": access_mode,
+                    "projects": projects,
+                    "agents": agents,
+                    "sessions": sessions,
+                })
+            }
+            RemoteAction::GetSessionArtifacts { session_id } => {
+                let Some(sess) = self.sessions.get(&session_id) else {
+                    return serde_json::json!({ "ok": false, "error": "Session not found" });
+                };
+                let info = sess.info_snapshot();
+                let snap = sess.artifacts_snapshot();
+                let git_changes: Vec<serde_json::Value> = if !info.target.is_ssh() {
+                    let act = read_workspace_file_activity(&info.cwd, sess.started_at_secs());
+                    act.git_changes
+                        .into_iter()
+                        .map(|c| {
+                            let kind_code = match c.kind {
+                                ChangeKind::Added => "A",
+                                ChangeKind::Modified => "M",
+                                ChangeKind::Deleted => "D",
+                                ChangeKind::Renamed => "R",
+                            };
+                            serde_json::json!({
+                                "filename": c.filename,
+                                "rel_path": c.rel_path,
+                                "abs_path": c.abs_path,
+                                "status": c.status,
+                                "kind_code": kind_code,
+                            })
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let links: Vec<serde_json::Value> = snap
+                    .links
+                    .into_iter()
+                    .take(80)
+                    .map(|l| {
+                        serde_json::json!({
+                            "url": l.url,
+                            "host": l.host,
+                            "path_summary": l.path_summary,
+                        })
+                    })
+                    .collect();
+                let files: Vec<serde_json::Value> = snap
+                    .mentioned_files
+                    .into_iter()
+                    .take(80)
+                    .map(|f| {
+                        serde_json::json!({
+                            "path": f.path,
+                            "filename": f.filename,
+                            "display": f.display,
+                        })
+                    })
+                    .collect();
+                serde_json::json!({
+                    "ok": true,
+                    "git_changes": git_changes,
+                    "links": links,
+                    "files": files,
+                })
+            }
+            RemoteAction::GetSessionDiff {
+                session_id,
+                rel_path,
+                abs_path,
+                kind_code,
+            } => {
+                let Some(sess) = self.sessions.get(&session_id) else {
+                    return serde_json::json!({ "ok": false, "error": "Session not found" });
+                };
+                let info = sess.info_snapshot();
+                let kind = match kind_code.as_str() {
+                    "A" => ChangeKind::Added,
+                    "D" => ChangeKind::Deleted,
+                    "R" => ChangeKind::Renamed,
+                    _ => ChangeKind::Modified,
+                };
+                let res = if info.target.is_ssh() {
+                    remote_ssh::read_remote_git_file_diff(&info.target, &rel_path, &abs_path, kind)
+                } else {
+                    read_git_file_diff(&info.cwd, &rel_path, &abs_path, kind)
+                };
+                match res {
+                    Ok(diff) => {
+                        let lines: Vec<serde_json::Value> = diff
+                            .lines
+                            .into_iter()
+                            .take(600)
+                            .map(|l| {
+                                let k = match l.kind {
+                                    crate::artifacts::DiffLineKind::Added => "added",
+                                    crate::artifacts::DiffLineKind::Removed => "removed",
+                                    crate::artifacts::DiffLineKind::Hunk => "hunk",
+                                    crate::artifacts::DiffLineKind::Header => "header",
+                                    crate::artifacts::DiffLineKind::Context => "context",
+                                };
+                                serde_json::json!({ "kind": k, "text": l.text })
+                            })
+                            .collect();
+                        serde_json::json!({
+                            "ok": true,
+                            "name": diff.name,
+                            "rel_path": diff.rel_path,
+                            "additions": diff.additions,
+                            "deletions": diff.deletions,
+                            "lines": lines,
+                        })
+                    }
+                    Err(e) => serde_json::json!({ "ok": false, "error": e }),
+                }
+            }
+            RemoteAction::GetSessionFile { session_id, path } => {
+                let Some(sess) = self.sessions.get(&session_id) else {
+                    return serde_json::json!({ "ok": false, "error": "Session not found" });
+                };
+                let info = sess.info_snapshot();
+                let res = if info.target.is_ssh() {
+                    remote_ssh::read_remote_file_preview(&info.target, &path)
+                } else {
+                    // Scope guard: only allow reading files inside the session cwd or captured artifacts
+                    let canon_cwd = platform::canonicalize_clean(std::path::Path::new(&info.cwd))
+                        .unwrap_or_else(|_| PathBuf::from(&info.cwd));
+                    let canon_target = platform::canonicalize_clean(std::path::Path::new(&path))
+                        .unwrap_or_else(|_| PathBuf::from(&path));
+                    let in_artifacts = sess
+                        .artifacts_snapshot()
+                        .mentioned_files
+                        .iter()
+                        .any(|f| f.path == path);
+                    if !canon_target.starts_with(&canon_cwd) && !in_artifacts {
+                        Err("Access restricted to workspace files".to_string())
+                    } else {
+                        read_file_preview(&canon_target)
+                    }
+                };
+                match res {
+                    Ok(preview) => serde_json::json!({
+                        "ok": true,
+                        "name": preview.name,
+                        "path": preview.path,
+                        "content": preview.content,
+                        "truncated": preview.truncated,
+                    }),
+                    Err(e) => serde_json::json!({ "ok": false, "error": e }),
+                }
+            }
+            RemoteAction::ResumeSession { session_id } => {
+                self.resume_session(&session_id, false, window, cx);
+                serde_json::json!({ "ok": true })
+            }
+            RemoteAction::FocusSession { session_id } => {
+                self.select_session(&session_id, window, cx);
+                serde_json::json!({ "ok": true })
+            }
+            RemoteAction::NewTask {
+                project_id,
+                agent_id,
+                use_worktree,
+                prompt,
+            } => {
+                let Some(proj) = self
+                    .config
+                    .projects
+                    .iter()
+                    .find(|p| p.id == project_id)
+                    .cloned()
+                else {
+                    return serde_json::json!({ "ok": false, "error": "Project not found" });
+                };
+                let wt = use_worktree
                     && !proj.target.is_ssh()
                     && git_worktree::is_git_repo(std::path::Path::new(&proj.path));
                 match self.create_task_session(
@@ -4197,21 +4677,13 @@ impl BresoWorkspace {
                     &agent_id,
                     LaunchMode::Fresh,
                     None,
-                    effective_prompt,
+                    prompt,
                     wt,
                     window,
                     cx,
                 ) {
-                    Some(sid) => {
-                        let summary = format!("{} · {}", proj.name, agent_name);
-                        ImBotActionReply::CreatedTask(Ok((sid, summary)))
-                    }
-                    None => ImBotActionReply::CreatedTask(Err(if is_zh {
-                        "启动任务失败，请检查桌面端项目路径或 Agent 配置。".to_string()
-                    } else {
-                        "Failed to start task — check project path or agent CLI on desktop."
-                            .to_string()
-                    })),
+                    Some(sid) => serde_json::json!({ "ok": true, "session_id": sid }),
+                    None => serde_json::json!({ "ok": false, "error": "Failed starting task" }),
                 }
             }
         }
@@ -4224,6 +4696,25 @@ impl BresoWorkspace {
         cx: &mut Context<Self>,
     ) -> IpcResponse {
         match cmd {
+            IpcCommand::Events(req) => {
+                let session_id = match req.session.as_deref() {
+                    None => None,
+                    Some(target) => match self.resolve_ipc_session_id(target) {
+                        Some(sid) => Some(sid),
+                        None => {
+                            return IpcResponse::err(format!("Session not found: {target}"));
+                        }
+                    },
+                };
+                let limit = req.limit.clamp(1, 512);
+                let (events, latest_seq) =
+                    self.sessions
+                        .events_since(req.since, session_id.as_deref(), limit);
+                IpcResponse::ok(serde_json::json!({
+                    "events": events,
+                    "latest_seq": latest_seq,
+                }))
+            }
             IpcCommand::List => {
                 let projects: Vec<IpcProjectSummary> = self
                     .config
@@ -4299,12 +4790,13 @@ impl BresoWorkspace {
                         .unwrap_or_else(|| "shell".to_string())
                 });
                 let use_wt = req.worktree || self.config.default_git_worktree;
+                let prompt_for_inject = req.prompt;
                 match self.create_task_session(
                     &proj.id,
                     &agent_id,
                     LaunchMode::Fresh,
                     req.title,
-                    req.prompt,
+                    None,
                     use_wt
                         && !proj.target.is_ssh()
                         && git_worktree::is_git_repo(std::path::Path::new(&proj.path)),
@@ -4312,6 +4804,9 @@ impl BresoWorkspace {
                     cx,
                 ) {
                     Some(sid) => {
+                        if let Some(p) = prompt_for_inject {
+                            self.schedule_prompt_injection(sid.clone(), p, cx);
+                        }
                         let info = self.sessions.get(&sid).map(|s| s.info_snapshot());
                         IpcResponse::ok(serde_json::json!({
                             "session_id": sid,
@@ -4339,6 +4834,50 @@ impl BresoWorkspace {
                     payload.push('\r');
                 }
                 sess.write_bytes(payload.as_bytes());
+                IpcResponse::ok(serde_json::json!({ "session_id": sid }))
+            }
+            IpcCommand::Broadcast(req) => {
+                let normalized = crate::core::broadcast::normalize_targets(&req.targets);
+                let mut resolved: Vec<String> = Vec::with_capacity(normalized.len());
+                for t in &normalized {
+                    if self.sessions.get(t).is_some() || self.tasks.iter().any(|task| task.id == *t)
+                    {
+                        resolved.push(t.clone());
+                    } else if let Some(sid) = self.resolve_ipc_session_id(t) {
+                        resolved.push(sid);
+                    } else {
+                        resolved.push(t.clone());
+                    }
+                }
+                let report = crate::core::broadcast::broadcast_resolved(
+                    &self.sessions,
+                    &resolved,
+                    &req.text,
+                    !req.no_enter,
+                );
+                let results: Vec<serde_json::Value> = report
+                    .results
+                    .iter()
+                    .map(|r| {
+                        serde_json::json!({
+                            "target": r.target,
+                            "session_id": r.session_id,
+                            "title": r.title,
+                            "outcome": r.outcome.label(),
+                        })
+                    })
+                    .collect();
+                IpcResponse::ok(serde_json::json!({
+                    "delivered": report.delivered(),
+                    "total": report.results.len(),
+                    "results": results,
+                }))
+            }
+            IpcCommand::Ack(req) => {
+                let Some(sid) = self.resolve_ipc_session_id(&req.target) else {
+                    return IpcResponse::err(format!("Session not found: {}", req.target));
+                };
+                self.dismiss_session_attention(&sid, cx);
                 IpcResponse::ok(serde_json::json!({ "session_id": sid }))
             }
             IpcCommand::Tail(req) => {
@@ -5017,11 +5556,11 @@ impl BresoWorkspace {
         self.open_context_menu = None;
         self.proxy_menu_open = false;
         self.external_menu_open = false;
-        if self.im_bot_reveal_secrets {
-            self.im_bot_reveal_secrets = false;
-            self.sync_im_bot_input_masking(cx);
-        }
-        let fh = self.terminal_view.read(cx).focus_handle(cx);
+        let fh = if self.view_mode == WorkspaceViewMode::Terminal {
+            self.terminal_view.read(cx).focus_handle(cx)
+        } else {
+            self.root_focus.clone()
+        };
         fh.focus(window, cx);
         cx.notify();
     }
@@ -5288,13 +5827,164 @@ impl BresoWorkspace {
             && !ks.modifiers.platform
             && matches!(key, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9");
 
+        // Fleet keyboard navigation (Mission Control / Waiting Inbox): plain keys without modifiers,
+        // only while focus is on the workspace/terminal (never while typing in a text field).
+        if matches!(self.modal, ActiveModal::None)
+            && self.view_mode != WorkspaceViewMode::Terminal
+            && self.root_or_terminal_focused(window, cx)
+            && !ks.modifiers.platform
+            && !ks.modifiers.control
+            && !ks.modifiers.alt
+            && !ks.modifiers.shift
+        {
+            let is_nav_key = matches!(
+                key,
+                "down" | "j" | "right" | "l" | "up" | "k" | "left" | "h"
+            );
+            if self.peek_session_id.is_some() {
+                match key {
+                    "escape" | "space" | "p" => {
+                        self.peek_session_id = None;
+                        cx.notify();
+                        cx.stop_propagation();
+                        return;
+                    }
+                    "enter" => {
+                        if let Some(id) = self.peek_session_id.clone() {
+                            self.select_session(&id, window, cx);
+                        }
+                        cx.stop_propagation();
+                        return;
+                    }
+                    "d" => {
+                        if let Some(id) = self.peek_session_id.clone() {
+                            self.peek_session_id = None;
+                            self.dismiss_session_attention(&id, cx);
+                        }
+                        cx.stop_propagation();
+                        return;
+                    }
+                    _ if is_nav_key => {
+                        let ids = self.visible_mission_session_ids();
+                        if !ids.is_empty() {
+                            let forward = matches!(key, "down" | "j" | "right" | "l");
+                            let cur = self
+                                .peek_session_id
+                                .as_deref()
+                                .and_then(|id| ids.iter().position(|x| x == id));
+                            let next = match cur {
+                                Some(i) if forward => (i + 1) % ids.len(),
+                                Some(i) => (i + ids.len() - 1) % ids.len(),
+                                None if forward => 0,
+                                None => ids.len() - 1,
+                            };
+                            self.peek_session_id = Some(ids[next].clone());
+                            self.mission_focus_id = Some(ids[next].clone());
+                            cx.notify();
+                        }
+                        cx.stop_propagation();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            if is_nav_key {
+                let ids = self.visible_mission_session_ids();
+                if !ids.is_empty() {
+                    let forward = matches!(key, "down" | "j" | "right" | "l");
+                    let cur = self
+                        .mission_focus_id
+                        .as_deref()
+                        .and_then(|id| ids.iter().position(|x| x == id));
+                    let next = match cur {
+                        Some(i) if forward => (i + 1) % ids.len(),
+                        Some(i) => (i + ids.len() - 1) % ids.len(),
+                        None if forward => 0,
+                        None => ids.len() - 1,
+                    };
+                    self.mission_focus_id = Some(ids[next].clone());
+                    cx.notify();
+                }
+                cx.stop_propagation();
+                return;
+            }
+            let focused_id = {
+                let ids = self.visible_mission_session_ids();
+                match self
+                    .mission_focus_id
+                    .clone()
+                    .filter(|id| ids.iter().any(|x| x == id))
+                {
+                    Some(id) => Some(id),
+                    None => {
+                        let first = ids.first().cloned();
+                        if let Some(ref id) = first {
+                            self.mission_focus_id = Some(id.clone());
+                            cx.notify();
+                        }
+                        first
+                    }
+                }
+            };
+            match key {
+                "enter" | "space" => {
+                    if let Some(id) = focused_id {
+                        if key == "enter" {
+                            self.select_session(&id, window, cx);
+                        } else {
+                            self.mission_focus_id = Some(id.clone());
+                            self.peek_session_id = Some(id);
+                            cx.notify();
+                        }
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "x" => {
+                    if let Some(id) = focused_id {
+                        self.toggle_mission_selection(&id, cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "b" => {
+                    self.open_broadcast_modal(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "d" => {
+                    if let Some(id) = focused_id {
+                        self.dismiss_session_attention(&id, cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "s" if self.view_mode == WorkspaceViewMode::MissionControl => {
+                    self.mission_sort = match self.mission_sort {
+                        MissionSort::Status => MissionSort::Project,
+                        MissionSort::Project => MissionSort::Status,
+                    };
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                "escape" if !self.mission_selected_ids.is_empty() => {
+                    self.mission_selected_ids.clear();
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         // Escape returns from Mission Control / Waiting Inbox back to Terminal
         if matches!(self.modal, ActiveModal::None)
             && self.view_mode != WorkspaceViewMode::Terminal
             && key == "escape"
+            && self.root_or_terminal_focused(window, cx)
         {
-            self.view_mode = WorkspaceViewMode::Terminal;
-            cx.notify();
+            self.switch_view_mode(WorkspaceViewMode::Terminal, window, cx);
             cx.stop_propagation();
             return;
         }
@@ -5332,14 +6022,22 @@ impl BresoWorkspace {
             return;
         }
 
-        // Cmd+Shift+M (macOS) / Ctrl+Shift+M (Windows/Linux): Toggle Mission Control Bento Grid
+        // Cmd+Shift+M (macOS) / Ctrl+Shift+M (Windows/Linux): Toggle Mission Control Bento Grid.
+        // From a terminal opened via the wall/inbox, returns to that previous fleet view.
         if key == "m" && ks.modifiers.shift {
-            self.view_mode = if self.view_mode == WorkspaceViewMode::MissionControl {
-                WorkspaceViewMode::Terminal
+            if self.view_mode == WorkspaceViewMode::Terminal {
+                self.view_mode = self
+                    .return_view
+                    .take()
+                    .unwrap_or(WorkspaceViewMode::MissionControl);
+                self.peek_session_id = None;
+                self.ensure_mission_focus_visible(cx);
+                let fh = self.root_focus.clone();
+                fh.focus(window, cx);
+                cx.notify();
             } else {
-                WorkspaceViewMode::MissionControl
-            };
-            cx.notify();
+                self.switch_view_mode(WorkspaceViewMode::Terminal, window, cx);
+            }
             cx.stop_propagation();
             return;
         }
@@ -5554,17 +6252,16 @@ impl Render for BresoWorkspace {
 
         // Main center workspace pane (Topbar + Floating Rounded Stage with Terminal / Mission Control / Welcome + Companion Shell)
         let active_stage_status = self.active_session_info().map(|s| s.status);
+        let tokens = chrome.status_tokens();
         let stage_top_glow = match (self.view_mode, active_stage_status.as_ref()) {
-            (WorkspaceViewMode::Terminal, Some(SessionStatus::Attention)) => {
-                Some(palette::diff_amber())
-            }
-            (WorkspaceViewMode::Terminal, Some(SessionStatus::Running)) => {
-                Some(palette::status_running())
-            }
+            (WorkspaceViewMode::Terminal, Some(SessionStatus::Attention)) => Some(tokens.attention),
+            (WorkspaceViewMode::Terminal, Some(SessionStatus::Running)) => Some(tokens.running),
             _ => None,
         };
         let stage_border = match (self.view_mode, active_stage_status.as_ref()) {
-            (WorkspaceViewMode::Terminal, Some(SessionStatus::Attention)) => gpui::rgba(0xf59e0b55),
+            (WorkspaceViewMode::Terminal, Some(SessionStatus::Attention)) => {
+                tokens.attention_border
+            }
             _ => chrome.rim_light,
         };
 
@@ -5587,12 +6284,23 @@ impl Render for BresoWorkspace {
             stage = stage.child(div().flex_shrink_0().h(px(1.5)).w_full().bg(glow_col));
         }
 
+        let viewport_w: f32 = window.viewport_size().width.into();
+        let stage_width = (viewport_w
+            - 48.0
+            - if self.sidebar_open { 262.0 } else { 0.0 }
+            - if self.right_panel_open {
+                self.right_panel_width
+            } else {
+                0.0
+            }
+            - 12.0)
+            .max(0.0);
         match self.view_mode {
             WorkspaceViewMode::MissionControl => {
-                stage = stage.child(self.render_mission_control(false, chrome, cx));
+                stage = stage.child(self.render_mission_control(false, stage_width, chrome, cx));
             }
             WorkspaceViewMode::WaitingInbox => {
-                stage = stage.child(self.render_mission_control(true, chrome, cx));
+                stage = stage.child(self.render_mission_control(true, stage_width, chrome, cx));
             }
             WorkspaceViewMode::Terminal => {
                 if self.active_session_id.is_some() {

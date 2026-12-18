@@ -5,8 +5,8 @@
 <h1 align="center">Breso</h1>
 
 <p align="center">
-  <strong>纯 Rust 原生 GPU 桌面工作区，专为多 CLI 编程 Agent 并行协作打造 —— 零 Electron、零遥测。</strong><br/>
-  并排运行 <code>Claude Code</code>、<code>Codex</code>、<code>Gemini CLI</code>、<code>Antigravity (agy)</code>、<code>OpenCode</code>、<code>Aider</code>、自定义 CLI 与原生 Shell —— 基于 <strong>GPUI</strong> + <strong>alacritty_terminal</strong> 原生渲染。
+  <strong>原生、零遥测的并行 CLI 编程 Agent 控制台 —— 一面实时活墙，零 Electron。</strong><br/>
+  并排运行 <code>Claude Code</code>、<code>Codex</code>、<code>Gemini CLI</code>、<code>Antigravity (agy)</code>、<code>OpenCode</code>、<code>Pi</code>、<code>GitHub Copilot CLI</code>、<code>Cursor CLI</code>、<code>Qwen Code</code>、<code>Amp</code>、<code>Cline CLI</code>、<code>Kilo Code</code>、自定义 CLI 与原生 Shell —— 基于 <strong>GPUI</strong> + <strong>alacritty_terminal</strong> 原生渲染。
 </p>
 
 <p align="center">
@@ -22,7 +22,7 @@
   <strong>简体中文</strong> ·
   <a href="#快速开始">快速开始</a> ·
   <a href="#为什么选择-breso">方案对比</a> ·
-  <a href="#im-机器人手机远程操控">手机远程操控</a> ·
+  <a href="#mobile-remote-control">手机远程操控</a> ·
   <a href="SECURITY.md">安全与零遥测审计</a>
 </p>
 
@@ -43,7 +43,7 @@
 | **运行时与空闲开销** | 纯 Rust + GPUI（`Metal` / `DX11` / `Vulkan`），**空闲 0 Hz CPU** | 原生 | Electron / Chromium / WebView |
 | **多仓库 Agent 态势感知** | 内置状态点、Mission Control 全局视图、待审批队列、`变更/链接/文件` 抽屉 | 依赖手工标签或 tmux 脚本 | 内置（资源占用较重） |
 | **远程 SSH 主机** | 零服务端原生 SSH 项目（`~/.ssh/config`、系统钥匙串密码、可选 `tmux`） | 手工开 SSH 标签 | 往往需在远端安装守护进程 |
-| **手机远程操控** | 纯出站 IM 机器人（**Telegram / 飞书·Lark / Discord / 通用 Webhook**），零公网端口、自带原生推送与语音 | 需自行搭中继工具 | 依赖云账号或不支持 |
+| **手机远程操控** | 内置一键扫码 PWA + Tailscale / Cloudflare / 固定端口（`frp`/`ngrok`） | 需自行搭中继工具 | 依赖云账号或不支持 |
 | **会话级代理热切换** | 内置本地 HTTP/CONNECT + SOCKS5 路由（无需重启会话） | 改环境变量后需重启 | 全局切换或无内置路由 |
 | **中文 IME 与 Shell 配置** | 原生系统输入法精准定位、不侵入修改 `.zshrc` | 原生 | 偶发输入法卡顿或改写配置 |
 | **遥测与云账号** | **严格零遥测、免账号** | 零遥测 | 多为默认上报或强绑账号 |
@@ -51,6 +51,14 @@
 ---
 
 ## 快速开始
+
+### 免配置演示（无需安装 Agent、无需联网）
+
+```bash
+Breso --demo
+```
+
+启动完全隔离的合成多 Agent 时间线（常驻 **DEMO** 标识）：展示与 Mission Control 相同的官方 Logo Agent 标识、克制的卡片样式、带色终端预览、固定项目泳道与主操作按钮配色。不会读写真实配置、任务、钥匙串或项目。
 
 ### 方式一：直接下载预编译安装包（macOS & Windows）
 
@@ -89,26 +97,25 @@ bash scripts/bundle_macos.sh
 ## 核心特性
 
 ### 1. 原生 GPU 终端与多 Agent Mission Control
-- **纯 Rust 零 WebView（`GPUI` + `alacritty_terminal`）**：PTY 字节流直达 `alacritty_terminal`，通过 **Metal**（macOS）、**DirectX 11**（Windows）或 **Vulkan**（Linux）渲染，静止时 **0 Hz CPU 占用**。
-- **Mission Control 全局网格 & 待处理收件箱**：在专注终端、多任务全景网格与 **Waiting 收件箱**（`⌘⇧A` / `Ctrl+Shift+A`）之间一键切换，绝不漏掉任何一个等待确认的后台 Agent。
-- **严格的按目录恢复历史会话**：精准按当前工作目录匹配 `Claude Code`、`Codex`、`Gemini CLI`、`Antigravity (agy)`、`OpenCode` 的历史会话，彻底杜绝跨仓库串目录。
+- **纯 Rust 零 WebView（`GPUI` + `alacritty_terminal`）**：PTY 字节流直达 `alacritty_terminal`，通过 **Metal**（macOS）、**DirectX 11**（Windows）或 **Vulkan**（Linux）渲染；终端无输出或窗口失焦时保持 0 Hz，Mission Control 不做持续动画，仅在状态或输出变化时刷新（1 Hz 更新时间标签）。
+- **Mission Control 实时活墙 & 待处理队列**：默认 **按项目分组的固定网格**，项目顺序固定、项目内按创建顺序排列，状态变化只原地更新卡片、不会移动卡片；按 `s` 或顶部标签页可切到可选的 **状态泳道**（待你处理 / 运行中 / 就绪 / 待唤醒）。筛选「待处理」或进入等待队列时切换为优先级单列视图（审批优先于完成提醒、等待最久优先）。顶部四个紧凑统计块汇总全局状态，**待你处理** 与 **运行中** 可一键筛选。Agent 标识走终端原生、克制的极客路线：每个 Agent 是一个 **Agent 徽记**（细线方框内的单色官方品牌标识，按 Agent 强调色着色；未知/自定义 Agent 回退几何图腾）+ 2px 低饱和品牌色侧条 + 等宽字体名称，不做吉祥物、不做闪烁光环、不用整块彩色泳道。状态由静态等宽状态标记（小方点 + 文案）和细线边框表达，仅 **待你处理** 保留琥珀色强调。卡片标题与预览区固定高度，宽度随舞台自适应（侧栏 / 右侧抽屉展开时仍保持多列），终端预览用 `▸` 标出最新一行，并显示运行时文案（`处理中` / `等待` / `就绪`）与输出时间。Mission Control 无持续动画，只有聚焦终端在产生输出时按需刷新。Attention 显式语义（查看不清除，回复终端输入、按 `d` / ✓ 已处理标记，或执行 `Breso ack`）；支持键盘焦点与 **Peek** 浮层（`↑↓` 或 `j/k`、`Space`、`Enter`），多选后 **广播**（`x` 或 Shift+点击多选，`b` 向所有选中在线 Agent 发送同一行指令），并按 `⌘⇧A` 直达下一个待处理任务。
+- **严格的按目录恢复历史会话**：精准按当前工作目录匹配 `Claude Code`、`Codex`、`Gemini CLI`、`Antigravity (agy)`、`OpenCode`、`Pi`、`GitHub Copilot CLI`、`Cursor CLI`、`Qwen Code`、`Cline CLI`、`Kilo Code` 的历史会话；本地查询不可用时 `Kilo Code` 回退到工作区范围的 `--continue`——彻底杜绝跨仓库串目录。
 - **极客终端细节**：原生中文 IME 候选框跟随、macOS 自动同步 **Match iTerm2** 配色与字体、4 套桌面皮肤 + 8 套终端主题、回滚搜索（`⌘F`）、`⌘+点击` / `Ctrl+点击` 直开终端链接与含空格/中文的本地文件路径、`Shift+Enter` 软换行，以及 **English / 简体中文** 实时界面切换。
 
-### 2. 零公网端口 IM 机器人手机远程操控
-<a id="im-机器人手机远程操控"></a>
-- **4 大平台纯出站直连（零隧道、零服务器、零公网端口）**：在 **设置 → 手机远程** 中直接接入 **Telegram**、**飞书 / Lark（出站长连接 WS）**、**Discord** 或 **通用 Webhook**（自动适配企微/钉钉/飞书群机器人与自定义 JSON）。所有连接均由桌面端主动出站建立，彻底告别公网隧道限流与断连。
-- **锁屏原生推送 & 交互式卡片审批**：当任意 Agent 等待审批（`Attention`）时，Breso 直接从 `alacritty_terminal` 提取干净的渲染帧（自动过滤原始 TUI 动画/光标噪声）推送到手机 —— Telegram / Discord 自带快捷按钮，飞书自动发送原生 **交互式卡片（Interactive Card）**。
-- **全能远程指令 + 原生语音输入**：发送一次 6 位 `/pair <配对码>` 完成安全绑定，即可直接用手机原生语音转文字或以下指令远程指挥桌面 Agent：
-  - `/list` 与 `/use <序号>` — 查看全部本地/SSH 任务并切换当前会话
-  - `/projects` 与 `/new <项目> [agent] [指令]` — 远程新建并启动编码任务
-  - `/tail [行数]` 与 `/diff` — 查看干净输出快照或工作区 Git 变更与 Diff 摘要
-  - `/yes` `/no` `/enter` `/esc` `/stop` — 一键审批/中断，并支持 macOS 机器人在线期间自动防休眠（`caffeinate -i`）。
-  - 完整 4 平台图文/分步配置指南见 **[docs/IM_REMOTE_SETUP.md](docs/IM_REMOTE_SETUP.md)**（`设置 → 手机远程` 界面内也已内置折叠步骤与控制台直达链接）。
+### 2. 零服务器手机远程扫码操控
+<a id="mobile-remote-control"></a>
+- **一键扫码即用**：点击顶栏手机图标即可启动内置纯 Rust HTTP + RFC 6455 WebSocket 移动端 PWA，4G/5G 手机扫码直接查看输出与下发指令；手机无需安装任何 App，一次性配对码 + SHA-256 哈希 `HttpOnly` Cookie 鉴权。
+- **实测公网连通性，拒绝“假绿”**：默认零配置通道优先使用系统自带 `ssh → localhost.run`，网络受限时自动兜底 `cloudflared --protocol http2`；展示二维码前会实测 `<public_url>/api/health` 连通性，运行中断连自动亮红并弹出桌面提醒。
+- **进阶稳定通道（`设置 → 手机远程`）**：
+  - **自动零配置（默认）**：下载即用，零账号零服务器。
+  - **Tailscale（24/7 固定私有 HTTPS）**：自动探测本机 Tailscale 状态并通过 `tailscale serve` 映射固定加密域名。
+  - **Cloudflare 固定域名**：使用你自己的 Cloudflare Zero Trust Tunnel Token（严格通过 `TUNNEL_TOKEN` 环境变量传入，绝不出现在命令行或日志中），免费获得 24/7 固定公网域名。
+  - **自定义固定端口**：固定监听 `127.0.0.1:<port>`（默认 `41900`），原生兼容 **frp**、**ngrok**、**Caddy**、**Nginx** 等任意反向代理。
 
 ### 3. 零服务端 Remote SSH 与可选 Git Worktree 隔离
 - **远程 SSH 项目一等公民**：直接基于本机 OpenSSH 与 `~/.ssh/config` 连接 Linux 开发机、GPU 服务器或跳板机，无需在远端上传任何服务端二进制；支持 `.pem` 密钥、密码安全存入 **macOS 钥匙串 / Windows 凭据管理器**（通过 `SSH_ASKPASS` 自动填充）、远端 Agent 自动探测、可选 `tmux` 保活、`-R` 反向代理热切换以及按需远端 Git Diff 与文件预览。
 - **可选 Git Worktree 隔离**：一键将并行本地 Git 任务隔离到独立分支与 worktree 目录（支持全局默认开关与关闭时保留/清理提示）。
-- **任务内伴随终端（`⌘⇧\` / `Ctrl+Shift+J`）与本地 CLI 控制面**：支持 `Breso list | new | send | tail | focus` 跨终端脚本化编排。
+- **任务内伴随终端（`⌘⇧\` / `Ctrl+Shift+J`）与 Agent 原生 CLI 控制面**：支持 `Breso list | new | send | broadcast | ack | events | wait | tail | focus`、`--json` 与 `Breso --skill` 面向 Agent 的操作指南。
 
 ### 4. 右侧正交信息抽屉（`变更` / `链接` / `文件`）
 - **`变更（Changes）`**：聚合当前会话修改的文件、内置红绿 Unified Diff，以及透明的 **快速 Commit / Push / 分支切换 / Stash / 提 PR** 操作栏（支持逐文件勾选与钩子失败后一键 **发给当前 Agent 修复**）。
@@ -116,7 +123,7 @@ bash scripts/bundle_macos.sh
 - **`文件（Files）` 与内置预览**：懒加载目录树、多语言代码语法高亮、Markdown / JSON 美化预览，以及零配置本地静态服务器一键在浏览器预览 `.html` / `.svg` 产物。
 
 ### 5. 三层确定性 Agent 状态感知与会话级代理热切换
-- **三层状态感知**：融合终端原生协议（`OSC 7501` / `OSC 9;4`）、跨平台自调用环回 Hook（`Breso --emit-hook` 适配 Claude Code 与 Codex，零修改用户 dotfiles）、系统前台进程树检测与去噪输出追踪。
+- **三层状态感知**：融合终端原生协议（`OSC 7501` / `OSC 9;4`，并应答能力探测，使 Pi、Antigravity（agy）与 OpenCode 主动上报原生状态）、跨平台自调用环回 Hook（`Breso --emit-hook` 适配 Claude Code 与 Codex，零修改用户 dotfiles）、系统前台进程树检测与去噪输出追踪。
 - **会话级热切代理路由**：内置异步 Tokio HTTP/CONNECT + SOCKS5 环回代理，支持无需重启会话在 `直连`、`系统代理` 与自定义配置间热切换，附带自定义 `.pem` CA 证书与 AI 端点延迟测速。
 - **一键移交外部终端**：支持无缝转交到 iTerm2、Terminal.app、Ghostty、Windows Terminal、PowerShell、WSL 或自定义模板。
 
@@ -137,7 +144,15 @@ bash scripts/bundle_macos.sh
 | 操作 | macOS | Windows / Linux |
 |---|---|---|
 | 快速切换器（`待处理 > 运行中 > 空闲`） | `⌘P` | `Ctrl+Shift+P` |
+| 切换 Mission Control / 返回上一个总览视图 | `⌘⇧M` | `Ctrl+Shift+M` |
 | 跳转至下一个等待审批的任务 | `⌘⇧A` | `Ctrl+Shift+A` |
+| Mission Control：在卡片间移动焦点 | `↑`/`↓` 或 `j`/`k` | `↑`/`↓` 或 `j`/`k` |
+| Mission Control：预览焦点卡片（Peek） | `Space` | `Space` |
+| Mission Control：进入焦点卡片终端 | `Enter` | `Enter` |
+| Mission Control：多选焦点卡片（用于广播） | `x` 或 `Shift`/`⌘`+点击 | `x` 或 `Shift`/`Ctrl`+点击 |
+| Mission Control：向选中的在线 Agent 广播 | `b` | `b` |
+| Mission Control：将焦点卡片标记已处理 | `d` | `d` |
+| Mission Control：切换分组方式（按状态 / 按项目） | `s` | `s` |
 | 在当前项目新建任务 | `⌘T` | `Ctrl+Shift+T` |
 | 开关当前任务的底部伴随终端 | `⌘⇧\` | `Ctrl+Shift+J` |
 | 在终端回滚历史中搜索 | `⌘F` | `Ctrl+Shift+F` |
@@ -179,7 +194,7 @@ bash scripts/bundle_macos.sh
 
 ## 安全审计与测试验证
 
-- 完整本地威胁模型、环回 Hook 鉴权、零公网端口 IM 机器人 `/pair` 授权与 10 秒零遥测自查步骤见 [SECURITY.md](SECURITY.md)。
+- 完整本地威胁模型、环回 Hook 鉴权、手机扫码一次性配对授权与 10 秒零遥测自查步骤见 [SECURITY.md](SECURITY.md)。
 - 本地验证命令：
 
 ```bash
@@ -199,4 +214,4 @@ cargo test
 
 欢迎提交 Issue 与 PR，贡献前请参阅 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)。
 
-本项目基于 [MIT License](LICENSE) 开源。
+本项目基于 [MIT License](LICENSE) 开源；品牌标识与第三方归属说明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

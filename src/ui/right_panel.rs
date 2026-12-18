@@ -1184,26 +1184,17 @@ impl BresoWorkspace {
             if session_fs.is_empty() {
                 let msg = if is_ssh {
                     self.remote_activity_notice.as_deref().unwrap_or(lang.t(
-                        "Remote SSH · Clean working tree, or connect terminal & click ↻.",
-                        "远程 SSH · 工作区暂无变更，或连接终端后点击 ↻ 刷新。",
+                        "Remote SSH · connect terminal & click ↻",
+                        "远程 SSH · 连接终端后点击 ↻",
                     ))
                 } else if is_git {
                     if !other_files.is_empty() {
-                        lang.t(
-                            "No edits in this session yet (see Other Git Changes below).",
-                            "本次会话尚无新修改（下方有其他未提交变更）。",
-                        )
+                        lang.t("No session edits", "本次会话暂无修改")
                     } else {
-                        lang.t(
-                            "Working tree is clean. Edits in this session appear here.",
-                            "工作区干净。本次会话中的代码修改将显示在这里。",
-                        )
+                        lang.t("Working tree clean", "工作区干净")
                     }
                 } else {
-                    lang.t(
-                        "Not a Git repo · Files modified in this session appear here.",
-                        "非 Git 仓库 · 本次会话中修改的文件将显示在这里。",
-                    )
+                    lang.t("Not a Git repo", "非 Git 仓库")
                 };
                 col = col.child(empty_hint_owned(msg.to_string()));
             } else {
@@ -2090,10 +2081,7 @@ impl BresoWorkspace {
         let mut col = div().flex().flex_col().gap_1p5();
 
         if links.is_empty() {
-            return col.child(empty_hint(lang.t(
-                "No matching URLs captured in this session yet.",
-                "本次会话暂未捕获到匹配的链接。",
-            )));
+            return col.child(empty_hint(lang.t("No links captured", "暂未捕获到链接")));
         }
 
         // 1) Pinned Links (always at top)
@@ -2325,10 +2313,7 @@ impl BresoWorkspace {
                 .p_3()
                 .text_size(px(11.0))
                 .text_color(palette::text_muted())
-                .child(lang.t(
-                    "Open a project or task to browse files.",
-                    "打开项目或任务后即可浏览文件目录。",
-                ));
+                .child(lang.t("No project open", "未打开项目"));
         };
 
         let mut rows: Vec<AnyElement> = Vec::new();
@@ -2356,10 +2341,7 @@ impl BresoWorkspace {
                         .py_1p5()
                         .text_size(px(10.0))
                         .text_color(palette::text_muted())
-                        .child(lang.t(
-                            "Showing first 300 items — use filter above to narrow",
-                            "仅显示前 300 项 — 可使用上方搜索框缩小范围",
-                        )),
+                        .child(lang.t("First 300 items shown", "仅显示前 300 项")),
                 );
             }
         }

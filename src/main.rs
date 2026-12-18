@@ -9,9 +9,10 @@ mod ui;
 
 // Re-export core modules at crate root so all backend modules & unit tests resolve seamlessly
 pub(crate) use core::{
-    artifacts, config_store, env_probe, external_terminal, git_info, git_ops, git_worktree,
-    hook_server, im_bot, ipc_server, iterm_profile, local_preview, models, notifications, platform,
-    proxy_router, pty_protocol, pty_shell, remote_ssh, session_manager, task_store,
+    artifacts, config_store, credential_guard, env_probe, external_terminal, git_info, git_ops,
+    git_worktree, hook_server, ipc_server, iterm_profile, local_preview, models, notifications,
+    platform, proxy_router, pty_protocol, pty_shell, qr_code, remote_control, remote_ssh,
+    session_manager, task_store,
 };
 
 #[cfg(target_os = "macos")]
@@ -92,6 +93,12 @@ fn main() {
     // Fast-path 3: local CLI control plane (`Breso list|new|send|tail|focus`) (<5ms exit, zero GUI init).
     if let Some(code) = ipc_server::maybe_handle_cli_subcommand(&cli_args) {
         std::process::exit(code);
+    }
+
+    // Isolated synthetic fleet showcase: no config/tasks/IPC/Hook/proxy/IM/PTY are created.
+    if cli_args.get(1).map(String::as_str) == Some("--demo") {
+        ui::demo_app::run_demo_app();
+        return;
     }
 
     let _ = log::set_logger(&LOGGER).map(|()| log::set_max_level(log::LevelFilter::Warn));

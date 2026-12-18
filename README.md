@@ -5,8 +5,8 @@
 <h1 align="center">Breso</h1>
 
 <p align="center">
-  <strong>Native GPU desktop workspace for parallel CLI coding agents — zero Electron, zero telemetry.</strong><br/>
-  Run <code>Claude Code</code>, <code>Codex</code>, <code>Gemini CLI</code>, <code>Antigravity (agy)</code>, <code>OpenCode</code>, <code>Aider</code>, custom CLIs, and native shells side by side — built in pure Rust with <strong>GPUI</strong> + <strong>alacritty_terminal</strong>.
+  <strong>The native, zero-telemetry fleet console for parallel CLI coding agents — one live wall, zero Electron.</strong><br/>
+  Run <code>Claude Code</code>, <code>Codex</code>, <code>Gemini CLI</code>, <code>Antigravity (agy)</code>, <code>OpenCode</code>, <code>Pi</code>, <code>GitHub Copilot CLI</code>, <code>Cursor CLI</code>, <code>Qwen Code</code>, <code>Amp</code>, <code>Cline CLI</code>, <code>Kilo Code</code>, custom CLIs, and native shells side by side — built in pure Rust with <strong>GPUI</strong> + <strong>alacritty_terminal</strong>.
 </p>
 
 <p align="center">
@@ -40,10 +40,10 @@ Running 5–10 parallel CLI coding agents across repositories in raw terminal ta
 
 | Capability | Breso | Raw Terminal (`iTerm2` / `WT` / `tmux`) | Electron / WebView Agent IDEs |
 |---|---|---|---|
-| **Runtime & Idle CPU** | Pure Rust + GPUI (`Metal` / `DX11` / `Vulkan`), **0 Hz idle** | Native | Electron / Chromium / WebView |
+| **Runtime & Idle CPU** | Pure Rust + GPUI (`Metal` / `DX11` / `Vulkan`), **event-driven redraws (idle zero redraw)** | Native | Electron / Chromium / WebView |
 | **Multi-Repo Agent Awareness** | Built-in status dots, Mission Control, Attention Queue, `Changes` / `Links` / `Files` drawer | Manual tab titles / tmux scripts | Built-in (heavier footprint) |
 | **Remote SSH Hosts** | Zero-server native SSH projects (`~/.ssh/config`, Keychain/CredMan, optional `tmux`) | Manual SSH tabs | Often installs remote agent daemon |
-| **Mobile Remote Control** | Outbound IM Bots (**Telegram, Feishu/Lark, Discord, Generic Webhook**) — zero public ports, native push & voice | Third-party relay needed | Cloud-account dependent or none |
+| **Mobile Remote Control** | Built-in QR scan PWA + Tailscale / Cloudflare / fixed-port (`frp`/`ngrok`) | Third-party relay needed | Cloud-account dependent or none |
 | **Per-Session Hot Proxy Switch** | Embedded local HTTP/CONNECT + SOCKS5 router (no restart) | Manual env exports + restart | Global or none |
 | **CJK IME & Dotfiles** | Native OS IME, non-invasive shell bootstrap | Native | Often lags or modifies dotfiles |
 | **Telemetry & Cloud Account** | **Strictly zero** | Zero | Often opt-out or account-gated |
@@ -51,6 +51,14 @@ Running 5–10 parallel CLI coding agents across repositories in raw terminal ta
 ---
 
 ## Quick Start
+
+### Instant demo (no agents, config, or network needed)
+
+```bash
+Breso --demo
+```
+
+Launches an isolated synthetic fleet timeline (always marked **DEMO**) with the same official-logo agent sigils, calm card chrome, styled terminal previews, fixed project lanes, and accent action buttons as Mission Control. It never reads or writes your real config, tasks, keychain, or projects.
 
 ### Option 1: Prebuilt Binaries (macOS & Windows)
 
@@ -90,25 +98,24 @@ bash scripts/bundle_macos.sh
 
 ### 1. Native GPU Terminal & Multi-Agent Mission Control
 - **Pure Rust (`GPUI` + `alacritty_terminal`)**: PTY bytes feed straight into `alacritty_terminal` and render via **Metal** (macOS), **DirectX 11** (Windows), or **Vulkan** (Linux) with **0 Hz idle CPU** when output is quiet.
-- **Mission Control & Waiting Inbox**: Switch between focused terminal mode, a visual grid of all active tasks, and a dedicated **Waiting Inbox** (`⌘⇧A` / `Ctrl+Shift+A`) so no blocked agent approval goes unnoticed.
-- **Strict Per-Folder Session Resume**: Automatically matches folder-scoped conversation history for `Claude Code`, `Codex`, `Gemini CLI`, `Antigravity (agy)`, and `OpenCode` — never bleeding sessions across repositories.
+- **Mission Control live wall & Waiting Inbox**: Default **project-grouped fleet grid** with fixed project order and creation order inside each project, so status changes update cards in place and never move them. `s` or the header tabs switch to the optional **status lanes** (Needs You / Working / Ready / Sleeping); the **Waiting** filter and Waiting Inbox switch to a one-column priority queue (approval before finished turns, oldest waiting first). Four compact stat tiles summarize the fleet; **Needs You** and **Working** are also one-click filters. Agent identity is terminal-native and quiet: each agent gets an **agent sigil** (its monochrome official brand mark, tinted with the agent accent, in a hairline square; custom/unsupported agents fall back to a geometric glyph), a 2px desaturated accent stripe and a monospace agent tag — no mascots, no flashing halos, no color-filled lane boxes. State is carried by a static monospace status token (small square dot + label) and hairline borders, with amber reserved for Needs You. Cards have fixed title / preview heights, resize to the visible stage (sidebar / right drawer), show a bounded terminal preview with the newest line marked `▸`, and display runtime labels (`working`, `waiting`, `ready`) with output age. Mission Control has no continuous animation; only the focused terminal pulses on new output. Explicit Attention semantics (viewing never clears Attention — respond in the terminal, press `d` / ✓ Done to dismiss, or run `Breso ack`), keyboard focus + **Peek** overlay (`↑/↓` or `j/k`, `Space`, `Enter`), multi-select + **Broadcast** (`x` or Shift-click to select, `b` to send one line to all selected live agents), and a dedicated **Waiting Inbox** (`⌘⇧A` / `Ctrl+Shift+A`) so no blocked agent approval goes unnoticed.
+- **Strict Per-Folder Session Resume**: Exact folder-scoped conversation matching for `Claude Code`, `Codex`, `Gemini CLI`, `Antigravity (agy)`, `OpenCode`, `Pi`, `GitHub Copilot CLI`, `Cursor CLI`, `Qwen Code`, `Cline CLI`, and `Kilo Code`; workspace-scoped `--continue` fallback for `Kilo Code` when local lookup is unavailable — never bleeding sessions across repositories.
 - **Power-User Terminal Ergonomics**: Native CJK IME positioning, automatic **Match iTerm2** on macOS, 4 desktop UI skins (`Carbon`, `Warm Obsidian`, `Vibrant Studio`, `Swiss Paper`) + 8 terminal themes, scrollback search (`⌘F`), `⌘+Click` / `Ctrl+Click` opening for wrapped URLs and local files (including spaces & CJK paths), `Shift+Enter` soft newlines, SGR mouse reporting, and live **English / 简体中文** UI switching.
 
-### 2. Zero-Port Mobile Remote Control via Native IM Bots
+### 2. Zero-Server Mobile Remote Control
 <a id="mobile-remote-control"></a>
-- **4 Outbound Channels — Zero Public Ports, Zero Tunnels, Zero Servers**: Control running desktop agents from **Telegram**, **Feishu / Lark (Outbound Long-Connection WS)**, **Discord**, or **Generic Webhook** (WeCom / DingTalk / Feishu / custom JSON) (`Settings → Mobile Remote`). Every connection is initiated strictly outbound from your desktop — no public IP, no port forwarding, no flaky tunnel links.
-- **Native Lock-Screen Alerts & Interactive Approvals**: When any agent pauses for approval (`Attention`), Breso extracts a clean `alacritty_terminal` rendered screen frame (zero raw TUI spinner noise) and pushes it to your phone — with native inline buttons on Telegram/Discord and native **Feishu Interactive Cards**.
-- **Full Mobile Command Set + Voice Input**: Pair securely in 10 seconds with a one-time 6-digit `/pair <CODE>`, then chat or dictate via your IM app's native voice input:
-  - `/list` & `/use <idx>` — inspect all desktop/SSH tasks and switch active session
-  - `/projects` & `/new <project> [agent] [prompt]` — launch a brand-new coding task remotely
-  - `/tail [n]` & `/diff` — read clean rendered output or workspace Git changes & diff summary
-  - `/yes` `/no` `/enter` `/esc` `/stop` — 1-tap approvals & interrupts, plus optional macOS `caffeinate -i` sleep prevention while bots are active.
-  - See the full step-by-step setup guide in **[docs/IM_REMOTE_SETUP.md](docs/IM_REMOTE_SETUP.md)** (also built directly into `Settings → Mobile Remote`).
+- **1-Click Scan-and-Go**: Click the topbar smartphone icon to start an embedded pure-Rust HTTP + RFC 6455 WebSocket mobile PWA and scan the QR code from your phone over 4G/5G — no mobile app install, no third-party relay server, one-time pairing tickets hashed with SHA-256 into `HttpOnly` cookies.
+- **Verified Public Reachability**: Uses OS built-in `ssh → localhost.run` by default with automatic `cloudflared --protocol http2` fallback, verifying `<public_url>/api/health` before displaying a live QR code and popping instant desktop alerts if a tunnel disconnects.
+- **Power-User Stable Channels (`Settings → Mobile Remote`)**:
+  - **Auto (Zero-Config)**: Ready out of the box, zero accounts.
+  - **Tailscale**: Zero-server 24/7 private HTTPS via `tailscale serve` (auto-probed in Settings).
+  - **Cloudflare Fixed Domain**: Free 24/7 custom domain using your own Cloudflare Zero Trust Tunnel Token (passed strictly via `TUNNEL_TOKEN` env var, never in argv).
+  - **Custom Fixed Port**: Binds `127.0.0.1:<port>` (default `41900`) for **frp**, **ngrok**, **Caddy**, **Nginx**, or any reverse proxy.
 
 ### 3. Zero-Server Remote SSH & Optional Git Worktree
 - **First-Class SSH Projects**: Connect to Linux dev boxes, GPU servers, or jump hosts alongside local folders using local OpenSSH & `~/.ssh/config` — zero remote server binary uploaded. Supports `.pem` identity files, OS **Keychain / Windows Credential Manager** password storage via `SSH_ASKPASS`, remote CLI agent auto-detection, `ControlMaster` multiplexing, optional `tmux`, reverse proxy (`-R`) hot-switching, and on-demand remote Git Diff & file preview.
 - **Optional Git Worktree Isolation**: Isolate parallel local Git tasks into dedicated branches & directories (`~/.config/breso/worktrees/`) with per-task and global default toggles.
-- **Per-Task Companion Shell (`⌘⇧\` / `Ctrl+Shift+J`)** & **Local CLI Control Plane** (`Breso list | new | send | tail | focus` over authenticated loopback IPC).
+- **Per-Task Companion Shell (`⌘⇧\` / `Ctrl+Shift+J`)** & **Agent-native CLI Control Plane** (`Breso list | new | send | broadcast | ack | events | wait | tail | focus`, `--json`, and `Breso --skill` for an agent-facing guide over authenticated loopback IPC).
 
 ### 4. Orthogonal Right Drawer (`Changes` / `Links` / `Files`)
 - **`Changes`**: Session-scoped file changes across Git repos and non-Git folders, Red/Green Unified Diff, and a transparent **Quick Commit / Push / Branch / Stash / PR** bar with per-file checkboxes and 1-click **Fix in Agent →** on hook failure.
@@ -116,7 +123,7 @@ bash scripts/bundle_macos.sh
 - **`Files` & Built-in Previews**: Lazy directory tree, syntax-highlighted code viewer, formatted Markdown & JSON pretty preview, and a zero-config local loopback static server for 1-click browser previews of `.html` / `.svg` outputs.
 
 ### 5. Deterministic 3-Layer Status & Hot-Switchable Proxy Router
-- **3-Layer Agent Status**: Combines terminal protocols (`OSC 7501` / `OSC 9;4`), cross-platform self-invoked loopback hooks (`Breso --emit-hook` for Claude Code & Codex — zero dotfiles modified), OS foreground process inspection, and noise-filtered output tracking.
+- **3-Layer Agent Status**: Combines terminal protocols (`OSC 7501` / `OSC 9;4`, including answering feature-detection queries so Pi, Antigravity (agy) and OpenCode emit native status), cross-platform self-invoked loopback hooks (`Breso --emit-hook` for Claude Code & Codex — zero dotfiles modified), OS foreground process inspection, and noise-filtered output tracking.
 - **Per-Session Hot Proxy Router**: Embedded async Tokio HTTP/CONNECT + SOCKS5 loopback router supporting zero-restart hot switching across `Direct`, `OS System Proxy` (`scutil --proxy` / WinHTTP), and custom profiles with `.pem` CA certs and AI endpoint latency probes.
 - **External Terminal Handoff**: 1-click handoff to iTerm2, Terminal.app, Ghostty, Windows Terminal, PowerShell, WSL, or a custom command template.
 
@@ -137,7 +144,15 @@ bash scripts/bundle_macos.sh
 | Action | macOS | Windows / Linux |
 |---|---|---|
 | Quick Switcher (`attention > running > idle`) | `⌘P` | `Ctrl+Shift+P` |
+| Toggle Mission Control / return to previous fleet view | `⌘⇧M` | `Ctrl+Shift+M` |
 | Jump to next task waiting for attention | `⌘⇧A` | `Ctrl+Shift+A` |
+| Mission Control: move focus between cards | `↑`/`↓` or `j`/`k` | `↑`/`↓` or `j`/`k` |
+| Mission Control: Peek at focused card | `Space` | `Space` |
+| Mission Control: open focused card in terminal | `Enter` | `Enter` |
+| Mission Control: select focused card for Broadcast | `x` or `Shift`/`⌘`-click | `x` or `Shift`/`Ctrl`-click |
+| Mission Control: Broadcast to selected live agents | `b` | `b` |
+| Mission Control: dismiss focused card's Attention | `d` | `d` |
+| Mission Control: toggle grouping (by status / by project) | `s` | `s` |
 | New task in active project | `⌘T` | `Ctrl+Shift+T` |
 | Toggle per-task Companion Shell | `⌘⇧\` | `Ctrl+Shift+J` |
 | Find in active terminal scrollback | `⌘F` | `Ctrl+Shift+F` |
@@ -200,7 +215,9 @@ src/
 │   ├── pty_protocol.rs        # OSC 0/2/7/7501/9;4 parsers, BEL state machine & activity filter
 │   ├── pty_shell.rs           # Zsh/Fish/PowerShell/cmd/WSL2 & SSH bootstrap + folder session resume
 │   ├── remote_ssh.rs          # ~/.ssh/config parser, ControlMaster, SSH_ASKPASS & remote Git/Files
-│   ├── im_bot.rs              # Outbound zero-port IM bots (Telegram/Feishu/Discord/Generic Webhook)
+│   ├── qr_code.rs             # Pure-Rust ISO/IEC 18004 QR encoder for mobile pairing
+│   ├── remote_control.rs      # Pure-Rust HTTP/WS mobile PWA server + public tunnels & pairing
+│   ├── remote_pwa.html        # Embedded mobile-first PWA remote console
 │   ├── git_ops.rs             # Transparent Git status, stage, commit, push, stash, branch & gh PR
 │   ├── git_worktree.rs        # Isolated local Git worktree lifecycle
 │   ├── git_info.rs            # Subprocess-free .git/HEAD branch reader
@@ -213,11 +230,11 @@ src/
     ├── terminal_view.rs       # Event-driven GPU terminal canvas, IME, search, mouse & path clicking
     ├── text_input.rs          # Native GPUI TextInput with OS shortcuts & IME cursor anchoring
     ├── sidebar.rs             # High-density project/task tree, pinning, groups, folding & drag-drop
-    ├── mission_control.rs     # Visual multi-agent Mission Control grid & Waiting Inbox
+    ├── mission_control.rs     # Grouped Mission Control lanes, agent reactors & Waiting Inbox
     ├── topbar.rs              # Breadcrumb, Attention Queue, hot Proxy, Mobile status & tool capsule
     ├── right_panel.rs         # Orthogonal Changes / Links / Files drawer & Git action bar
     ├── code_highlight.rs      # Syntax highlighter, Markdown block parser & JSON pretty formatter
-    └── modals.rs              # New Task, Quick Switcher, SSH Host, IM Remote Quick Panel, Settings & Diff
+    └── modals.rs              # New Task, Quick Switcher, SSH Host, Remote Control, Settings & Diff
 ```
 
 </details>
@@ -226,7 +243,7 @@ src/
 
 ## Security & Zero-Telemetry Audit
 
-See [SECURITY.md](SECURITY.md) for Breso's local-only threat model, `Breso --emit-hook` loopback authentication, opt-in zero-port IM Bot `/pair` authorization, and how to audit zero telemetry yourself in 10 seconds.
+See [SECURITY.md](SECURITY.md) for Breso's local-only threat model, `Breso --emit-hook` loopback authentication, opt-in mobile QR pairing authorization, and how to audit zero telemetry yourself in 10 seconds.
 
 ## Verification & Testing
 
@@ -247,4 +264,4 @@ cargo test
 
 Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) before opening a PR.
 
-Licensed under the [MIT License](LICENSE).
+Licensed under the [MIT License](LICENSE). Brand marks and third-party attributions are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

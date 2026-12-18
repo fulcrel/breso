@@ -347,134 +347,88 @@ impl AppSkin {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum ImBotKind {
+pub enum RemoteAccessMode {
     #[default]
-    Telegram,
-    Feishu,
-    Discord,
-    Webhook,
+    FullControl,
+    ReadOnly,
 }
 
-impl ImBotKind {
-    pub const ALL: [Self; 4] = [Self::Telegram, Self::Feishu, Self::Discord, Self::Webhook];
-
-    pub fn label(self, is_zh: bool) -> &'static str {
-        match (self, is_zh) {
-            (Self::Telegram, _) => "Telegram",
-            (Self::Feishu, false) => "Feishu / Lark",
-            (Self::Feishu, true) => "飞书 / Lark",
-            (Self::Discord, _) => "Discord",
-            (Self::Webhook, false) => "Webhook",
-            (Self::Webhook, true) => "通用 Webhook",
-        }
-    }
-
-    pub const fn primary_is_secret(self) -> bool {
-        matches!(self, Self::Telegram | Self::Discord | Self::Webhook)
-    }
-
-    pub const fn secondary_is_secret(self) -> bool {
-        matches!(self, Self::Feishu)
-    }
-
-    pub const fn keychain_account(self) -> &'static str {
-        match self {
-            Self::Telegram => "im-bot:telegram",
-            Self::Feishu => "im-bot:feishu",
-            Self::Discord => "im-bot:discord",
-            Self::Webhook => "im-bot:webhook",
-        }
-    }
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteTransportKind {
+    /// Zero-config public HTTPS tunnel (`localhost.run` via OS SSH, fallback `cloudflared`)
+    #[default]
+    CloudflareTunnel,
+    /// WireGuard E2EE HTTPS via local Tailscale (`tailscale serve` or 100.x IP)
+    Tailscale,
+    /// Persistent 24/7 fixed-domain Cloudflare Named Tunnel (user's own Tunnel Token)
+    CloudflareNamed,
+    /// Legacy same-Wi-Fi LAN value (kept for config backwards compatibility; treated as Auto)
+    LanDirect,
+    /// Fixed local port + user-supplied public URL (frp / ngrok / Caddy / Nginx / reverse proxy)
+    CustomUrl,
 }
 
-/// Configuration for a single outbound IM Bot or Webhook notification channel.
-/// Stored strictly in owner-only `0600` `config.json`; tokens are NEVER logged or passed in argv.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ImBotChannelConfig {
-    #[serde(default)]
-    pub enabled: bool,
-    /// Primary credential:
-    /// - Telegram / Discord: Bot Token
-    /// - Feishu / Lark: App ID (`cli_...`)
-    /// - Webhook: Target URL (`https://qyapi.weixin.qq.com/...` or custom URL)
-    #[serde(default)]
-    pub primary_secret: String,
-    /// Secondary credential (when required by the platform):
-    /// - Feishu / Lark: App Secret
-    /// - Telegram: Optional HTTP proxy URL (e.g. `http://127.0.0.1:7897`)
-    #[serde(default)]
-    pub secondary_secret: String,
-    /// Use international endpoint (e.g. `open.larksuite.com` instead of `open.feishu.cn`)
-    #[serde(default)]
-    pub international: bool,
-    /// Authorized user/chat IDs bound via 1-time `/pair <CODE>` from Breso Desktop
-    #[serde(default)]
-    pub allowed_ids: Vec<String>,
-    /// Last active chat/channel/webhook reply target for proactive Attention push alerts
-    #[serde(default)]
-    pub push_target: Option<String>,
-    /// Push proactive notification when a background agent waits for approval / finishes a turn
-    #[serde(default = "default_true")]
-    pub push_on_attention: bool,
-    /// When true, the sensitive credential for this channel is stored in the OS native vault
-    /// (macOS Keychain / Windows Credential Manager / Linux libsecret) instead of plaintext `config.json`.
-    #[serde(default)]
-    pub secret_in_keychain: bool,
-}
+pub const DEFAULT_REMOTE_FIXED_PORT: u16 = 41900;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ImBotsConfig {
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PairedMobileDevice {
+    pub id: String,
+    pub name: String,
+    /// Hex-encoded SHA-256 hash of the 256-bit device bearer token (plaintext is NEVER stored)
+    pub token_hash: String,
     #[serde(default)]
-    pub telegram: ImBotChannelConfig,
+    pub access_mode: RemoteAccessMode,
+    pub created_at: u64,
     #[serde(default)]
-    pub feishu: ImBotChannelConfig,
+    pub last_seen_at: u64,
     #[serde(default)]
-    pub discord: ImBotChannelConfig,
-    #[serde(default)]
-    pub webhook: ImBotChannelConfig,
-}
-
-impl ImBotsConfig {
-    pub fn get(&self, kind: ImBotKind) -> &ImBotChannelConfig {
-        match kind {
-            ImBotKind::Telegram => &self.telegram,
-            ImBotKind::Feishu => &self.feishu,
-            ImBotKind::Discord => &self.discord,
-            ImBotKind::Webhook => &self.webhook,
-        }
-    }
-
-    pub fn get_mut(&mut self, kind: ImBotKind) -> &mut ImBotChannelConfig {
-        match kind {
-            ImBotKind::Telegram => &mut self.telegram,
-            ImBotKind::Feishu => &mut self.feishu,
-            ImBotKind::Discord => &mut self.discord,
-            ImBotKind::Webhook => &mut self.webhook,
-        }
-    }
-
-    pub fn any_enabled(&self) -> bool {
-        ImBotKind::ALL.iter().any(|&k| self.get(k).enabled)
-    }
+    pub last_ip: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteControlConfig {
-    /// Keep macOS awake (`caffeinate -i`) while at least one IM Bot channel is enabled
+    #[serde(default)]
+    pub preferred_transport: RemoteTransportKind,
+    #[serde(default)]
+    pub custom_public_url: Option<String>,
+    /// Fixed loopback port (`127.0.0.1:<port>`) used by `CustomUrl` and `CloudflareNamed`
+    /// so frp / ngrok / Caddy / Nginx / Cloudflare Zero Trust can target a stable local upstream.
+    #[serde(default)]
+    pub custom_local_port: Option<u16>,
+    /// Cloudflare Zero Trust Named Tunnel token (stored in owner-only private config.json;
+    /// passed strictly via `TUNNEL_TOKEN` environment variable, NEVER in argv or logs).
+    #[serde(default)]
+    pub cloudflare_tunnel_token: Option<String>,
+    #[serde(default)]
+    pub default_access_mode: RemoteAccessMode,
     #[serde(default = "default_true")]
     pub prevent_sleep_while_active: bool,
-    /// Outbound IM Bot & Webhook remote channels (Telegram, Feishu/Lark, Discord, Generic Webhook)
     #[serde(default)]
-    pub im_bots: ImBotsConfig,
+    pub paired_devices: Vec<PairedMobileDevice>,
+}
+
+impl RemoteControlConfig {
+    /// Returns the effective fixed loopback port for `CustomUrl` / `CloudflareNamed` (default `41900`).
+    pub fn effective_fixed_local_port(&self) -> u16 {
+        self.custom_local_port
+            .filter(|&p| p >= 1024)
+            .unwrap_or(DEFAULT_REMOTE_FIXED_PORT)
+    }
 }
 
 impl Default for RemoteControlConfig {
     fn default() -> Self {
         Self {
+            preferred_transport: RemoteTransportKind::CloudflareTunnel,
+            custom_public_url: None,
+            custom_local_port: None,
+            cloudflare_tunnel_token: None,
+            default_access_mode: RemoteAccessMode::FullControl,
             prevent_sleep_while_active: true,
-            im_bots: ImBotsConfig::default(),
+            paired_devices: Vec::new(),
         }
     }
 }
@@ -589,6 +543,18 @@ pub fn default_agent_presets() -> Vec<AgentPreset> {
     } else {
         "curl -fsSL https://opencode.ai/v2/install | bash"
     };
+    let pi_install = if cfg!(target_os = "windows") {
+        "powershell -c \"irm https://pi.dev/install.ps1 | iex\""
+    } else {
+        "curl -fsSL https://pi.dev/install.sh | sh"
+    };
+    let amp_install = if cfg!(target_os = "windows") {
+        "powershell -c \"irm https://ampcode.com/install.ps1 | iex\""
+    } else {
+        "curl -fsSL https://ampcode.com/install.sh | bash"
+    };
+    let cursor_install = (!cfg!(target_os = "windows"))
+        .then(|| "curl -fsSL https://cursor.com/install | bash".to_string());
 
     vec![
         AgentPreset {
@@ -654,6 +620,7 @@ pub fn default_agent_presets() -> Vec<AgentPreset> {
             pick_args: Vec::new(),
             badge: Some("agy".to_string()),
             accent_color: Some("#60a5fa".to_string()),
+            // Antigravity emits OSC 7501 working/blocked/done/error once Breso answers its query.
             hook_kind: AgentHookKind::OscOnly,
             hidden: false,
             popularity_rank: 4,
@@ -672,6 +639,7 @@ pub fn default_agent_presets() -> Vec<AgentPreset> {
             pick_args: Vec::new(),
             badge: Some("opencode".to_string()),
             accent_color: Some("#a78bfa".to_string()),
+            // OpenCode reports OSC 7501 working/blocked and idle/done after the capability reply.
             hook_kind: AgentHookKind::OscOnly,
             hidden: false,
             popularity_rank: 5,
@@ -682,19 +650,140 @@ pub fn default_agent_presets() -> Vec<AgentPreset> {
             builtin: true,
         },
         AgentPreset {
-            id: "aider".to_string(),
-            name: "Aider".to_string(),
-            command: "aider".to_string(),
+            id: "pi".to_string(),
+            name: "Pi".to_string(),
+            command: "pi".to_string(),
             args: Vec::new(),
-            resume_args: Vec::new(),
-            pick_args: Vec::new(),
-            badge: Some("aider".to_string()),
-            accent_color: Some("#f472b6".to_string()),
-            hook_kind: AgentHookKind::None,
+            resume_args: vec!["--continue".to_string()],
+            pick_args: vec!["--resume".to_string()],
+            badge: Some("pi".to_string()),
+            accent_color: Some("#f09082".to_string()),
+            // Pi reports OSC 7501 working/blocked/done/error/idle once Breso answers its query.
+            hook_kind: AgentHookKind::OscOnly,
             hidden: false,
             popularity_rank: 6,
-            install_command: Some("uv tool install aider-chat".to_string()),
-            docs_url: Some("https://aider.chat".to_string()),
+            install_command: Some(pi_install.to_string()),
+            docs_url: Some("https://pi.dev".to_string()),
+            default_proxy_mode: None,
+            custom_env: HashMap::new(),
+            builtin: true,
+        },
+        AgentPreset {
+            id: "copilot".to_string(),
+            name: "GitHub Copilot CLI".to_string(),
+            command: "copilot".to_string(),
+            args: Vec::new(),
+            // `--continue` can fall back to the globally most recent session; exact folder
+            // sessions are resolved from session-state and launched with `--resume=<id>`.
+            resume_args: Vec::new(),
+            pick_args: vec!["--resume".to_string()],
+            badge: Some("copilot".to_string()),
+            accent_color: Some("#818cf8".to_string()),
+            hook_kind: AgentHookKind::None,
+            hidden: false,
+            popularity_rank: 7,
+            install_command: Some("npm install -g @github/copilot".to_string()),
+            docs_url: Some("https://github.com/github/copilot-cli".to_string()),
+            default_proxy_mode: None,
+            custom_env: HashMap::new(),
+            builtin: true,
+        },
+        AgentPreset {
+            id: "cursor".to_string(),
+            name: "Cursor CLI".to_string(),
+            command: "cursor-agent".to_string(),
+            args: Vec::new(),
+            // Local chats are resolved exactly per folder via `--resume <chatId>`; `--resume -1`
+            // resumes the latest local chat for the cwd when the exact lookup is unavailable.
+            resume_args: vec!["--resume".to_string(), "-1".to_string()],
+            pick_args: vec!["--resume".to_string()],
+            badge: Some("cursor".to_string()),
+            accent_color: Some("#94a3b8".to_string()),
+            hook_kind: AgentHookKind::None,
+            hidden: false,
+            popularity_rank: 8,
+            install_command: cursor_install,
+            docs_url: Some("https://cursor.com/cli".to_string()),
+            default_proxy_mode: None,
+            custom_env: HashMap::new(),
+            builtin: true,
+        },
+        AgentPreset {
+            id: "qwen".to_string(),
+            name: "Qwen Code".to_string(),
+            command: "qwen".to_string(),
+            args: Vec::new(),
+            // Exact folder sessions are resolved from JSONL headers (`--resume <id>`).
+            resume_args: vec!["--continue".to_string()],
+            pick_args: vec!["--resume".to_string()],
+            badge: Some("qwen".to_string()),
+            accent_color: Some("#6d6afc".to_string()),
+            hook_kind: AgentHookKind::None,
+            hidden: false,
+            popularity_rank: 9,
+            install_command: Some("npm install -g @qwen-code/qwen-code".to_string()),
+            docs_url: Some("https://github.com/QwenLM/qwen-code".to_string()),
+            default_proxy_mode: None,
+            custom_env: HashMap::new(),
+            builtin: true,
+        },
+        AgentPreset {
+            id: "amp".to_string(),
+            name: "Amp".to_string(),
+            command: "amp".to_string(),
+            args: Vec::new(),
+            // Verified from installed `amp` help: `amp threads continue` opens the interactive
+            // thread picker. `amp last` errors when this checkout has no previous thread, so
+            // Breso does not force it for automatic resume and never cross-resumes folders.
+            resume_args: Vec::new(),
+            pick_args: vec!["threads".to_string(), "continue".to_string()],
+            badge: Some("amp".to_string()),
+            accent_color: Some("#ff6b35".to_string()),
+            hook_kind: AgentHookKind::None,
+            hidden: false,
+            popularity_rank: 10,
+            install_command: Some(amp_install.to_string()),
+            docs_url: Some("https://ampcode.com/docs".to_string()),
+            default_proxy_mode: None,
+            custom_env: HashMap::new(),
+            builtin: true,
+        },
+        AgentPreset {
+            id: "cline".to_string(),
+            name: "Cline CLI".to_string(),
+            command: "cline".to_string(),
+            args: Vec::new(),
+            // Cline has no `--continue`; exact folder sessions are resolved via SQLite and
+            // launched with `--id <session-id>` (empty preset args -> fresh when none matches).
+            resume_args: Vec::new(),
+            pick_args: Vec::new(),
+            badge: Some("cline".to_string()),
+            accent_color: Some("#14b8a6".to_string()),
+            hook_kind: AgentHookKind::None,
+            hidden: false,
+            popularity_rank: 11,
+            install_command: Some("npm install -g cline".to_string()),
+            docs_url: Some("https://docs.cline.bot/cli/cli-reference".to_string()),
+            default_proxy_mode: None,
+            custom_env: HashMap::new(),
+            builtin: true,
+        },
+        AgentPreset {
+            id: "kilo".to_string(),
+            name: "Kilo Code".to_string(),
+            command: "kilo".to_string(),
+            args: Vec::new(),
+            // Exact folder sessions are resolved from `kilo.db` (`--session <id>`); `--continue`
+            // is the remote/fallback path documented to resume the current workspace session.
+            resume_args: vec!["--continue".to_string()],
+            pick_args: Vec::new(),
+            badge: Some("kilo".to_string()),
+            accent_color: Some("#eab308".to_string()),
+            hook_kind: AgentHookKind::None,
+            hidden: false,
+            popularity_rank: 12,
+            install_command: Some("npm install -g @kilocode/cli".to_string()),
+            docs_url: Some("https://kilo.ai/docs/code-with-ai/platforms/cli".to_string()),
             default_proxy_mode: None,
             custom_env: HashMap::new(),
             builtin: true,
@@ -822,6 +911,26 @@ pub enum SessionStatus {
     Attention,
     Stopped,
     Exited,
+}
+
+/// Why a session entered `SessionStatus::Attention` (runtime only, never persisted).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionKind {
+    /// Agent is blocked on a confirmation or question (deterministic Attention signal).
+    Approval,
+    /// Agent finished a turn and is waiting for the next instruction (done signal).
+    TurnFinished,
+    /// Heuristic detection without a deterministic hook (BEL / silence decay).
+    Heuristic,
+}
+
+/// Short-lived runtime metrics for the fleet UI; never serialized into tasks.json or SessionInfo.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionDigest {
+    pub last_output_at_ms: Option<u64>,
+    pub status_since_ms: u64,
+    pub attention_kind: Option<AttentionKind>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

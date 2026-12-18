@@ -83,11 +83,42 @@ pub struct IpcFocusRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IpcEventsRequest {
+    #[serde(default)]
+    pub since: u64,
+    #[serde(default = "default_events_limit")]
+    pub limit: usize,
+    #[serde(default)]
+    pub session: Option<String>,
+}
+
+fn default_events_limit() -> usize {
+    50
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IpcAckRequest {
+    pub target: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IpcBroadcastRequest {
+    #[serde(default)]
+    pub targets: Vec<String>,
+    pub text: String,
+    #[serde(default)]
+    pub no_enter: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum IpcCommand {
     List,
     New(IpcNewRequest),
     Send(IpcSendRequest),
+    Broadcast(IpcBroadcastRequest),
+    Ack(IpcAckRequest),
+    Events(IpcEventsRequest),
     Tail(IpcTailRequest),
     Focus(IpcFocusRequest),
 }
@@ -431,14 +462,70 @@ pub fn maybe_handle_cli_subcommand(args: &[String]) -> Option<i32> {
         "list" | "ls" => Some(run_cli_list(&args[2..])),
         "new" => Some(run_cli_new(&args[2..])),
         "send" => Some(run_cli_send(&args[2..])),
+        "broadcast" | "bcast" => Some(run_cli_broadcast(&args[2..])),
+        "ack" | "dismiss" => Some(run_cli_ack(&args[2..])),
+        "events" | "ev" => Some(run_cli_events(&args[2..])),
+        "wait" => Some(run_cli_wait(&args[2..])),
         "tail" => Some(run_cli_tail(&args[2..])),
         "focus" => Some(run_cli_focus(&args[2..])),
         "--help" | "-h" | "help" => {
             print_cli_help();
             Some(0)
         }
+        "--skill" | "skill" => {
+            print_cli_skill();
+            Some(0)
+        }
         _ => None,
     }
+}
+
+/// Concise agent-facing guide (`Breso --skill`): lets any CLI coding agent operate Breso's
+/// control plane without external docs. Pure static text — no IPC/server needed.
+fn print_cli_skill() {
+    println!(
+        "# Breso control plane for agents\n\
+         \n\
+         Breso runs real CLI coding agents in PTYs inside isolated Git worktrees.\n\
+         You can inspect and drive the running desktop app from any shell with `Breso`.\n\
+         \n\
+         ## Commands\n\
+         - `Breso list --json` — JSON `{{projects, sessions}}`; each session has\n\
+           `id, project_id, project_name, title, agent_id, status, cwd, is_live,\n\
+           is_active, is_ssh, worktree_branch`. `status` is one of\n\
+           `starting | running | idle | attention | stopped | exited`.\n\
+         - `Breso new --project <name|id|path> [--agent <id>] [--title <text>] [--worktree] [--prompt <text>] [--json]`\n\
+           — create a task (use `--worktree` to isolate parallel work); prints the new `session_id`.\n\
+         - `Breso send <session-id|title> <text> [--no-enter]` — type into a session.\n\
+         - `Breso broadcast --targets <id,id,...> <text> [--no-enter] [--json]` — send one message to multiple sessions.\n\
+         - `Breso ack <session-id|title>` — explicitly acknowledge/dismiss an Attention (waiting) session\n\
+           without sending input to the agent.\n\
+         - `Breso events [--since <seq>] [--limit N] [--session <id|title>] [--json]` — recent status\n\
+           transitions (sequence + timestamp + status + attention_kind). Use `latest_seq` to poll incrementally.\n\
+         - `Breso wait <session-id|title> [--until <states>] [--timeout <secs>] [--json]` — block until the\n\
+           session enters a status in `--until` (default `attention,stopped,exited`; timeout 60s; exit 0\n\
+           matched, 1 error, 2 timeout/usage). Aliases: done/finished -> attention, working -> running.\n\
+         - `Breso tail <session-id|title> [--lines N] [--json]` — read recent plain-text output (default 40 lines).\n\
+         - `Breso focus <session-id|title>` — bring Breso to front and focus the session.\n\
+         - `Breso --demo` — launch an isolated synthetic fleet showcase (no real terminals/config writes).\n\
+         \n\
+         ## Deterministic status protocol (OSC 7501)\n\
+         Any CLI agent or wrapper can report lifecycle state to Breso via terminal escape sequences\n\
+         (BEL or ST terminated):\n\
+         `ESC ] 7501 ; state=working`   (aliases: running, busy)\n\
+         `ESC ] 7501 ; state=attention` (aliases: blocked, permission, question, error)\n\
+         `ESC ] 7501 ; state=done`      (aliases: complete, completed, stop)\n\
+         `ESC ] 7501 ; state=idle`      (aliases: clear)\n\
+         OSC 9;4 progress sequences (1/3 working, 2/4 attention, 0 done) are also accepted.\n\
+         Breso hooks (`Breso --emit-hook`) use the same state names.\n\
+         \n\
+         ## Practical loop\n\
+         1. `Breso list --json` to see running tasks and worktree branches.\n\
+         2. `Breso tail <id>` to read output; `Breso send <id> \"...\"` to steer an agent.\n\
+         3. `Breso wait <id> --until attention` (or `Breso events --since <seq> --json`) to know when an\n\
+            agent needs input instead of busy-polling.\n\
+         4. Prefer creating new work with `--worktree` so parallel agents never fight over one checkout.\n"
+    );
 }
 
 fn print_cli_help() {
@@ -448,7 +535,7 @@ fn print_cli_help() {
          USAGE:\n\
            Breso                                      Launch Breso desktop app\n\
            Breso list [--json]                        List projects & sessions in running Breso\n\
-           Breso new --project <name|id|path> [opts]  Create a new agent task\n\
+           Breso new --project <name|id|path> [opts]  Create a new agent task (supports --json)\n\
              --agent <id>                             Agent preset id (e.g. claude, codex, agy, shell)\n\
              --title <text>                           Optional task title\n\
              --worktree                               Isolate task in a dedicated Git worktree\n\
@@ -456,7 +543,13 @@ fn print_cli_help() {
            Breso send <session-id|title> <text>       Send input to a running session\n\
              --no-enter                               Do not append Enter/CR\n\
            Breso tail <session-id|title> [--lines N]  Read recent terminal output (default 40)\n\
-           Breso focus <session-id|title>             Focus Breso window and switch to session\n"
+           Breso focus <session-id|title>             Focus Breso window and switch to session\n\
+           Breso broadcast --targets <id,id> <text>   Send one message to multiple sessions (--json)\n\
+           Breso ack <session-id|title>               Acknowledge/dismiss a waiting session\n\
+           Breso events [--since N] [--json]          Show recent session status transitions\n\
+           Breso wait <id> [--until <states>]         Wait for a session to reach a status (default 60s)\n\
+           Breso --skill                              Print the agent-facing control-plane guide\n\
+           Breso --demo                               Launch isolated synthetic fleet demo\n"
     );
 }
 
@@ -610,10 +703,13 @@ fn run_cli_new(rest: &[String]) -> i32 {
 
 fn run_cli_send(rest: &[String]) -> i32 {
     let mut no_enter = false;
+    let mut json_mode = false;
     let mut pos = Vec::new();
     for a in rest {
         if a == "--no-enter" {
             no_enter = true;
+        } else if a == "--json" {
+            json_mode = true;
         } else {
             pos.push(a.clone());
         }
@@ -629,7 +725,16 @@ fn run_cli_send(rest: &[String]) -> i32 {
         text,
         no_enter,
     })) {
-        Ok(resp) if resp.ok => 0,
+        Ok(resp) if resp.ok => {
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&resp.data.unwrap_or(serde_json::Value::Null))
+                        .unwrap_or_default()
+                );
+            }
+            0
+        }
         Ok(resp) => {
             eprintln!("breso send error: {}", resp.error.unwrap_or_default());
             1
@@ -641,12 +746,381 @@ fn run_cli_send(rest: &[String]) -> i32 {
     }
 }
 
-fn run_cli_tail(rest: &[String]) -> i32 {
+fn run_cli_ack(rest: &[String]) -> i32 {
     let mut target = String::new();
-    let mut lines = 40usize;
+    let mut json_mode = false;
+    for a in rest {
+        if a == "--json" {
+            json_mode = true;
+        } else if target.is_empty() && !a.starts_with('-') {
+            target = a.clone();
+        }
+    }
+    if target.is_empty() {
+        eprintln!("Usage: Breso ack <session-id|title> [--json]");
+        return 2;
+    }
+    match send_ipc_command(&IpcCommand::Ack(IpcAckRequest { target })) {
+        Ok(resp) if resp.ok => {
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&resp.data.unwrap_or(serde_json::Value::Null))
+                        .unwrap_or_default()
+                );
+            }
+            0
+        }
+        Ok(resp) => {
+            eprintln!("breso ack error: {}", resp.error.unwrap_or_default());
+            1
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+fn run_cli_broadcast(rest: &[String]) -> i32 {
+    let mut targets_raw: Vec<String> = Vec::new();
+    let mut no_enter = false;
+    let mut json_mode = false;
+    let mut text_parts: Vec<String> = Vec::new();
+    let mut i = 0;
+    let mut after_sep = false;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--targets" | "--to" | "-t" => {
+                if let Some(v) = rest.get(i + 1) {
+                    targets_raw.push(v.clone());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--no-enter" => {
+                no_enter = true;
+                i += 1;
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            "--" => {
+                after_sep = true;
+                i += 1;
+            }
+            other => {
+                if !after_sep && other.starts_with('-') {
+                    i += 1;
+                } else {
+                    text_parts.push(other.to_string());
+                    i += 1;
+                }
+            }
+        }
+    }
+    let targets = crate::core::broadcast::normalize_targets(&targets_raw);
+    let text = text_parts.join(" ");
+    if targets.is_empty() || text.trim().is_empty() {
+        eprintln!("Usage: Breso broadcast --targets <id,id,...> <text> [--no-enter] [--json]");
+        return 2;
+    }
+    let req = IpcBroadcastRequest {
+        targets,
+        text,
+        no_enter,
+    };
+    match send_ipc_command(&IpcCommand::Broadcast(req)) {
+        Ok(resp) if resp.ok => {
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&resp.data.unwrap_or(serde_json::Value::Null))
+                        .unwrap_or_default()
+                );
+            } else if let Some(val) = resp.data {
+                let delivered = val.get("delivered").and_then(|v| v.as_u64()).unwrap_or(0);
+                let total = val.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
+                println!("broadcast: {delivered}/{total} delivered");
+                if let Some(results) = val.get("results").and_then(|v| v.as_array()) {
+                    for r in results {
+                        let target = r.get("target").and_then(|v| v.as_str()).unwrap_or("?");
+                        let outcome = r.get("outcome").and_then(|v| v.as_str()).unwrap_or("?");
+                        if outcome != "delivered" {
+                            eprintln!("  {target}: {outcome}");
+                        }
+                    }
+                }
+            }
+            0
+        }
+        Ok(resp) => {
+            eprintln!("breso broadcast error: {}", resp.error.unwrap_or_default());
+            1
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+fn format_event_age(age_ms: u64) -> String {
+    if age_ms < 1_000 {
+        "0s".to_string()
+    } else if age_ms < 60_000 {
+        format!("{}s", age_ms / 1_000)
+    } else if age_ms < 3_600_000 {
+        format!("{}m", age_ms / 60_000)
+    } else {
+        format!("{}h", age_ms / 3_600_000)
+    }
+}
+
+fn run_cli_events(rest: &[String]) -> i32 {
+    let mut since = 0u64;
+    let mut limit = 50usize;
+    let mut session = None;
+    let mut json_mode = false;
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
+            "--since" | "-s" => {
+                if let Some(v) = rest.get(i + 1) {
+                    since = v.parse().unwrap_or(0);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--limit" | "-n" => {
+                if let Some(v) = rest.get(i + 1) {
+                    limit = v.parse().unwrap_or(50).clamp(1, 512);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--session" | "--target" => {
+                if let Some(v) = rest.get(i + 1) {
+                    session = Some(v.clone());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    let req = IpcEventsRequest {
+        since,
+        limit,
+        session,
+    };
+    match send_ipc_command(&IpcCommand::Events(req)) {
+        Ok(resp) if resp.ok => {
+            let data = resp.data.unwrap_or(serde_json::Value::Null);
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&data).unwrap_or_default()
+                );
+            } else if let Some(events) = data.get("events").and_then(|v| v.as_array()) {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                for e in events {
+                    let seq = e.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let age = e
+                        .get("ts_ms")
+                        .and_then(|v| v.as_u64())
+                        .map(|ts| format_event_age(now_ms.saturating_sub(ts)))
+                        .unwrap_or_else(|| "?".to_string());
+                    let sid = e.get("session_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let short = &sid[..sid.len().min(8)];
+                    let title = e.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                    let status = e.get("status").and_then(|v| v.as_str()).unwrap_or("?");
+                    let kind = e
+                        .get("attention_kind")
+                        .and_then(|v| v.as_str())
+                        .map(|k| format!(" ({k})"))
+                        .unwrap_or_default();
+                    println!("{age:>6} ago  #{seq} {short} {status}{kind} {title}");
+                }
+            }
+            0
+        }
+        Ok(resp) => {
+            eprintln!("breso events error: {}", resp.error.unwrap_or_default());
+            1
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+fn normalize_wait_status(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_lowercase().as_str() {
+        "starting" => Some("starting"),
+        "running" | "working" | "busy" => Some("running"),
+        "idle" | "ready" => Some("idle"),
+        "attention" | "waiting" | "needs-you" | "needs_you" | "needs" | "approval" | "question"
+        | "error" | "done" | "finished" | "complete" | "completed" => Some("attention"),
+        "stopped" | "stop" => Some("stopped"),
+        "exited" | "exit" => Some("exited"),
+        _ => None,
+    }
+}
+
+fn find_cli_session<'a>(
+    sessions: &'a [IpcSessionSummary],
+    target: &str,
+) -> Option<&'a IpcSessionSummary> {
+    if let Some(s) = sessions.iter().find(|s| s.id == target) {
+        return Some(s);
+    }
+    if target.len() >= 4 {
+        let prefix_matches: Vec<&IpcSessionSummary> = sessions
+            .iter()
+            .filter(|s| s.id.starts_with(target))
+            .collect();
+        if prefix_matches.len() == 1 {
+            return Some(prefix_matches[0]);
+        }
+    }
+    let lower = target.to_lowercase();
+    let exact: Vec<&IpcSessionSummary> = sessions
+        .iter()
+        .filter(|s| s.title.to_lowercase() == lower)
+        .collect();
+    if exact.len() == 1 {
+        return Some(exact[0]);
+    }
+    let partial: Vec<&IpcSessionSummary> = sessions
+        .iter()
+        .filter(|s| s.title.to_lowercase().contains(&lower))
+        .collect();
+    if partial.len() == 1 {
+        return Some(partial[0]);
+    }
+    None
+}
+
+fn run_cli_wait(rest: &[String]) -> i32 {
+    let mut target = String::new();
+    let mut until = vec!["attention", "stopped", "exited"];
+    let mut timeout_secs = 60u64;
+    let mut json_mode = false;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--until" | "-u" => {
+                if let Some(v) = rest.get(i + 1) {
+                    let mapped: Vec<&'static str> =
+                        v.split(',').filter_map(normalize_wait_status).collect();
+                    if mapped.is_empty() {
+                        eprintln!("Invalid --until value: {v}");
+                        return 2;
+                    }
+                    until = mapped;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--timeout" => {
+                if let Some(v) = rest.get(i + 1) {
+                    timeout_secs = v.parse().unwrap_or(60).clamp(1, 3600);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            other if target.is_empty() && !other.starts_with('-') => {
+                target = other.to_string();
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    if target.is_empty() {
+        eprintln!(
+            "Usage: Breso wait <session-id|title> [--until attention,idle] [--timeout 60] [--json]"
+        );
+        return 2;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    loop {
+        match send_ipc_command(&IpcCommand::List) {
+            Ok(resp) if resp.ok => {
+                let list = resp
+                    .data
+                    .and_then(|v| serde_json::from_value::<IpcListResponse>(v).ok());
+                let Some(list) = list else {
+                    eprintln!("breso wait error: invalid list response");
+                    return 1;
+                };
+                let Some(s) = find_cli_session(&list.sessions, &target).cloned() else {
+                    eprintln!("Session not found: {target}");
+                    return 1;
+                };
+                if until.contains(&s.status.as_str()) {
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&s).unwrap_or_default());
+                    } else {
+                        let short = &s.id[..s.id.len().min(8)];
+                        println!("{short}  {}  {}", s.status, s.title);
+                    }
+                    return 0;
+                }
+                if std::time::Instant::now() >= deadline {
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&s).unwrap_or_default());
+                    } else {
+                        let short = &s.id[..s.id.len().min(8)];
+                        println!("{short}  {}  {}", s.status, s.title);
+                    }
+                    eprintln!("breso wait timed out after {timeout_secs}s");
+                    return 2;
+                }
+            }
+            Ok(resp) => {
+                eprintln!("breso wait error: {}", resp.error.unwrap_or_default());
+                return 1;
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                return 1;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+fn run_cli_tail(rest: &[String]) -> i32 {
+    let mut target = String::new();
+    let mut lines = 40usize;
+    let mut json_mode = false;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
             "--lines" | "-n" => {
                 if let Some(v) = rest.get(i + 1) {
                     lines = v.parse().unwrap_or(40).clamp(1, 500);
@@ -668,7 +1142,13 @@ fn run_cli_tail(rest: &[String]) -> i32 {
     }
     match send_ipc_command(&IpcCommand::Tail(IpcTailRequest { target, lines })) {
         Ok(resp) if resp.ok => {
-            if let Some(txt) = resp
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&resp.data.unwrap_or(serde_json::Value::Null))
+                        .unwrap_or_default()
+                );
+            } else if let Some(txt) = resp
                 .data
                 .as_ref()
                 .and_then(|d| d.get("output"))
@@ -744,5 +1224,51 @@ mod tests {
         handler.join().unwrap();
         server.shutdown();
         assert!(!ep_path.exists());
+    }
+
+    #[test]
+    fn wait_until_aliases_and_target_matching_work() {
+        assert_eq!(normalize_wait_status("working"), Some("running"));
+        assert_eq!(normalize_wait_status("done"), Some("attention"));
+        assert_eq!(normalize_wait_status("NEEDS-YOU"), Some("attention"));
+        assert_eq!(normalize_wait_status("idle"), Some("idle"));
+        assert_eq!(normalize_wait_status("bogus"), None);
+        let sessions = vec![
+            IpcSessionSummary {
+                id: "abcdef12-0000".into(),
+                project_id: "p".into(),
+                project_name: "P".into(),
+                title: "Fix checkout".into(),
+                agent_id: "claude".into(),
+                status: "running".into(),
+                cwd: "/tmp".into(),
+                is_live: true,
+                is_active: false,
+                is_ssh: false,
+                worktree_branch: None,
+            },
+            IpcSessionSummary {
+                id: "abcdef99-0000".into(),
+                project_id: "p".into(),
+                project_name: "P".into(),
+                title: "Other".into(),
+                agent_id: "codex".into(),
+                status: "idle".into(),
+                cwd: "/tmp".into(),
+                is_live: true,
+                is_active: false,
+                is_ssh: false,
+                worktree_branch: None,
+            },
+        ];
+        assert_eq!(
+            find_cli_session(&sessions, "abcdef12").map(|s| s.id.as_str()),
+            Some("abcdef12-0000")
+        );
+        assert_eq!(
+            find_cli_session(&sessions, "fix checkout").map(|s| s.id.as_str()),
+            Some("abcdef12-0000")
+        );
+        assert!(find_cli_session(&sessions, "abcdef").is_none());
     }
 }

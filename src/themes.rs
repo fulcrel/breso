@@ -1,5 +1,6 @@
 use crate::iterm_profile::{default_iterm_ansi, ItermVisualProfile};
-use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
+pub use alacritty_terminal::vte::ansi::Rgb;
+use alacritty_terminal::vte::ansi::{Color, NamedColor};
 use gpui::Rgba;
 
 pub const MATCH_ITERM2_ID: &str = "match-iterm2";

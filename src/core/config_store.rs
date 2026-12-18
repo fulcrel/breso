@@ -1,6 +1,6 @@
 use crate::models::{
     default_agent_presets, default_no_proxy_rules, default_sidebar_density, AgentHookKind,
-    AppConfig, ImBotKind, CURRENT_CONFIG_SCHEMA_VERSION,
+    AgentPreset, AppConfig, CURRENT_CONFIG_SCHEMA_VERSION,
 };
 use crate::platform;
 use std::collections::HashSet;
@@ -39,8 +39,6 @@ pub fn load_config() -> AppConfig {
         }
     };
     ensure_defaults(&mut cfg);
-    #[cfg(not(test))]
-    hydrate_im_secrets_from_vault(&mut cfg, platform::load_secret);
     cfg
 }
 
@@ -78,12 +76,7 @@ pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
     }
 
     let tmp_path = path.with_extension(format!("json.tmp.{}", uuid::Uuid::new_v4()));
-    #[cfg(not(test))]
-    let disk_cfg =
-        offload_im_secrets_for_disk(cfg, platform::store_secret, platform::delete_secret);
-    #[cfg(test)]
-    let disk_cfg = cfg.clone();
-    let serialized = serde_json::to_string_pretty(&disk_cfg)
+    let serialized = serde_json::to_string_pretty(cfg)
         .map_err(|e| format!("Failed to serialize config: {e}"))?;
     platform::write_private_file(&tmp_path, serialized.as_bytes())?;
     platform::atomic_rename_with_retry(&tmp_path, &path).inspect_err(|_| {
@@ -126,11 +119,14 @@ pub fn ensure_defaults(cfg: &mut AppConfig) {
                     if existing.docs_url.is_none() {
                         existing.docs_url = preset.docs_url;
                     }
+                    existing.popularity_rank = preset.popularity_rank;
                 }
             } else {
                 cfg.agents.push(preset);
             }
         }
+        // Retire the legacy built-in Aider preset unless the user customized it.
+        cfg.agents.retain(|a| !is_untouched_legacy_aider(a));
         cfg.agents.sort_by_key(|a| a.popularity_rank);
     }
 
@@ -158,66 +154,18 @@ pub fn ensure_defaults(cfg: &mut AppConfig) {
     }
 }
 
-/// Offloads sensitive IM Bot secrets into the OS native vault so `config.json` never stores
-/// plaintext bot tokens / app secrets / webhook keys when the OS vault is available.
-/// Falls back cleanly to owner-only `0600` `config.json` if the vault is unavailable (e.g. headless Linux).
-pub fn offload_im_secrets_for_disk<FStore, FDel>(
-    cfg: &AppConfig,
-    mut store: FStore,
-    mut del: FDel,
-) -> AppConfig
-where
-    FStore: FnMut(&str, &str) -> Result<(), String>,
-    FDel: FnMut(&str) -> Result<(), String>,
-{
-    let mut disk = cfg.clone();
-    for kind in ImBotKind::ALL {
-        let ch = disk.remote_control.im_bots.get_mut(kind);
-        let secret_slot = if kind.primary_is_secret() {
-            &mut ch.primary_secret
-        } else if kind.secondary_is_secret() {
-            &mut ch.secondary_secret
-        } else {
-            continue;
-        };
-        let trimmed = secret_slot.trim().to_string();
-        if trimmed.is_empty() {
-            let _ = del(kind.keychain_account());
-            ch.secret_in_keychain = false;
-        } else if store(kind.keychain_account(), &trimmed).is_ok() {
-            secret_slot.clear();
-            ch.secret_in_keychain = true;
-        } else {
-            // Vault unavailable — preserve in owner-only `0600` config.json as fallback
-            ch.secret_in_keychain = false;
-        }
-    }
-    disk
-}
-
-/// Hydrates IM Bot secrets from the OS native vault into the in-memory `AppConfig`.
-pub fn hydrate_im_secrets_from_vault<FLoad>(cfg: &mut AppConfig, mut load: FLoad)
-where
-    FLoad: FnMut(&str) -> Result<Option<String>, String>,
-{
-    for kind in ImBotKind::ALL {
-        let ch = cfg.remote_control.im_bots.get_mut(kind);
-        if !ch.secret_in_keychain {
-            continue;
-        }
-        let secret_slot = if kind.primary_is_secret() {
-            &mut ch.primary_secret
-        } else if kind.secondary_is_secret() {
-            &mut ch.secondary_secret
-        } else {
-            continue;
-        };
-        if secret_slot.trim().is_empty() {
-            if let Ok(Some(val)) = load(kind.keychain_account()) {
-                *secret_slot = val;
-            }
-        }
-    }
+fn is_untouched_legacy_aider(a: &AgentPreset) -> bool {
+    a.builtin
+        && a.id == "aider"
+        && a.command == "aider"
+        && a.args.is_empty()
+        && a.resume_args.is_empty()
+        && a.pick_args.is_empty()
+        && a.badge.as_deref() == Some("aider")
+        && a.hook_kind == AgentHookKind::None
+        && !a.hidden
+        && a.custom_env.is_empty()
+        && a.default_proxy_mode.is_none()
 }
 
 #[cfg(test)]
@@ -274,77 +222,96 @@ mod tests {
         assert_eq!(goose.display_badge(), "goose");
         assert!(!goose.builtin);
     }
+    #[test]
+    fn retires_untouched_builtin_aider_and_adds_pi() {
+        let mut cfg = AppConfig {
+            agents: crate::models::default_agent_presets(),
+            ..Default::default()
+        };
+        cfg.agents.push(AgentPreset {
+            id: "aider".to_string(),
+            name: "Aider".to_string(),
+            command: "aider".to_string(),
+            args: Vec::new(),
+            resume_args: Vec::new(),
+            pick_args: Vec::new(),
+            badge: Some("aider".to_string()),
+            accent_color: Some("#f472b6".to_string()),
+            hook_kind: AgentHookKind::None,
+            hidden: false,
+            popularity_rank: 6,
+            install_command: None,
+            docs_url: None,
+            default_proxy_mode: None,
+            custom_env: Default::default(),
+            builtin: true,
+        });
+        ensure_defaults(&mut cfg);
+        assert!(!cfg.agents.iter().any(|a| a.id == "aider"));
+        assert!(cfg.agents.iter().any(|a| a.id == "pi" && a.builtin));
+        // A customized Aider preset is preserved.
+        cfg.agents.push(AgentPreset {
+            id: "aider".to_string(),
+            name: "My Aider".to_string(),
+            command: "aider".to_string(),
+            args: vec!["--model".to_string(), "x".to_string()],
+            resume_args: Vec::new(),
+            pick_args: Vec::new(),
+            badge: Some("aider".to_string()),
+            accent_color: None,
+            hook_kind: AgentHookKind::None,
+            hidden: false,
+            popularity_rank: 6,
+            install_command: None,
+            docs_url: None,
+            default_proxy_mode: None,
+            custom_env: Default::default(),
+            builtin: false,
+        });
+        ensure_defaults(&mut cfg);
+        assert!(cfg
+            .agents
+            .iter()
+            .any(|a| a.id == "aider" && a.name == "My Aider"));
+    }
 
     #[test]
-    fn offloads_im_bot_secrets_to_vault_and_hydrates_or_falls_back_cleanly() {
+    fn adds_new_builtin_harness_presets_and_keeps_shell_last() {
         let mut cfg = AppConfig::default();
-        cfg.remote_control.im_bots.telegram.primary_secret = "123456:TG_SECRET".into();
-        cfg.remote_control.im_bots.telegram.secondary_secret = "http://127.0.0.1:7897".into();
-        cfg.remote_control.im_bots.feishu.primary_secret = "cli_app_id_public".into();
-        cfg.remote_control.im_bots.feishu.secondary_secret = "feishu_secret_xyz".into();
-        cfg.remote_control.im_bots.discord.primary_secret = "discord_token_abc".into();
-        cfg.remote_control.im_bots.webhook.primary_secret =
-            "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=secret_k".into();
-
-        let vault = std::cell::RefCell::new(std::collections::HashMap::<String, String>::new());
-        let disk = offload_im_secrets_for_disk(
-            &cfg,
-            |acc, sec| {
-                vault.borrow_mut().insert(acc.to_string(), sec.to_string());
-                Ok(())
-            },
-            |acc| {
-                vault.borrow_mut().remove(acc);
-                Ok(())
-            },
-        );
-
-        let disk_json = serde_json::to_string(&disk).unwrap();
-        assert!(!disk_json.contains("TG_SECRET"));
-        assert!(!disk_json.contains("feishu_secret_xyz"));
-        assert!(!disk_json.contains("discord_token_abc"));
-        assert!(!disk_json.contains("secret_k"));
-        // Non-secret fields remain intact on disk
-        assert!(disk_json.contains("http://127.0.0.1:7897"));
-        assert!(disk_json.contains("cli_app_id_public"));
-        assert!(disk.remote_control.im_bots.telegram.secret_in_keychain);
-        assert!(disk.remote_control.im_bots.feishu.secret_in_keychain);
-        assert!(disk.remote_control.im_bots.discord.secret_in_keychain);
-        assert!(disk.remote_control.im_bots.webhook.secret_in_keychain);
-
-        // Hydrate back into memory from vault
-        let mut reloaded: AppConfig = serde_json::from_str(&disk_json).unwrap();
-        hydrate_im_secrets_from_vault(&mut reloaded, |acc| Ok(vault.borrow().get(acc).cloned()));
+        cfg.agents.retain(|a| {
+            !matches!(
+                a.id.as_str(),
+                "copilot" | "cursor" | "qwen" | "amp" | "cline" | "kilo"
+            )
+        });
+        ensure_defaults(&mut cfg);
+        for (id, command) in [
+            ("copilot", "copilot"),
+            ("cursor", "cursor-agent"),
+            ("qwen", "qwen"),
+            ("amp", "amp"),
+            ("cline", "cline"),
+            ("kilo", "kilo"),
+        ] {
+            let preset = cfg
+                .agents
+                .iter()
+                .find(|a| a.id == id)
+                .unwrap_or_else(|| panic!("missing builtin preset {id}"));
+            assert!(preset.builtin);
+            assert_eq!(preset.command, command);
+        }
+        let copilot = cfg.agents.iter().find(|a| a.id == "copilot").unwrap();
+        assert!(copilot.resume_args.is_empty());
+        assert_eq!(copilot.pick_args, vec!["--resume".to_string()]);
+        let cline = cfg.agents.iter().find(|a| a.id == "cline").unwrap();
+        assert!(cline.resume_args.is_empty());
+        let amp = cfg.agents.iter().find(|a| a.id == "amp").unwrap();
+        assert!(amp.resume_args.is_empty());
         assert_eq!(
-            reloaded.remote_control.im_bots.telegram.primary_secret,
-            "123456:TG_SECRET"
+            amp.pick_args,
+            vec!["threads".to_string(), "continue".to_string()]
         );
-        assert_eq!(
-            reloaded.remote_control.im_bots.feishu.secondary_secret,
-            "feishu_secret_xyz"
-        );
-        assert_eq!(
-            reloaded.remote_control.im_bots.discord.primary_secret,
-            "discord_token_abc"
-        );
-        assert_eq!(
-            reloaded.remote_control.im_bots.webhook.primary_secret,
-            "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=secret_k"
-        );
-
-        // Graceful fallback when vault is unavailable
-        let fallback_disk =
-            offload_im_secrets_for_disk(&cfg, |_, _| Err("no keychain".into()), |_| Ok(()));
-        assert!(
-            !fallback_disk
-                .remote_control
-                .im_bots
-                .telegram
-                .secret_in_keychain
-        );
-        assert_eq!(
-            fallback_disk.remote_control.im_bots.telegram.primary_secret,
-            "123456:TG_SECRET"
-        );
+        assert_eq!(cfg.agents.last().map(|a| a.id.as_str()), Some("shell"));
     }
 }

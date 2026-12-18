@@ -424,13 +424,13 @@ mod tests {
             Some(r"C:\")
         );
         assert_eq!(
-            normalize_file_uri_path("file://macbook.local/Users/heyu/Code/breso/", false)
+            normalize_file_uri_path("file://macbook.local/Users/alice/Code/breso/", false)
                 .as_deref(),
-            Some("/Users/heyu/Code/breso")
+            Some("/Users/alice/Code/breso")
         );
         assert_eq!(
-            strip_verbatim_prefix(r"\\?\C:\Users\heyu\breso"),
-            r"C:\Users\heyu\breso"
+            strip_verbatim_prefix(r"\\?\C:\Users\Alice\breso"),
+            r"C:\Users\Alice\breso"
         );
         assert_eq!(
             strip_verbatim_prefix(r"\\?\UNC\server\share\repo"),
@@ -466,7 +466,7 @@ mod tests {
         );
         assert_eq!(windows_path_to_wsl(r"\\?\D:\work\repo"), "/mnt/d/work/repo");
         assert_eq!(short_path_tail(r"C:\Users\Alice\Code\breso"), "Code/breso");
-        assert_eq!(short_path_tail("/Users/heyu/Code/breso"), "Code/breso");
+        assert_eq!(short_path_tail("/Users/alice/Code/breso"), "Code/breso");
     }
 
     #[test]

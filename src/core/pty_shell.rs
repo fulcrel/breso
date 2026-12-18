@@ -2,6 +2,7 @@ use crate::hook_server::HOOK_TOKEN_ENV;
 use crate::models::{AgentHookKind, AgentPreset, ProxyMode, WorkspaceTarget};
 use crate::platform;
 use crate::remote_ssh;
+use md5::{Digest, Md5};
 use portable_pty::CommandBuilder;
 use std::fs::{self, File};
 use std::io::Read;
@@ -291,11 +292,50 @@ pub fn resolve_agent_folder_resume(
             }
         }
         "opencode" => match resolve_opencode_exact_session(cwd) {
-            OpencodeLookup::Found(sid) => {
+            SessionLookup::Found(sid) => {
                 FolderResumePlan::ResumeExact(vec!["--session".to_string(), sid])
             }
-            OpencodeLookup::NotFound => FolderResumePlan::Fresh,
-            OpencodeLookup::Unavailable => FolderResumePlan::FallbackToPreset,
+            SessionLookup::NotFound => FolderResumePlan::Fresh,
+            SessionLookup::Unavailable => FolderResumePlan::FallbackToPreset,
+        },
+        "pi" => match resolve_pi_exact_session(cwd) {
+            Some(sid) => FolderResumePlan::ResumeExact(vec!["--session".to_string(), sid]),
+            None => FolderResumePlan::Fresh,
+        },
+        "cursor" => match resolve_cursor_exact_session(cwd) {
+            SessionLookup::Found(cid) => {
+                FolderResumePlan::ResumeExact(vec!["--resume".to_string(), cid])
+            }
+            SessionLookup::NotFound => FolderResumePlan::Fresh,
+            SessionLookup::Unavailable => FolderResumePlan::FallbackToPreset,
+        },
+        "qwen" => match resolve_qwen_exact_session(cwd) {
+            SessionLookup::Found(sid) => {
+                FolderResumePlan::ResumeExact(vec!["--resume".to_string(), sid])
+            }
+            SessionLookup::NotFound => FolderResumePlan::Fresh,
+            SessionLookup::Unavailable => FolderResumePlan::FallbackToPreset,
+        },
+        "cline" => match resolve_cline_exact_session(cwd) {
+            SessionLookup::Found(sid) => {
+                FolderResumePlan::ResumeExact(vec!["--id".to_string(), sid])
+            }
+            SessionLookup::NotFound => FolderResumePlan::Fresh,
+            SessionLookup::Unavailable => FolderResumePlan::FallbackToPreset,
+        },
+        "copilot" => match resolve_copilot_exact_session(cwd) {
+            SessionLookup::Found(sid) => {
+                FolderResumePlan::ResumeExact(vec![format!("--resume={sid}")])
+            }
+            SessionLookup::NotFound => FolderResumePlan::Fresh,
+            SessionLookup::Unavailable => FolderResumePlan::FallbackToPreset,
+        },
+        "kilo" => match resolve_kilo_exact_session(cwd) {
+            SessionLookup::Found(sid) => {
+                FolderResumePlan::ResumeExact(vec!["--session".to_string(), sid])
+            }
+            SessionLookup::NotFound => FolderResumePlan::Fresh,
+            SessionLookup::Unavailable => FolderResumePlan::FallbackToPreset,
         },
         _ => FolderResumePlan::FallbackToPreset,
     }
@@ -694,8 +734,84 @@ fn read_codex_session_meta_header(path: &Path) -> Option<(String, String)> {
     Some((id.to_string(), cwd.to_string()))
 }
 
+fn pi_sessions_root() -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var("PI_CODING_AGENT_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join("sessions"));
+        }
+    }
+    dirs::home_dir().map(|h| h.join(".pi").join("agent").join("sessions"))
+}
+
+/// Resolves the most recent Pi session strictly matching `cwd` by inspecting ONLY the
+/// first-line session header (`{"type":"session","id":...,"cwd":...}`) of session files under
+/// `~/.pi/agent/sessions/` (or `$PI_CODING_AGENT_DIR/sessions/`). Never reads transcript bodies.
+pub fn resolve_pi_exact_session(cwd: &str) -> Option<String> {
+    let root = pi_sessions_root()?;
+    resolve_pi_exact_session_in(&root, cwd)
+}
+
+pub(crate) fn resolve_pi_exact_session_in(sessions_root: &Path, cwd: &str) -> Option<String> {
+    let target_keys = agy_strict_cwd_keys(cwd);
+    if target_keys.is_empty() || !sessions_root.is_dir() {
+        return None;
+    }
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    let Ok(dirs) = fs::read_dir(sessions_root) else {
+        return None;
+    };
+    for dir_entry in dirs.flatten() {
+        let dir_path = dir_entry.path();
+        if !dir_path.is_dir() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir_path) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let fp = entry.path();
+            if fp.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let mtime = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            files.push((mtime, fp));
+        }
+    }
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (_, fp) in files.into_iter().take(256) {
+        if let Some((sid, scwd)) = read_pi_session_header(&fp) {
+            if matches_any_target(&scwd, &target_keys) {
+                return Some(sid);
+            }
+        }
+    }
+    None
+}
+
+fn read_pi_session_header(path: &Path) -> Option<(String, String)> {
+    use std::io::BufRead;
+    let file = File::open(path).ok()?;
+    let mut reader = std::io::BufReader::new(file.take(16 * 1024));
+    let mut line = String::new();
+    reader.read_line(&mut line).ok()?;
+    let val: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    if val.get("type").and_then(|v| v.as_str()) != Some("session") {
+        return None;
+    }
+    let id = val.get("id")?.as_str()?.trim();
+    let cwd = val.get("cwd")?.as_str()?.trim();
+    if id.is_empty() || cwd.is_empty() {
+        return None;
+    }
+    Some((id.to_string(), cwd.to_string()))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum OpencodeLookup {
+pub(crate) enum SessionLookup {
     Found(String),
     NotFound,
     Unavailable,
@@ -724,13 +840,13 @@ fn opencode_db_path() -> Option<PathBuf> {
 /// Resolves the latest OpenCode session strictly matching `cwd` (preventing `opencode --continue`
 /// from crossing directories that share `projectId = "global"`).
 /// Uses a read-only `sqlite3` query with zero user-input interpolation.
-pub(crate) fn resolve_opencode_exact_session(cwd: &str) -> OpencodeLookup {
+pub(crate) fn resolve_opencode_exact_session(cwd: &str) -> SessionLookup {
     let target_keys = agy_strict_cwd_keys(cwd);
     if target_keys.is_empty() {
-        return OpencodeLookup::NotFound;
+        return SessionLookup::NotFound;
     }
     let Some(db_path) = opencode_db_path() else {
-        return OpencodeLookup::NotFound;
+        return SessionLookup::NotFound;
     };
     let output = platform::background_command("sqlite3")
         .arg("-readonly")
@@ -740,15 +856,15 @@ pub(crate) fn resolve_opencode_exact_session(cwd: &str) -> OpencodeLookup {
         .arg("SELECT id, directory FROM session WHERE time_archived IS NULL ORDER BY time_updated DESC LIMIT 300;")
         .output();
     let Ok(out) = output else {
-        return OpencodeLookup::Unavailable;
+        return SessionLookup::Unavailable;
     };
     if !out.status.success() {
-        return OpencodeLookup::Unavailable;
+        return SessionLookup::Unavailable;
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
     match parse_opencode_session_rows(&stdout, &target_keys) {
-        Some(sid) => OpencodeLookup::Found(sid),
-        None => OpencodeLookup::NotFound,
+        Some(sid) => SessionLookup::Found(sid),
+        None => SessionLookup::NotFound,
     }
 }
 
@@ -764,6 +880,413 @@ pub(crate) fn parse_opencode_session_rows(stdout: &str, target_keys: &[String]) 
         }
     }
     None
+}
+
+fn kilo_db_path() -> Option<PathBuf> {
+    if let Some(home) = dirs::home_dir() {
+        let p = home
+            .join(".local")
+            .join("share")
+            .join("kilo")
+            .join("kilo.db");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Some(data_local) = dirs::data_local_dir() {
+        let p = data_local.join("kilo").join("kilo.db");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Resolves the latest Kilo Code session strictly matching `cwd` from `kilo.db`
+/// (`kilo db path` reports `~/.local/share/kilo/kilo.db`), launching `--session <id>`.
+pub(crate) fn resolve_kilo_exact_session(cwd: &str) -> SessionLookup {
+    let target_keys = agy_strict_cwd_keys(cwd);
+    if target_keys.is_empty() {
+        return SessionLookup::NotFound;
+    }
+    let Some(db_path) = kilo_db_path() else {
+        return SessionLookup::NotFound;
+    };
+    query_kilo_sessions_db(&db_path, &target_keys)
+}
+
+pub(crate) fn query_kilo_sessions_db(db_path: &Path, target_keys: &[String]) -> SessionLookup {
+    let output = platform::background_command("sqlite3")
+        .arg("-readonly")
+        .arg("-separator")
+        .arg("\t")
+        .arg(db_path)
+        .arg("SELECT id, directory FROM session WHERE time_archived IS NULL AND parent_id IS NULL ORDER BY time_updated DESC LIMIT 300;")
+        .output();
+    let Ok(out) = output else {
+        return SessionLookup::Unavailable;
+    };
+    if !out.status.success() {
+        return SessionLookup::Unavailable;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    match parse_opencode_session_rows(&stdout, target_keys) {
+        Some(sid) => SessionLookup::Found(sid),
+        None => SessionLookup::NotFound,
+    }
+}
+
+fn nonempty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn cursor_config_dir() -> Option<PathBuf> {
+    if let Some(dir) = nonempty_env("CURSOR_CONFIG_DIR") {
+        return Some(PathBuf::from(dir));
+    }
+    if let Some(xdg) = nonempty_env("XDG_CONFIG_HOME") {
+        return Some(PathBuf::from(xdg).join("cursor"));
+    }
+    dirs::home_dir().map(|h| h.join(".cursor"))
+}
+
+/// Cursor CLI hashes `path.resolve(cwd)` as lowercase MD5 hex and stores local chats under
+/// `<config-dir>/chats/<hash>/<chat-id>/store.db`.
+pub(crate) fn cursor_cwd_hash(cwd: &str) -> Option<String> {
+    let resolved = std::path::absolute(Path::new(cwd)).ok()?;
+    let digest = Md5::digest(resolved.to_string_lossy().as_bytes());
+    Some(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+pub(crate) fn resolve_cursor_exact_session(cwd: &str) -> SessionLookup {
+    let Some(config_dir) = cursor_config_dir() else {
+        return SessionLookup::Unavailable;
+    };
+    let Some(hash) = cursor_cwd_hash(cwd) else {
+        return SessionLookup::Unavailable;
+    };
+    resolve_cursor_exact_session_in(&config_dir.join("chats").join(hash))
+}
+
+pub(crate) fn resolve_cursor_exact_session_in(chats_dir: &Path) -> SessionLookup {
+    if !chats_dir.is_dir() {
+        return SessionLookup::NotFound;
+    }
+    let Ok(entries) = fs::read_dir(chats_dir) else {
+        return SessionLookup::NotFound;
+    };
+    let mut best: Option<(std::time::SystemTime, String)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(chat_id) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Ok(meta) = fs::metadata(path.join("store.db")) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        if best.as_ref().is_none_or(|(t, _)| mtime > *t) {
+            best = Some((mtime, chat_id.to_string()));
+        }
+    }
+    match best {
+        Some((_, id)) => SessionLookup::Found(id),
+        None => SessionLookup::NotFound,
+    }
+}
+
+fn qwen_runtime_root() -> Option<PathBuf> {
+    if let Some(dir) = nonempty_env("QWEN_RUNTIME_DIR") {
+        return Some(PathBuf::from(dir));
+    }
+    dirs::home_dir().map(|h| h.join(".qwen"))
+}
+
+fn is_qwen_session_file(path: &Path) -> bool {
+    if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+        return false;
+    }
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    (32..=36).contains(&stem.len()) && stem.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+}
+
+fn read_qwen_session_header(path: &Path) -> Option<(String, String)> {
+    use std::io::BufRead;
+    let file = File::open(path).ok()?;
+    let mut reader = std::io::BufReader::new(file.take(16 * 1024));
+    let mut line = String::new();
+    reader.read_line(&mut line).ok()?;
+    let val: serde_json::Value =
+        serde_json::from_str(line.trim_start_matches('\u{feff}').trim()).ok()?;
+    let cwd = val.get("cwd")?.as_str()?.trim();
+    if cwd.is_empty() {
+        return None;
+    }
+    let header_id = val
+        .get("sessionId")
+        .or_else(|| val.get("session_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let id = match header_id {
+        Some(id) => id.to_string(),
+        None => path
+            .file_stem()
+            .and_then(|s| s.to_str())?
+            .trim()
+            .to_string(),
+    };
+    if id.is_empty() {
+        return None;
+    }
+    Some((id, cwd.to_string()))
+}
+
+/// Resolves the newest Qwen Code session whose JSONL header strictly matches `cwd`.
+/// Qwen stores chats under `<runtime-dir>/projects/<project>/chats/<session-id>.jsonl`.
+pub(crate) fn resolve_qwen_exact_session(cwd: &str) -> SessionLookup {
+    let Some(root) = qwen_runtime_root() else {
+        return SessionLookup::Unavailable;
+    };
+    resolve_qwen_exact_session_in(&root, cwd)
+}
+
+pub(crate) fn resolve_qwen_exact_session_in(qwen_root: &Path, cwd: &str) -> SessionLookup {
+    let target_keys = agy_strict_cwd_keys(cwd);
+    if target_keys.is_empty() {
+        return SessionLookup::NotFound;
+    }
+    let projects_dir = qwen_root.join("projects");
+    if !projects_dir.is_dir() {
+        return SessionLookup::NotFound;
+    }
+    let Ok(project_dirs) = fs::read_dir(&projects_dir) else {
+        return SessionLookup::NotFound;
+    };
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for project in project_dirs.flatten() {
+        let chats_dir = project.path().join("chats");
+        if !chats_dir.is_dir() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&chats_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let fp = entry.path();
+            if !is_qwen_session_file(&fp) {
+                continue;
+            }
+            let mtime = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            files.push((mtime, fp));
+        }
+    }
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (_, fp) in files.into_iter().take(256) {
+        if let Some((sid, scwd)) = read_qwen_session_header(&fp) {
+            if matches_any_target(&scwd, &target_keys) {
+                return SessionLookup::Found(sid);
+            }
+        }
+    }
+    SessionLookup::NotFound
+}
+
+fn cline_sessions_db_path() -> Option<PathBuf> {
+    let db_dir = if let Some(dir) = nonempty_env("CLINE_DB_DATA_DIR") {
+        PathBuf::from(dir)
+    } else if let Some(dir) = nonempty_env("CLINE_DATA_DIR") {
+        PathBuf::from(dir).join("db")
+    } else if let Some(dir) = nonempty_env("CLINE_DIR") {
+        PathBuf::from(dir).join("data").join("db")
+    } else {
+        dirs::home_dir()?.join(".cline").join("data").join("db")
+    };
+    let db = db_dir.join("sessions.db");
+    db.is_file().then_some(db)
+}
+
+/// Resolves the newest non-subagent Cline session strictly matching `cwd` (or workspace root).
+/// Cline has no `--continue`; exact resume launches with `--id <session-id>`.
+pub(crate) fn resolve_cline_exact_session(cwd: &str) -> SessionLookup {
+    let target_keys = agy_strict_cwd_keys(cwd);
+    if target_keys.is_empty() {
+        return SessionLookup::NotFound;
+    }
+    let Some(db_path) = cline_sessions_db_path() else {
+        return SessionLookup::NotFound;
+    };
+    let output = platform::background_command("sqlite3")
+        .arg("-readonly")
+        .arg("-separator")
+        .arg("\t")
+        .arg(&db_path)
+        .arg("SELECT session_id, cwd, workspace_root FROM sessions WHERE is_subagent = 0 ORDER BY started_at DESC LIMIT 500;")
+        .output();
+    let Ok(out) = output else {
+        return SessionLookup::Unavailable;
+    };
+    if !out.status.success() {
+        return SessionLookup::Unavailable;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    match parse_cline_session_rows(&stdout, &target_keys) {
+        Some(sid) => SessionLookup::Found(sid),
+        None => SessionLookup::NotFound,
+    }
+}
+
+pub(crate) fn parse_cline_session_rows(stdout: &str, target_keys: &[String]) -> Option<String> {
+    for line in stdout.lines() {
+        let mut cols = line.split('\t');
+        let Some(id) = cols.next().map(str::trim) else {
+            continue;
+        };
+        let Some(cwd) = cols.next().map(str::trim) else {
+            continue;
+        };
+        let Some(workspace_root) = cols.next().map(str::trim) else {
+            continue;
+        };
+        if id.is_empty() {
+            continue;
+        }
+        if !cwd.is_empty() {
+            if matches_any_target(cwd, target_keys) {
+                return Some(id.to_string());
+            }
+            continue;
+        }
+        if !workspace_root.is_empty() && matches_any_target(workspace_root, target_keys) {
+            return Some(id.to_string());
+        }
+    }
+    None
+}
+
+fn copilot_home() -> Option<PathBuf> {
+    nonempty_env("COPILOT_HOME")
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|h| h.join(".copilot")))
+}
+
+fn parse_copilot_workspace_cwd(yaml: &str) -> Option<String> {
+    for line in yaml.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("cwd:") else {
+            continue;
+        };
+        let value = rest.trim();
+        // YAML scalar: strip matching single/double quotes (and unescape double-quoted values).
+        let cwd = if let Some(inner) = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+            let mut out = String::new();
+            let mut chars = inner.chars();
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    match chars.next() {
+                        Some('\\') => out.push('\\'),
+                        Some('"') => out.push('"'),
+                        Some('n') => out.push('\n'),
+                        Some('t') => out.push('\t'),
+                        Some(other) => out.push(other),
+                        None => out.push('\\'),
+                    }
+                } else {
+                    out.push(c);
+                }
+            }
+            out
+        } else if let Some(inner) = value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) {
+            inner.replace("''", "'")
+        } else {
+            value.to_string()
+        };
+        if !cwd.trim().is_empty() {
+            return Some(cwd.trim().to_string());
+        }
+    }
+    None
+}
+
+/// Resolves the newest GitHub Copilot CLI session whose `session-state/<id>/workspace.yaml`
+/// declares the exact normalized `cwd` and whose `events.jsonl` exists (non-scaffold).
+/// `--continue` falls back to the globally most recent session, so Breso uses exact `--resume=<id>`.
+pub(crate) fn resolve_copilot_exact_session(cwd: &str) -> SessionLookup {
+    let Some(home) = copilot_home() else {
+        return SessionLookup::Unavailable;
+    };
+    resolve_copilot_exact_session_in(&home.join("session-state"), cwd)
+}
+
+pub(crate) fn resolve_copilot_exact_session_in(state_dir: &Path, cwd: &str) -> SessionLookup {
+    let target_keys = agy_strict_cwd_keys(cwd);
+    if target_keys.is_empty() {
+        return SessionLookup::NotFound;
+    }
+    if !state_dir.is_dir() {
+        return SessionLookup::NotFound;
+    }
+    let Ok(entries) = fs::read_dir(state_dir) else {
+        return SessionLookup::NotFound;
+    };
+    let mut best: Option<(std::time::SystemTime, String)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(sid) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let events_path = path.join("events.jsonl");
+        let Ok(events_meta) = fs::metadata(&events_path) else {
+            continue;
+        };
+        if !events_meta.is_file() || events_meta.len() == 0 {
+            continue;
+        }
+        let Some(workspace) = read_capped_string(&path.join("workspace.yaml"), 64 * 1024) else {
+            continue;
+        };
+        let Some(session_cwd) = parse_copilot_workspace_cwd(&workspace) else {
+            continue;
+        };
+        if !matches_any_target(&session_cwd, &target_keys) {
+            continue;
+        }
+        let mtime = events_meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        if best.as_ref().is_none_or(|(t, _)| mtime > *t) {
+            best = Some((mtime, sid.to_string()));
+        }
+    }
+    match best {
+        Some((_, sid)) => SessionLookup::Found(sid),
+        None => SessionLookup::NotFound,
+    }
 }
 
 fn normalize_candidate_entry(raw: &str) -> String {
@@ -2066,18 +2589,18 @@ mod tests {
     #[test]
     fn resolves_agy_conversation_strictly_by_workspace_uri_and_rejects_poisoned_cache() {
         let last_json = r#"{
-            "/Users/heyu": "conv-home",
-            "/Users/heyu/Code/fulcrel": "conv-fulcrel",
-            "/Users/heyu/Code/fulcrel/maten": "conv-home",
-            "/Users/heyu/Code/fulcrel/tenon": "conv-fulcrel",
-            "/Users/heyu/Code/fulcrel/vettia": "conv-fulcrel",
-            "/Users/heyu/Code/fulcrel/site": "conv-site",
-            "/Users/heyu/Code/fulcrel/recover": "conv-fulcrel",
-            "/Users/heyu/Code/tzld/devforge": "conv-brand-new",
-            "/Users/heyu/Code/tzld/dup-a": "conv-shared-new",
-            "/Users/heyu/Code/tzld/dup-b": "conv-shared-new",
-            "/Users/heyu/Nutstore Files/Obsidian": "conv-obsidian",
-            "/Users/heyu/Code/heyudev/empty": ""
+            "/Users/alice": "conv-home",
+            "/Users/alice/Code/acme": "conv-acme",
+            "/Users/alice/Code/acme/child-a": "conv-home",
+            "/Users/alice/Code/acme/child-b": "conv-acme",
+            "/Users/alice/Code/acme/child-c": "conv-acme",
+            "/Users/alice/Code/acme/site": "conv-site",
+            "/Users/alice/Code/acme/recover": "conv-acme",
+            "/Users/alice/Code/other/devforge": "conv-brand-new",
+            "/Users/alice/Code/other/dup-a": "conv-shared-new",
+            "/Users/alice/Code/other/dup-b": "conv-shared-new",
+            "/Users/alice/My Docs": "conv-notes",
+            "/Users/alice/Code/other/empty": ""
         }"#;
         let meta_json = r#"{
             "conversations": {
@@ -2085,42 +2608,42 @@ mod tests {
                     "is_internal": false,
                     "summary": {
                         "UpdatedAt": "2026-12-14T03:29:37Z",
-                        "WorkspaceURIs": ["file:///Users/heyu"]
+                        "WorkspaceURIs": ["file:///Users/alice"]
                     }
                 },
-                "conv-fulcrel": {
+                "conv-acme": {
                     "is_internal": false,
                     "summary": {
                         "UpdatedAt": "2026-12-15T09:03:12Z",
-                        "WorkspaceURIs": ["file:///Users/heyu/Code/fulcrel"]
+                        "WorkspaceURIs": ["file:///Users/alice/Code/acme"]
                     }
                 },
                 "conv-site": {
                     "is_internal": false,
                     "summary": {
                         "UpdatedAt": "2026-12-15T06:24:38Z",
-                        "WorkspaceURIs": ["file:///Users/heyu/Code/fulcrel/site"]
+                        "WorkspaceURIs": ["file:///Users/alice/Code/acme/site"]
                     }
                 },
                 "conv-recover-old": {
                     "is_internal": false,
                     "summary": {
                         "UpdatedAt": "2026-12-10T01:00:00Z",
-                        "WorkspaceURIs": ["file:///Users/heyu/Code/fulcrel/recover"]
+                        "WorkspaceURIs": ["file:///Users/alice/Code/acme/recover"]
                     }
                 },
                 "conv-recover-new": {
                     "is_internal": false,
                     "summary": {
                         "UpdatedAt": "2026-12-16T05:00:00Z",
-                        "WorkspaceURIs": ["file:///Users/heyu/Code/fulcrel/recover"]
+                        "WorkspaceURIs": ["file:///Users/alice/Code/acme/recover"]
                     }
                 },
-                "conv-obsidian": {
+                "conv-notes": {
                     "is_internal": false,
                     "summary": {
                         "UpdatedAt": "2026-12-14T07:36:52Z",
-                        "WorkspaceURIs": ["file:///Users/heyu/Nutstore%20Files/Obsidian"]
+                        "WorkspaceURIs": ["file:///Users/alice/My%20Docs"]
                     }
                 }
             }
@@ -2132,37 +2655,37 @@ mod tests {
 
         // Legitimate exact folder matches -> exact conversation ID
         assert_eq!(
-            resolve("/Users/heyu/Code/fulcrel/site").as_deref(),
+            resolve("/Users/alice/Code/acme/site").as_deref(),
             Some("conv-site")
         );
         assert_eq!(
-            resolve("/Users/heyu/Code/fulcrel/site/").as_deref(),
+            resolve("/Users/alice/Code/acme/site/").as_deref(),
             Some("conv-site")
         );
         assert_eq!(
-            resolve("/Users/heyu/Nutstore Files/Obsidian").as_deref(),
-            Some("conv-obsidian")
+            resolve("/Users/alice/My Docs").as_deref(),
+            Some("conv-notes")
         );
 
         // Poisoned entries (parent folder's ID cached under child folder) -> MUST be rejected (None -> Fresh)!
-        assert_eq!(resolve("/Users/heyu/Code/fulcrel/maten"), None);
-        assert_eq!(resolve("/Users/heyu/Code/fulcrel/tenon"), None);
-        assert_eq!(resolve("/Users/heyu/Code/fulcrel/vettia"), None);
-        assert_eq!(resolve("/Users/heyu/Code/heyudev/empty"), None);
+        assert_eq!(resolve("/Users/alice/Code/acme/child-a"), None);
+        assert_eq!(resolve("/Users/alice/Code/acme/child-b"), None);
+        assert_eq!(resolve("/Users/alice/Code/acme/child-c"), None);
+        assert_eq!(resolve("/Users/alice/Code/other/empty"), None);
 
         // Poisoned last_conversations.json for a folder that DOES own its own metadata entries -> auto-recovers latest owned ID
         assert_eq!(
-            resolve("/Users/heyu/Code/fulcrel/recover").as_deref(),
+            resolve("/Users/alice/Code/acme/recover").as_deref(),
             Some("conv-recover-new")
         );
 
         // Brand-new conversation not yet flushed to metadata: accepted ONLY when unique across folders
         assert_eq!(
-            resolve("/Users/heyu/Code/tzld/devforge").as_deref(),
+            resolve("/Users/alice/Code/other/devforge").as_deref(),
             Some("conv-brand-new")
         );
-        assert_eq!(resolve("/Users/heyu/Code/tzld/dup-a"), None);
-        assert_eq!(resolve("/Users/heyu/Code/tzld/dup-b"), None);
+        assert_eq!(resolve("/Users/alice/Code/other/dup-a"), None);
+        assert_eq!(resolve("/Users/alice/Code/other/dup-b"), None);
     }
 
     #[test]
@@ -2333,6 +2856,230 @@ mod tests {
             FolderHistoryState::Unknown
         );
 
+        let _ = fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn resolves_pi_exact_folder_session_from_session_header() {
+        let root = std::env::temp_dir().join(format!("breso-pi-hist-{}", uuid::Uuid::new_v4()));
+        let dir_a = root.join("--Users-alice-demo-proj--");
+        let dir_b = root.join("--Users-alice-other-proj--");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        fs::write(
+            dir_a.join("2026-12-18T02-23-22-670Z_sess-a.jsonl"),
+            "{\"type\":\"session\",\"version\":3,\"id\":\"sess-a\",\"timestamp\":\"2026-12-18T02:23:22.670Z\",\"cwd\":\"/Users/alice/demo-proj\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir_b.join("2026-12-18T02-23-22-670Z_sess-b.jsonl"),
+            "{\"type\":\"session\",\"version\":3,\"id\":\"sess-b\",\"timestamp\":\"2026-12-18T02:23:22.670Z\",\"cwd\":\"/Users/alice/other-proj\"}\n",
+        )
+        .unwrap();
+        // Malformed / non-session file is ignored.
+        fs::write(dir_a.join("junk.jsonl"), "{\"type\":\"model_change\"}\n").unwrap();
+
+        assert_eq!(
+            resolve_pi_exact_session_in(&root, "/Users/alice/demo-proj"),
+            Some("sess-a".to_string())
+        );
+        assert_eq!(
+            resolve_pi_exact_session_in(&root, "/Users/alice/other-proj"),
+            Some("sess-b".to_string())
+        );
+        assert_eq!(
+            resolve_pi_exact_session_in(&root, "/Users/alice/no-such-proj"),
+            None
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolves_qwen_exact_folder_session_from_jsonl_header() {
+        let root = std::env::temp_dir().join(format!("breso-qwen-hist-{}", uuid::Uuid::new_v4()));
+        let chats_a = root.join("projects").join("proj-a").join("chats");
+        let chats_b = root.join("projects").join("proj-b").join("chats");
+        fs::create_dir_all(&chats_a).unwrap();
+        fs::create_dir_all(&chats_b).unwrap();
+        fs::write(
+            chats_a.join("11111111-1111-1111-1111-111111111111.jsonl"),
+            "{\"sessionId\":\"11111111-1111-1111-1111-111111111111\",\"cwd\":\"/Users/alice/demo-proj\",\"type\":\"user\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            chats_b.join("22222222-2222-2222-2222-222222222222.jsonl"),
+            "{\"sessionId\":\"22222222-2222-2222-2222-222222222222\",\"cwd\":\"/Users/alice/other-proj\",\"type\":\"user\"}\n",
+        )
+        .unwrap();
+        // Invalid stem and mismatched header are ignored.
+        fs::write(chats_a.join("junk.jsonl"), "{}\n").unwrap();
+        fs::write(
+            chats_a.join("33333333-3333-3333-3333-333333333333.jsonl"),
+            "{\"sessionId\":\"wrong\",\"cwd\":\"/Users/alice/demo-proj-extra\"}\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            resolve_qwen_exact_session_in(&root, "/Users/alice/demo-proj"),
+            SessionLookup::Found("11111111-1111-1111-1111-111111111111".to_string())
+        );
+        assert_eq!(
+            resolve_qwen_exact_session_in(&root, "/Users/alice/other-proj"),
+            SessionLookup::Found("22222222-2222-2222-2222-222222222222".to_string())
+        );
+        assert_eq!(
+            resolve_qwen_exact_session_in(&root, "/Users/alice/no-such-proj"),
+            SessionLookup::NotFound
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parses_cline_session_rows_with_strict_folder_matching() {
+        let keys = agy_strict_cwd_keys("/Users/alice/demo-proj");
+        let rows = "sess-other\t/Users/alice/other-proj\t/Users/alice/other-proj\n\
+                    sess-prefix\t/Users/alice/demo-proj-extra\t/Users/alice/demo-proj-extra\n\
+                    sess-wrong-cwd\t/elsewhere\t/Users/alice/demo-proj\n\
+                    sess-cwd\t/Users/alice/demo-proj\t/Users/alice/demo-proj\n";
+        assert_eq!(
+            parse_cline_session_rows(rows, &keys),
+            Some("sess-cwd".to_string())
+        );
+        // workspace_root is only consulted when cwd is empty, never to cross-match another cwd.
+        assert_eq!(
+            parse_cline_session_rows("sess-empty-cwd\t\t/Users/alice/demo-proj\n", &keys),
+            Some("sess-empty-cwd".to_string())
+        );
+        assert_eq!(
+            parse_cline_session_rows("sess-only\t/elsewhere\t/other\n", &keys),
+            None
+        );
+        // Empty/malformed columns are skipped safely.
+        assert_eq!(parse_cline_session_rows("bad-row\n\t\t\n", &keys), None);
+    }
+
+    #[test]
+    fn resolves_copilot_exact_session_from_workspace_yaml_and_transcript() {
+        let root =
+            std::env::temp_dir().join(format!("breso-copilot-hist-{}", uuid::Uuid::new_v4()));
+        let state = root.join("session-state");
+        let a = state.join("sess-a");
+        let b = state.join("sess-b");
+        let scaffold = state.join("scaffold");
+        let prefix = state.join("sess-prefix");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::create_dir_all(&scaffold).unwrap();
+        fs::create_dir_all(&prefix).unwrap();
+        fs::write(a.join("events.jsonl"), "{\"type\":\"session\"}\n").unwrap();
+        fs::write(
+            a.join("workspace.yaml"),
+            "cwd: /Users/alice/demo-proj\nbranch: main\n",
+        )
+        .unwrap();
+        fs::write(b.join("events.jsonl"), "{\"type\":\"session\"}\n").unwrap();
+        fs::write(
+            b.join("workspace.yaml"),
+            "cwd: \"/Users/alice/other-proj\"\n",
+        )
+        .unwrap();
+        // Scaffold-only folder (no events.jsonl) and prefix-mismatched cwd are ignored.
+        fs::write(
+            scaffold.join("workspace.yaml"),
+            "cwd: /Users/alice/demo-proj\n",
+        )
+        .unwrap();
+        fs::write(prefix.join("events.jsonl"), "{\"type\":\"session\"}\n").unwrap();
+        fs::write(
+            prefix.join("workspace.yaml"),
+            "cwd: /Users/alice/demo-proj-extra\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            resolve_copilot_exact_session_in(&state, "/Users/alice/demo-proj"),
+            SessionLookup::Found("sess-a".to_string())
+        );
+        assert_eq!(
+            resolve_copilot_exact_session_in(&state, "/Users/alice/other-proj"),
+            SessionLookup::Found("sess-b".to_string())
+        );
+        assert_eq!(
+            resolve_copilot_exact_session_in(&state, "/Users/alice/no-such-proj"),
+            SessionLookup::NotFound
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolves_cursor_exact_chat_from_local_store_and_hash() {
+        if !cfg!(windows) {
+            assert_eq!(
+                cursor_cwd_hash("/Users/alice/demo-proj").as_deref(),
+                Some("fda52eab38e4d413a55f503042ea4ddf")
+            );
+        }
+        let root = std::env::temp_dir().join(format!("breso-cursor-hist-{}", uuid::Uuid::new_v4()));
+        let chats_dir = root.join("chats");
+        let old_dir = chats_dir.join("chat-old");
+        let new_dir = chats_dir.join("chat-new");
+        let empty_dir = chats_dir.join("chat-empty");
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::create_dir_all(&new_dir).unwrap();
+        fs::create_dir_all(&empty_dir).unwrap();
+
+        fs::write(old_dir.join("store.db"), "old").unwrap();
+        let old_file = File::open(old_dir.join("store.db")).unwrap();
+        old_file
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(120))
+            .unwrap();
+        drop(old_file);
+        fs::write(new_dir.join("store.db"), "new").unwrap();
+        fs::write(empty_dir.join("store.db"), "").unwrap();
+
+        assert_eq!(
+            resolve_cursor_exact_session_in(&chats_dir),
+            SessionLookup::Found("chat-new".to_string())
+        );
+        assert_eq!(
+            resolve_cursor_exact_session_in(&chats_dir.join("missing")),
+            SessionLookup::NotFound
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolves_kilo_exact_session_from_sqlite_db() {
+        let root = std::env::temp_dir().join(format!("breso-kilo-hist-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let db = root.join("kilo.db");
+        let sql = "CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT NOT NULL, time_updated INTEGER NOT NULL, time_archived INTEGER);\
+                   INSERT INTO session VALUES ('sess-other', NULL, '/Users/alice/other-proj', 500, NULL);\
+                   INSERT INTO session VALUES ('sess-old', NULL, '/Users/alice/demo-proj', 100, NULL);\
+                   INSERT INTO session VALUES ('sess-new', NULL, '/Users/alice/demo-proj', 300, NULL);\
+                   INSERT INTO session VALUES ('sess-archived', NULL, '/Users/alice/demo-proj', 900, 123);\
+                   INSERT INTO session VALUES ('sess-child', 'sess-new', '/Users/alice/demo-proj', 1000, NULL);";
+        let init = platform::background_command("sqlite3")
+            .arg(&db)
+            .arg(sql)
+            .output();
+        let Ok(out) = init else {
+            let _ = fs::remove_dir_all(&root);
+            return;
+        };
+        if !out.status.success() || !db.is_file() {
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+        let keys = agy_strict_cwd_keys("/Users/alice/demo-proj");
+        assert_eq!(
+            query_kilo_sessions_db(&db, &keys),
+            SessionLookup::Found("sess-new".to_string())
+        );
+        let empty_keys = agy_strict_cwd_keys("/Users/alice/no-such-proj");
+        assert_eq!(
+            query_kilo_sessions_db(&db, &empty_keys),
+            SessionLookup::NotFound
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

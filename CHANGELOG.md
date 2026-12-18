@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Expanded CLI Agent Support**:
+  - Added built-in presets, official monochrome brand marks, and documented install/usage for **GitHub Copilot CLI**, **Cursor CLI**, **Qwen Code**, **Amp**, **Cline CLI**, and **Kilo Code**, plus built-in **Pi** support; retired the untouched built-in **Aider** preset.
+  - Exact folder-scoped conversation resume for Qwen (`--resume <id>`), Cursor (`--resume <chatId>`), Cline (`--id <session-id>`), Copilot (`--resume=<session-id>`), and Kilo (`--session <id>`), with folder-scoped fallback where supported and picker args for manual selection; never resumes a conversation from another repository.
+- **Mission Control & Demo Experience**:
+  - Project-grouped fixed-order Mission Control grid, optional status lanes, Waiting Inbox priority queue, multi-select broadcast, official agent sigils, and `Breso --demo` isolated synthetic fleet timeline.
+- **Zero-Server Mobile Remote Control**:
+  - Built-in pure-Rust HTTP + WebSocket PWA with one-time QR pairing, `/api/health` reachability verification, `localhost.run` + `cloudflared` fallback, and stable channels (`Tailscale`, `Cloudflare Fixed Domain`, custom fixed port).
+- **Credential-Safe Auto Titles**:
+  - Auto-title detection blocks passwords/API keys/tokens (including CLI auth prompts and device/OAuth codes) from input and OSC titles, suppresses secret lines across TUI redraws, and repairs leaked non-custom titles on task load.
 - **Cross-platform OS abstraction (`src/core/platform/`) & Windows 10/11 support**:
   - Native Windows shell support for **PowerShell 7 (`pwsh.exe`)**, **Windows PowerShell 5.1 (`powershell.exe`, UTF-8 BOM)**, **Command Prompt (`cmd.exe`)**, and **WSL2 distros (`wsl.exe`)**.
   - Windows System Proxy detection via WinHTTP/WinINet (`WinHttpGetIEProxyConfigForCurrentUser`) with `ProxyOverride` (`;`, `<local>`, `10.*`) bypass rules.
@@ -42,6 +51,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Cross-platform GitHub Actions CI matrix (`macos-latest`, `windows-latest`, `ubuntu-latest`), Windows portable ZIP release bundling + `SHA256SUMS.txt`, `CODE_OF_CONDUCT.md`, Issue & PR templates.
 
 ### Changed
+- Replaced the experimental IM bot integration (Feishu/Telegram/Discord/webhook) with the built-in QR/PWA mobile remote control; deleted `src/core/im_bot.rs` and `docs/IM_REMOTE_SETUP.md`.
 - Replaced the 8ms terminal render polling loop with event-driven `tokio::sync::Notify` wakeups (0 Hz idle CPU).
 - Replaced lock-held PTY writeback with a lock-free bounded writer queue, eliminating resize/DSR deadlocks.
 - Consolidated per-session foreground watcher threads into a single shared background watcher and split UI background timers into independent non-blocking tasks.

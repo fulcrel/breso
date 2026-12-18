@@ -1,3 +1,4 @@
+use crate::credential_guard;
 use crate::hook_server::DeterministicStatus;
 use crate::task_store;
 use std::time::{Duration, Instant};
@@ -20,9 +21,17 @@ pub struct PromptInputCapture {
     state: AnsiInputState,
     buf: String,
     csi_params: String,
+    suppress_line: bool,
 }
 
 impl PromptInputCapture {
+    /// Starts ignoring input until the current line is submitted. Used after the terminal
+    /// shows a password/API-key prompt so a redraw that hides the label cannot leak the input.
+    pub fn suppress_current_line(&mut self) {
+        self.suppress_line = true;
+        self.buf.clear();
+    }
+
     /// Feeds raw PTY input bytes/chars and returns a completed human-typed prompt line if
     /// Enter was pressed. All terminal escape sequences (DECRPM, OSC 10/11 color replies,
     /// cursor reports, mouse SGR, arrow keys, bracketed paste markers) are stripped cleanly.
@@ -35,20 +44,28 @@ impl PromptInputCapture {
                         self.state = AnsiInputState::Esc;
                     }
                     '\r' | '\n' => {
+                        let suppressed = self.suppress_line;
+                        self.suppress_line = false;
                         let line = std::mem::take(&mut self.buf);
-                        if submitted.is_none() {
+                        if !suppressed && submitted.is_none() {
                             if let Some(summary) = summarize_prompt_to_title(&line) {
                                 submitted = Some(summary);
                             }
                         }
                     }
                     '\x08' | '\x7f' => {
-                        self.buf.pop();
+                        if !self.suppress_line {
+                            self.buf.pop();
+                        }
                     }
-                    '\x03' | '\x15' => {
+                    '\x03' => {
+                        self.suppress_line = false;
                         self.buf.clear();
                     }
-                    c if !c.is_control() && self.buf.len() < 200 => {
+                    '\x15' => {
+                        self.buf.clear();
+                    }
+                    c if !self.suppress_line && !c.is_control() && self.buf.len() < 200 => {
                         self.buf.push(c);
                     }
                     _ => {}
@@ -404,6 +421,64 @@ fn is_partial_prefix(tail: &[u8], prefixes: &[&[u8]]) -> bool {
             .any(|p| tail.len() < p.len() && p.starts_with(tail))
 }
 
+/// Capability reply for an OSC 7501 feature-detection query (`ESC ] 7501 ; ? ST`).
+/// Pi, Antigravity CLI and OpenCode/OpenTUI only emit OSC 7501 program-status reports after
+/// the terminal answers this query; Breso advertises every state/kind it can parse.
+pub const OSC7501_CAPABILITY_REPLY: &[u8] =
+    b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\";
+
+/// Scans raw PTY output for OSC 7501 capability queries (`ESC ] 7501 ; ? ... BEL|ST`).
+/// Handles queries split across chunks via `carry` and returns true when at least one
+/// complete query was seen in this chunk. Report sequences (`state=...`) are not queries.
+pub fn extract_osc7501_queries(carry: &mut Vec<u8>, chunk: &[u8]) -> bool {
+    let mut combined = Vec::with_capacity(carry.len() + chunk.len());
+    combined.extend_from_slice(carry);
+    combined.extend_from_slice(chunk);
+    carry.clear();
+
+    const PREFIX: &[u8] = b"\x1b]7501;?";
+    let mut found = false;
+    let mut i = 0;
+    while i < combined.len() {
+        if combined[i] == 0x1b {
+            let tail = &combined[i..];
+            if tail.len() < PREFIX.len() {
+                if PREFIX.starts_with(tail) {
+                    carry.extend_from_slice(tail);
+                    break;
+                }
+            } else if tail.starts_with(PREFIX) {
+                let start = i + PREFIX.len();
+                let mut j = start;
+                let mut end = None;
+                while j < combined.len() {
+                    if combined[j] == 0x07 {
+                        end = Some(j + 1);
+                        break;
+                    }
+                    if combined[j] == 0x1b && combined.get(j + 1) == Some(&b'\\') {
+                        end = Some(j + 2);
+                        break;
+                    }
+                    j += 1;
+                }
+                if let Some(next_i) = end {
+                    found = true;
+                    i = next_i;
+                    continue;
+                } else {
+                    if tail.len() < 512 {
+                        carry.extend_from_slice(tail);
+                    }
+                    break;
+                }
+            }
+        }
+        i += 1;
+    }
+    found
+}
+
 /// Parses standard terminal status protocols from raw PTY output in order:
 /// - OSC 7501 (`ESC ] 7501 ; state=working[:kind=permission...] BEL|ST`)
 /// - OSC 9;4  (`ESC ] 9 ; 4 ; <state>[;<progress>] BEL|ST`)
@@ -603,7 +678,10 @@ pub fn sanitize_auto_title(raw: &str) -> Option<String> {
             '✳', '•', '·', '●', '⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏', ' ',
         ])
         .trim();
-    if cleaned.chars().count() < 2 || !is_plausible_human_title(cleaned) {
+    if cleaned.chars().count() < 2
+        || credential_guard::is_sensitive_auto_title(cleaned)
+        || !is_plausible_human_title(cleaned)
+    {
         return None;
     }
     let lower = cleaned.to_ascii_lowercase();
@@ -633,7 +711,13 @@ pub fn sanitize_auto_title(raw: &str) -> Option<String> {
             | "codex"
             | "gemini"
             | "opencode"
-            | "aider"
+            | "pi"
+            | "copilot"
+            | "cursor-agent"
+            | "qwen"
+            | "amp"
+            | "cline"
+            | "kilo"
             | "node"
             | "python"
             | "python3"
@@ -692,7 +776,11 @@ pub fn sanitize_auto_title(raw: &str) -> Option<String> {
 /// Turns the user's first substantive prompt line into a short, readable sidebar title.
 pub fn summarize_prompt_to_title(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.chars().count() < 4 || !is_plausible_human_title(trimmed) {
+    if trimmed.chars().count() < 4
+        || !credential_guard::looks_like_natural_prompt(trimmed)
+        || credential_guard::is_sensitive_auto_title(trimmed)
+        || !is_plausible_human_title(trimmed)
+    {
         return None;
     }
     let lower = trimmed.to_ascii_lowercase();
@@ -770,6 +858,33 @@ mod tests {
     }
 
     #[test]
+    fn rejects_credentials_and_secret_prompts_as_titles() {
+        assert!(summarize_prompt_to_title("sk-ant-api03-AbCdEf1234567890abcdef").is_none());
+        assert!(summarize_prompt_to_title("ANTHROPIC_API_KEY=sk-test-1234567890").is_none());
+        assert!(summarize_prompt_to_title("cline --api-key sk-123456789012").is_none());
+        assert!(summarize_prompt_to_title("password=hunter2").is_none());
+        assert!(summarize_prompt_to_title("hunter2").is_none());
+        assert!(summarize_prompt_to_title("mypassword").is_none());
+        assert!(summarize_prompt_to_title("Correct horse battery staple").is_some());
+        assert!(sanitize_auto_title("sk-ant-api03-AbCdEf1234567890abcdef").is_none());
+        assert!(sanitize_auto_title("ghp_1234567890abcdefABCDEF1234567890").is_none());
+        assert!(sanitize_auto_title("ANTHROPIC_API_KEY=sk-test-1234567890").is_none());
+        assert!(sanitize_auto_title("Password:").is_none());
+        assert!(sanitize_auto_title("Enter your API key:").is_none());
+        assert!(sanitize_auto_title("Enter code: ABCD-1234").is_none());
+        assert!(sanitize_auto_title("API Key").is_none());
+        // Normal prose mentioning auth terms is still usable.
+        assert_eq!(
+            summarize_prompt_to_title("Fix password reset flow").as_deref(),
+            Some("Fix password reset flow")
+        );
+        assert_eq!(
+            sanitize_auto_title("Fix API key rotation").as_deref(),
+            Some("Fix API key rotation")
+        );
+    }
+
+    #[test]
     fn summarizes_first_prompt_concisely() {
         assert!(summarize_prompt_to_title("ls").is_none());
         assert!(summarize_prompt_to_title("/help").is_none());
@@ -796,6 +911,26 @@ mod tests {
         let mut cap2 = PromptInputCapture::default();
         assert!(cap2.feed("\x1b[?2026;").is_none());
         assert!(cap2.feed("0$y排查登录超时问题\r").as_deref() == Some("排查登录超时问题"));
+    }
+
+    #[test]
+    fn suppressed_secret_line_survives_redraw_until_enter() {
+        let mut cap = PromptInputCapture::default();
+        cap.suppress_current_line();
+        assert!(cap.feed("correct horse ").is_none());
+        assert!(cap.feed("battery staple\r").is_none());
+        assert_eq!(
+            cap.feed("Fix login timeout\r").as_deref(),
+            Some("Fix login timeout")
+        );
+
+        // Ctrl+C cancels the suppressed line so the next prompt can be titled normally.
+        cap.suppress_current_line();
+        assert!(cap.feed("\x03").is_none());
+        assert_eq!(
+            cap.feed("Check billing flow\r").as_deref(),
+            Some("Check billing flow")
+        );
     }
 
     #[test]
@@ -846,6 +981,29 @@ mod tests {
         tracker.note_input("\r", t_sub);
         assert!(tracker.note_output(b"Thinking... 1s\r\n", t_sub + Duration::from_millis(200)));
         assert!(tracker.note_output(b"Thinking... 2s\r\n", t_sub + Duration::from_millis(1600)));
+    }
+
+    #[test]
+    fn answers_osc7501_capability_queries_across_split_chunks() {
+        let mut carry = Vec::new();
+        assert!(!extract_osc7501_queries(&mut carry, b"hello \x1b]7501;"));
+        assert!(!OSC7501_CAPABILITY_REPLY.is_empty());
+        assert!(!extract_osc7501_queries(&mut carry, b"state=working\x07"));
+        assert!(extract_osc7501_queries(&mut carry, b"\x1b]7501;?\x1b\\"));
+        assert!(extract_osc7501_queries(
+            &mut carry,
+            b"\x1b]7501;?:states=idle,working\x07junk"
+        ));
+        assert!(!extract_osc7501_queries(
+            &mut carry,
+            b"\x1b]7501;state=done\x07"
+        ));
+        // Prefix split with no terminator yet is carried forward safely.
+        assert!(!extract_osc7501_queries(&mut carry, b"\x1b]7501;?"));
+        assert!(extract_osc7501_queries(&mut carry, b"\x07"));
+        let reply = std::str::from_utf8(OSC7501_CAPABILITY_REPLY).unwrap();
+        assert!(reply.starts_with("\x1b]7501;?:states="));
+        assert!(reply.ends_with("\x1b\\"));
     }
 
     #[test]

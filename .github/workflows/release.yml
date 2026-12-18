@@ -103,11 +103,13 @@ jobs:
           body: |
             ## Breso ${{ github.ref_name }}
 
-            Pure-Rust native GPU desktop workspace for parallel CLI coding agents (`Claude Code`, `Codex`, `Gemini CLI`, `Antigravity (agy)`, `OpenCode`, `Aider`, custom CLIs) — built with `GPUI` + `alacritty_terminal`, strictly zero telemetry.
+            Pure-Rust native GPU desktop workspace for parallel CLI coding agents (`Claude Code`, `Codex`, `Gemini CLI`, `Antigravity (agy)`, `OpenCode`, `Pi`, `GitHub Copilot CLI`, `Cursor CLI`, `Qwen Code`, `Amp`, `Cline CLI`, `Kilo Code`, custom CLIs) — built with `GPUI` + `alacritty_terminal`, strictly zero telemetry.
 
             ### Highlights
-            - **Native GPU Multi-Agent Workspace**: Metal (macOS) / DirectX 11 (Windows) / Vulkan (Linux), 0 Hz idle CPU, native CJK IME, Mission Control & Waiting Inbox, strict per-folder session resume.
-            - **Zero-Port IM Bot Mobile Remote Control**: Control desktop & SSH agents natively from **Telegram**, **Feishu / Lark (Outbound WS + Interactive Cards)**, **Discord**, or **Generic Webhook** — 100% outbound, zero public ports, one-time 6-digit `/pair` binding, `/list`, `/use`, `/tail`, `/diff`, `/projects`, `/new`, and optional macOS `caffeinate -i` sleep prevention.
+            - **Native GPU Multi-Agent Workspace**: Metal (macOS) / DirectX 11 (Windows) / Vulkan (Linux), 0 Hz idle CPU, native CJK IME, project-grouped Mission Control & Waiting Inbox, broadcast, and strict per-folder session resume across 12 CLI agents.
+            - **Isolated Demo Mode**: `Breso --demo` launches a zero-config synthetic fleet showcase without touching real config, tasks, or projects.
+            - **Credential-Safe Auto Titles**: Passwords and API keys entered at CLI auth prompts are never used or persisted as task titles; leaked legacy auto-titles are repaired on load.
+            - **Zero-Server Mobile Remote Control**: 1-click QR scan PWA with `/api/health` reachability verification (`localhost.run` + `cloudflared` fallback), plus `Settings → Mobile Remote` stable channels (**Tailscale**, **Cloudflare Fixed Domain**, and **Custom Fixed Port** for `frp` / `ngrok` / `Caddy` / `Nginx`).
             - **Zero-Server Remote SSH & Git Worktree**: Connect to SSH hosts via `~/.ssh/config` + OS Keychain/Credential Manager (`SSH_ASKPASS`), optional Git Worktree isolation, per-task companion shell, and local CLI IPC (`Breso list|new|send|tail|focus`).
             - **Orthogonal `Changes` / `Links` / `Files` Drawer**: Unified Diff, Quick Commit/Push/PR, syntax highlighting, Markdown/JSON preview, local HTML preview server, and per-session hot-switchable HTTP/SOCKS5 proxy router.
 

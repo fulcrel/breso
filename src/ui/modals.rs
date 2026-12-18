@@ -2,19 +2,18 @@ use crate::artifacts::{
     is_safe_http_url, open_path_in_system, open_url_in_browser, parse_file_uri, reveal_in_finder,
     ChangeKind, DiffLineKind, FileDiffPreview, FilePreview,
 };
-use crate::im_bot::ImBotStatus;
 use crate::local_preview::{is_browser_previewable_path, open_local_html_preview};
 use crate::models::{
-    AgentHookKind, AppSkin, ExternalTerminalKind, ImBotKind, LaunchMode, ProxyMode, SessionStatus,
-    UiLanguage,
+    AgentHookKind, AppSkin, ExternalTerminalKind, LaunchMode, ProxyMode, RemoteTransportKind,
+    SessionStatus, UiLanguage,
 };
 use crate::platform;
 use crate::pty_shell::FolderHistoryState;
+use crate::remote_control::RemoteServerPhase;
 use crate::themes;
 use crate::ui::code_highlight::{
     format_json_pretty, highlight_code_line, parse_markdown_blocks, CodeLanguage, MdBlock, MdInline,
 };
-use crate::ui::icons::{icon, IconKind};
 use crate::ui::workspace::{
     external_kind_label, ActiveModal, BresoWorkspace, QuickSwitchItem, RemoteAgentProbeState,
     SettingsTab,
@@ -110,6 +109,9 @@ impl BresoWorkspace {
                 .into_any_element(),
             ActiveModal::RemoteControl => self
                 .render_remote_control_modal(max_w, max_h, cx)
+                .into_any_element(),
+            ActiveModal::Broadcast { targets } => self
+                .render_broadcast_modal(&targets, max_w, max_h, cx)
                 .into_any_element(),
         };
 
@@ -344,18 +346,7 @@ impl BresoWorkspace {
                             }),
                         ))
                     }),
-            )
-            .when(is_git_repo && !is_ssh_project && use_worktree, |d| {
-                d.child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(palette::status_running())
-                        .child(lang.t(
-                            "Creates an isolated branch & directory under ~/.config/breso/worktrees/ so parallel agents never overwrite each other.",
-                            "将在 ~/.config/breso/worktrees/ 创建独立分支与目录，多 Agent 并行绝不互相覆盖文件。",
-                        )),
-                )
-            });
+            );
 
         let agents_max_h = (max_h - px(185.0)).clamp(px(140.0), px(360.0));
         let mut agents_list = div()
@@ -433,7 +424,11 @@ impl BresoWorkspace {
                 } else {
                     format!("Interactive {}", platform::default_shell_short_label())
                 }
-            } else if launch_mode == LaunchMode::ContinueLast && !agent.resume_args.is_empty() {
+            } else if launch_mode == LaunchMode::ContinueLast
+                && (!agent.resume_args.is_empty()
+                    || folder_history.get(&agent.id).copied()
+                        == Some(FolderHistoryState::HasHistory))
+            {
                 match (!is_ssh_project).then(|| {
                     folder_history
                         .get(&agent.id)
@@ -444,7 +439,11 @@ impl BresoWorkspace {
                         let args_str = match agent.id.as_str() {
                             "agy" => "--conversation <id>".to_string(),
                             "codex" => "resume <id>".to_string(),
-                            "opencode" => "--session <id>".to_string(),
+                            "opencode" | "pi" => "--session <id>".to_string(),
+                            "cursor" | "qwen" => "--resume <id>".to_string(),
+                            "kilo" => "--session <id>".to_string(),
+                            "copilot" => "--resume=<id>".to_string(),
+                            "cline" => "--id <id>".to_string(),
                             _ => agent.resume_args.join(" "),
                         };
                         if lang.is_zh() {
@@ -682,37 +681,17 @@ impl BresoWorkspace {
                     .items_center()
                     .justify_between()
                     .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .text_size(px(14.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(palette::text_primary())
-                                    .child(if is_editing {
-                                        lang.t("Edit Remote SSH Connection", "编辑远程 SSH 连接")
-                                    } else {
-                                        lang.t("Connect Remote SSH Project", "连接远程 SSH 项目")
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(palette::text_muted())
-                                    .child(if lang.is_zh() {
-                                        format!(
-                                            "零远端服务 · 密钥走 OpenSSH，可选密码安全存入 {}",
-                                            platform::keychain_display_name()
-                                        )
-                                    } else {
-                                        format!(
-                                            "Zero remote server · Keys via OpenSSH, optional password in {}",
-                                            platform::keychain_display_name()
-                                        )
-                                    }),
-                            ),
+                        div().flex().flex_col().gap(px(2.0)).child(
+                            div()
+                                .text_size(px(14.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette::text_primary())
+                                .child(if is_editing {
+                                    lang.t("Edit Remote SSH Connection", "编辑远程 SSH 连接")
+                                } else {
+                                    lang.t("Connect Remote SSH Project", "连接远程 SSH 项目")
+                                }),
+                        ),
                     )
                     .child(
                         div()
@@ -1342,8 +1321,8 @@ impl BresoWorkspace {
             }
         } else {
             lang.t(
-                "No local iTerm2 profile detected (using classic iTerm2 Default Dark fallback).",
-                "未检测到本机 iTerm2 配置（当前使用经典 iTerm2 默认暗色方案）。",
+                "No local iTerm2 profile detected",
+                "未检测到本机 iTerm2 配置",
             )
             .to_string()
         };
@@ -2182,13 +2161,7 @@ impl BresoWorkspace {
                         div()
                             .text_size(px(11.0))
                             .text_color(palette::text_muted())
-                            .child(if lang.is_zh() {
-                                format!("严格零遥测 · 配置仅保存在本地 {config_dir_str}")
-                            } else {
-                                format!(
-                                    "Strictly zero telemetry · Config stored locally at {config_dir_str}"
-                                )
-                            }),
+                            .child(format!("Config · {config_dir_str}")),
                     ),
             )
             .child(
@@ -2474,438 +2447,70 @@ impl BresoWorkspace {
             .child(probe_box)
     }
 
-    /// Quick IM Bot Remote Control popover opened from the topbar smartphone icon.
-    /// Zero public ports, zero flaky free tunnels — purely outbound IM Bot control & status.
-    pub(crate) fn render_remote_control_modal(
-        &self,
-        max_w: Pixels,
-        max_h: Pixels,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn render_settings_remote(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = self.config.language;
         let chrome = self.chrome();
-        let im_snap = self.im_bot_manager.as_ref().map(|m| m.snapshot());
-        let enabled_kinds: Vec<ImBotKind> = ImBotKind::ALL
-            .into_iter()
-            .filter(|&k| self.config.remote_control.im_bots.get(k).enabled)
-            .collect();
+        let selected = match self.config.remote_control.preferred_transport {
+            RemoteTransportKind::LanDirect => RemoteTransportKind::CloudflareTunnel,
+            other => other,
+        };
+        let port_preview = self
+            .remote_local_port_input
+            .read(cx)
+            .text()
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p >= 1024)
+            .unwrap_or_else(|| self.config.remote_control.effective_fixed_local_port());
 
-        let body: AnyElement = if enabled_kinds.is_empty() {
-            div()
-                .w_full()
-                .py_6()
-                .px_4()
-                .rounded(px(14.0))
-                .bg(chrome.app_bg)
-                .border_1()
-                .border_color(chrome.border)
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap_3()
-                .child(icon(IconKind::Smartphone, 26.0, chrome.accent))
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(chrome.text_primary)
-                        .child(lang.t(
-                            "Control Agents from Your IM App",
-                            "通过常用 IM 机器人远程操控 Agent",
-                        )),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(chrome.text_muted)
-                        .child(lang.t(
-                            "Telegram · Feishu/Lark · Discord · Generic Webhook. 100% outbound — zero public ports, native mobile push alerts.",
-                            "支持 Telegram、飞书/Lark、Discord、通用 Webhook。纯桌面出站建连，零公网端口暴露，自带原生锁屏推送与语音输入。",
-                        )),
-                )
-                .child(
-                    div()
-                        .px_4()
-                        .py_1p5()
-                        .rounded(px(8.0))
-                        .bg(chrome.cta_bg)
-                        .shadow_sm()
-                        .cursor_pointer()
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(chrome.cta_fg)
-                        .hover(|s| s.opacity(0.90))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _w, cx| {
-                                this.open_remote_settings(cx);
-                                cx.stop_propagation();
-                            }),
-                        )
-                        .child(lang.t("Configure IM Bots →", "去配置 IM 机器人 →")),
-                )
-                .into_any_element()
-        } else {
-            let mut rows = div().w_full().flex().flex_col().gap_1p5();
-            for k in &enabled_kinds {
-                let ch = self.config.remote_control.im_bots.get(*k);
-                let st = im_snap
-                    .as_ref()
-                    .and_then(|s| s.statuses.get(k))
-                    .cloned()
-                    .unwrap_or(ImBotStatus::Stopped);
-                let (dot_col, st_txt) = match st {
-                    ImBotStatus::Online => (
-                        palette::status_running(),
-                        if *k == ImBotKind::Webhook {
-                            lang.t("Ready", "就绪").to_string()
-                        } else if lang.is_zh() {
-                            format!("在线 · {} 已授权", ch.allowed_ids.len())
-                        } else {
-                            format!("Online · {} paired", ch.allowed_ids.len())
-                        },
-                    ),
-                    ImBotStatus::Connecting => (
-                        palette::diff_amber(),
-                        lang.t("Connecting…", "连接中…").to_string(),
-                    ),
-                    ImBotStatus::Error(e) => (palette::status_danger(), e),
-                    ImBotStatus::Stopped => {
-                        (chrome.text_muted, lang.t("Stopped", "已停止").to_string())
-                    }
-                };
-                let kind_click = *k;
-                rows = rows.child(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .rounded(px(9.0))
-                        .bg(chrome.app_bg)
-                        .border_1()
-                        .border_color(chrome.border)
-                        .cursor_pointer()
-                        .hover(|s| s.border_color(chrome.border_strong))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _w, cx| {
-                                this.select_im_bot_kind(kind_click, cx);
-                                this.open_remote_settings(cx);
-                                cx.stop_propagation();
-                            }),
-                        )
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(dot_col))
-                                .child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(chrome.text_primary)
-                                        .child(k.label(lang.is_zh())),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(chrome.text_secondary)
-                                .truncate()
-                                .child(st_txt),
-                        ),
-                );
-            }
+        let channels: [(RemoteTransportKind, &str, &str); 4] = [
+            (
+                RemoteTransportKind::CloudflareTunnel,
+                lang.t("Auto (Zero-Config)", "自动零配置（默认）"),
+                lang.t(
+                    "localhost.run → cloudflared fallback",
+                    "localhost.run → cloudflared 自动兜底",
+                ),
+            ),
+            (
+                RemoteTransportKind::Tailscale,
+                lang.t("Tailscale (24/7 Private)", "Tailscale（固定私有 HTTPS）"),
+                lang.t(
+                    "tailscale serve · phone on same tailnet",
+                    "tailscale serve · 手机需在同一 Tailscale 网络",
+                ),
+            ),
+            (
+                RemoteTransportKind::CloudflareNamed,
+                lang.t("Cloudflare Fixed Domain", "Cloudflare 固定域名"),
+                lang.t(
+                    "Cloudflare Zero Trust Tunnel Token",
+                    "Cloudflare Zero Trust Tunnel Token",
+                ),
+            ),
+            (
+                RemoteTransportKind::CustomUrl,
+                lang.t(
+                    "Custom Fixed Port (frp / ngrok / Nginx)",
+                    "自定义固定端口（frp / ngrok / Caddy）",
+                ),
+                lang.t(
+                    "127.0.0.1:<port> + your public HTTPS URL",
+                    "127.0.0.1:<port> + 自有公网 HTTPS 入口",
+                ),
+            ),
+        ];
 
-            let has_bidirectional = enabled_kinds.iter().any(|&k| k != ImBotKind::Webhook);
-            let pair_box = im_snap.as_ref().filter(|_| has_bidirectional).map(|s| {
-                let code = s.pairing_code.clone();
-                let cmd_copy = format!("/pair {code}");
+        let mut channel_list = div().flex().flex_col().gap_1p5();
+        for (kind, title, desc) in channels {
+            let active = selected == kind;
+            channel_list = channel_list.child(
                 div()
                     .w_full()
                     .px_3()
                     .py_2()
-                    .rounded(px(9.0))
-                    .bg(chrome.surface)
-                    .border_1()
-                    .border_color(chrome.border)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .text_color(chrome.text_muted)
-                                    .child(lang.t(
-                                        "1-time pairing code (send to your bot)",
-                                        "一次性授权配对码（发给机器人）",
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .font_family(self.font_family.clone())
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(chrome.accent)
-                                    .child(format!("/pair {code}")),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(preview_action_btn(
-                                lang.t("Copy", "复制"),
-                                false,
-                                chrome,
-                                cx.listener(move |this, _, _w, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        cmd_copy.clone(),
-                                    ));
-                                    let msg =
-                                        this.t("Copied /pair command", "已复制 /pair 配对指令");
-                                    this.set_toast(msg, false, cx);
-                                    cx.stop_propagation();
-                                }),
-                            ))
-                            .child(preview_action_btn(
-                                lang.t("Rotate", "刷新"),
-                                false,
-                                chrome,
-                                cx.listener(|this, _, _w, cx| {
-                                    this.refresh_im_bot_pairing_code(cx);
-                                    cx.stop_propagation();
-                                }),
-                            )),
-                    )
-            });
-
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap_2p5()
-                .child(rows)
-                .when_some(pair_box, |d, el| d.child(el))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .pt_1()
-                        .child(preview_action_btn(
-                            lang.t("Manage Channels…", "管理通道设置…"),
-                            false,
-                            chrome,
-                            cx.listener(|this, _, _w, cx| {
-                                this.open_remote_settings(cx);
-                                cx.stop_propagation();
-                            }),
-                        ))
-                        .child(preview_action_btn(
-                            lang.t("Reconnect All", "全部重连"),
-                            false,
-                            chrome,
-                            cx.listener(|this, _, window, cx| {
-                                this.restart_im_bot_manager(window, cx);
-                                let msg =
-                                    this.t("Reconnecting IM bots…", "正在重连已启用的 IM 机器人…");
-                                this.set_toast(msg, false, cx);
-                                cx.stop_propagation();
-                            }),
-                        )),
-                )
-                .into_any_element()
-        };
-
-        div()
-            .w(px(380.0))
-            .max_w(max_w)
-            .max_h(max_h)
-            .p_4()
-            .rounded(px(16.0))
-            .bg(chrome.surface_raised)
-            .border_1()
-            .border_color(chrome.border_strong)
-            .shadow_lg()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .on_mouse_down(MouseButton::Left, |_, _w, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(icon(IconKind::Smartphone, 15.5, chrome.accent))
-                            .child(
-                                div()
-                                    .text_size(px(14.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(chrome.text_primary)
-                                    .child(lang.t("IM Remote Control", "IM 远程控制")),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w(px(24.0))
-                            .h(px(24.0))
-                            .rounded(px(6.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .text_size(px(12.0))
-                            .text_color(chrome.text_muted)
-                            .hover(|s| s.bg(chrome.surface_hover).text_color(chrome.text_primary))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    this.close_modal(window, cx);
-                                    cx.stop_propagation();
-                                }),
-                            )
-                            .child("✕"),
-                    ),
-            )
-            .child(body)
-    }
-
-    fn render_settings_remote(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let lang = self.config.language;
-        let prevent_sleep = self.config.remote_control.prevent_sleep_while_active;
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(self.render_settings_im_bots(cx))
-            .child(
-                div()
-                    .p_3()
                     .rounded(px(8.0))
-                    .bg(palette::surface())
-                    .border_1()
-                    .border_color(palette::border())
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(palette::text_primary())
-                                    .child(lang.t(
-                                        "Prevent Sleep While IM Bots Are Active",
-                                        "IM 机器人运行时防止电脑休眠",
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(palette::text_muted())
-                                    .child(lang.t(
-                                        "Keeps macOS awake (`caffeinate -i`) so bots stay reachable when you step away.",
-                                        "在 macOS 下自动运行防休眠守护，出门在外时确保机器人持续在线。",
-                                    )),
-                            ),
-                    )
-                    .child(mode_pill(
-                        if prevent_sleep {
-                            lang.t("On", "已开启")
-                        } else {
-                            lang.t("Off", "已关闭")
-                        },
-                        prevent_sleep,
-                        cx.listener(|this, _, window, cx| {
-                            this.toggle_remote_prevent_sleep(window, cx);
-                            cx.stop_propagation();
-                        }),
-                    )),
-            )
-            .child(
-                div()
-                    .p_3()
-                    .rounded(px(8.0))
-                    .bg(palette::surface())
-                    .border_1()
-                    .border_color(palette::border())
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette::text_muted())
-                            .child(lang.t("SUPPORTED IM COMMANDS", "支持的 IM 远程指令")),
-                    )
-                    .child(
-                        div()
-                            .font_family(self.font_family.clone())
-                            .text_size(px(10.5))
-                            .text_color(palette::text_secondary())
-                            .child(lang.t(
-                                "/list · /use <num> · /tail · /diff · /projects · /new <proj> [agent] [prompt] · /yes /no /1 /2 /3 /stop · or send plain text directly",
-                                "/list 查看任务 · /use <编号> 切换 · /tail 最新输出 · /diff 代码变更 · /projects 项目 · /new <项目> [agent] [指令] 新建 · /yes /no /1 /2 /3 /stop · 或直接发文字",
-                            )),
-                    ),
-            )
-    }
-
-    fn render_settings_im_bots(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let lang = self.config.language;
-        let chrome = self.chrome();
-        let kind = self.im_bot_selected_kind;
-        let ch_cfg = self.config.remote_control.im_bots.get(kind);
-        let im_snap = self.im_bot_manager.as_ref().map(|m| m.snapshot());
-
-        let mut platform_row = div().flex().flex_wrap().items_center().gap_1p5();
-        for k in ImBotKind::ALL {
-            let active = k == kind;
-            let k_cfg = self.config.remote_control.im_bots.get(k);
-            let st_dot = im_snap
-                .as_ref()
-                .and_then(|s| s.statuses.get(&k))
-                .map(|st| match st {
-                    ImBotStatus::Online => palette::status_running(),
-                    ImBotStatus::Connecting => palette::diff_amber(),
-                    ImBotStatus::Error(_) => palette::status_danger(),
-                    ImBotStatus::Stopped => palette::text_muted(),
-                })
-                .filter(|_| k_cfg.enabled);
-
-            platform_row = platform_row.child(
-                div()
-                    .px_2p5()
-                    .py_1()
-                    .rounded(px(7.0))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
                     .bg(if active {
                         palette::accent_soft()
                     } else {
@@ -2917,382 +2522,133 @@ impl BresoWorkspace {
                     } else {
                         palette::border()
                     })
+                    .cursor_pointer()
                     .hover(|s| s.border_color(palette::accent_border()))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _w, cx| {
-                            this.select_im_bot_kind(k, cx);
+                            this.set_remote_transport(kind, cx);
                             cx.stop_propagation();
                         }),
                     )
-                    .when_some(st_dot, |d, col| {
-                        d.child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(col))
-                    })
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .font_weight(if active {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .text_color(if active {
-                                palette::accent()
-                            } else {
-                                palette::text_primary()
-                            })
-                            .child(k.label(lang.is_zh())),
-                    ),
-            );
-        }
-
-        let (primary_lbl, secondary_lbl_opt, setup_hint) = match kind {
-            ImBotKind::Telegram => (
-                lang.t("BOT TOKEN (FROM @BOTFATHER)", "BOT TOKEN（来自 @BotFather）"),
-                Some(lang.t(
-                    "OPTIONAL HTTP PROXY (E.G. HTTP://127.0.0.1:7897)",
-                    "可选 HTTP 代理（例如 http://127.0.0.1:7897，直连可留空）",
-                )),
-                lang.t(
-                    "Uses outbound HTTPS Long Polling (zero public URL needed). Supports inline approval buttons.",
-                    "桌面端主动 HTTPS 长轮询（无需公网域名），支持原生审批按钮与锁屏通知。",
-                ),
-            ),
-            ImBotKind::Feishu => (
-                lang.t("APP ID (CLI_...)", "APP ID（cli_...）"),
-                Some(lang.t("APP SECRET", "APP SECRET")),
-                lang.t(
-                    "Outbound Long Connection WebSocket + Interactive Card buttons (zero public server needed).",
-                    "走飞书官方长连接出站通道，支持原生交互式卡片与按钮审批（无需任何公网服务器）。",
-                ),
-            ),
-            ImBotKind::Discord => (
-                lang.t("BOT TOKEN (DISCORD DEVELOPER PORTAL)", "BOT TOKEN（Discord 开发者后台）"),
-                None,
-                lang.t(
-                    "Enable 'Message Content Intent' in Bot settings. Uses outbound Gateway WebSocket with interactive buttons.",
-                    "需在 Discord Bot 设置中开启 Message Content Intent；走桌面出站 Gateway 长连接，支持按钮审批。",
-                ),
-            ),
-            ImBotKind::Webhook => (
-                lang.t(
-                    "WEBHOOK URL (WECOM / DINGTALK / FEISHU / CUSTOM)",
-                    "WEBHOOK 地址（支持企微群机器人 / 钉钉 / 飞书 / 自定义 JSON）",
-                ),
-                None,
-                lang.t(
-                    "1-way push alerts when any background agent waits for approval or finishes a turn (auto-detects WeCom markdown).",
-                    "单向推送提醒：后台 Agent 等待审批或完成任务时自动发送通知，自动适配企业微信 Markdown 格式。",
-                ),
-            ),
-        };
-
-        let cur_status = im_snap
-            .as_ref()
-            .and_then(|s| s.statuses.get(&kind))
-            .cloned()
-            .unwrap_or(ImBotStatus::Stopped);
-        let (st_col, st_lbl) = match &cur_status {
-            ImBotStatus::Online => (
-                palette::status_running(),
-                lang.t("Online", "在线").to_string(),
-            ),
-            ImBotStatus::Connecting => (
-                palette::diff_amber(),
-                lang.t("Connecting…", "连接中…").to_string(),
-            ),
-            ImBotStatus::Error(e) => (
-                palette::status_danger(),
-                if lang.is_zh() {
-                    format!("异常：{e}")
-                } else {
-                    format!("Error: {e}")
-                },
-            ),
-            ImBotStatus::Stopped => (
-                palette::text_muted(),
-                lang.t("Stopped", "未启用").to_string(),
-            ),
-        };
-
-        let pair_code_opt = im_snap
-            .as_ref()
-            .map(|s| s.pairing_code.clone())
-            .filter(|_| kind != ImBotKind::Webhook && ch_cfg.enabled);
-
-        let vault_name = platform::keychain_display_name();
-        let vault_badge = if lang.is_zh() {
-            format!("🔒 {vault_name} 加密存储")
-        } else {
-            format!("🔒 Stored in {vault_name}")
-        };
-        let reveal_lbl = if self.im_bot_reveal_secrets {
-            lang.t("Hide", "隐藏")
-        } else {
-            lang.t("Show", "显示")
-        };
-
-        struct GuideStep<'a> {
-            title: &'a str,
-            detail: &'a str,
-            copy_chips: &'a [&'static str],
-        }
-
-        let (guide_summary, portal_opt, guide_steps): (
-            &str,
-            Option<(&str, &str)>,
-            Vec<GuideStep<'_>>,
-        ) = match kind {
-            ImBotKind::Telegram => (
-                lang.t("Setup Guide · 3 steps (~30s)", "配置步骤 · 3 步（约 30 秒）"),
-                Some((
-                    lang.t("Open @BotFather ↗", "打开 @BotFather ↗"),
-                    "https://t.me/BotFather",
-                )),
-                vec![
-                    GuideStep {
-                        title: lang.t("Create bot via @BotFather", "通过 @BotFather 创建机器人"),
-                        detail: lang.t(
-                            "Send /newbot and copy the returned HTTP API Token.",
-                            "私聊官方 @BotFather 发送 /newbot，复制返回的 Bot Token。",
-                        ),
-                        copy_chips: &["/newbot"],
-                    },
-                    GuideStep {
-                        title: lang.t("Paste Token & Enable", "填入 Token 并启动"),
-                        detail: lang.t(
-                            "Optionally add a local HTTP proxy (e.g. http://127.0.0.1:7897) if behind a firewall.",
-                            "国内网络可在第二栏填本地 HTTP 代理（如 http://127.0.0.1:7897），然后点击启动。",
-                        ),
-                        copy_chips: &[],
-                    },
-                    GuideStep {
-                        title: lang.t("Pair in private chat", "私聊机器人完成配对"),
-                        detail: lang.t(
-                            "Send the 6-digit /pair <CODE> shown below to your bot.",
-                            "打开刚才创建的机器人私聊窗口，发送下方显示的 6 位 /pair <配对码>。",
-                        ),
-                        copy_chips: &[],
-                    },
-                ],
-            ),
-            ImBotKind::Feishu => {
-                let (portal_lbl, portal_url) = if ch_cfg.international {
-                    (
-                        lang.t("Open Lark Console ↗", "打开 Lark 开放平台 ↗"),
-                        "https://open.larksuite.com/app",
-                    )
-                } else {
-                    (
-                        lang.t("Open Feishu Console ↗", "打开飞书开放平台 ↗"),
-                        "https://open.feishu.cn/app",
-                    )
-                };
-                (
-                    lang.t("Setup Guide · 4 steps (~3 min)", "配置步骤 · 4 步（约 3 分钟）"),
-                    Some((portal_lbl, portal_url)),
-                    vec![
-                        GuideStep {
-                            title: lang.t("Create Custom App & enable Bot", "创建自建应用并开启机器人"),
-                            detail: lang.t(
-                                "Add the 'Bot' capability, then copy App ID & App Secret below and click Enable FIRST.",
-                                "在「添加应用能力」开启机器人；复制 App ID 与 App Secret 填入下方，先点击启动建立长连接。",
-                            ),
-                            copy_chips: &[],
-                        },
-                        GuideStep {
-                            title: lang.t("Grant 3 messaging permissions", "在「权限管理」开通 3 项权限（点标签复制）"),
-                            detail: lang.t(
-                                "No extra permission is needed for card button callbacks.",
-                                "卡片按钮无需额外权限，仅需以下 3 项基础消息权限：",
-                            ),
-                            copy_chips: &[
-                                "im:message",
-                                "im:message.p2p_msg:readonly",
-                                "im:message:send_as_bot",
-                            ],
-                        },
-                        GuideStep {
-                            title: lang.t("Subscribe Event & Card Callback (Long Connection)", "在「事件与回调」开启长连接并添加 2 项"),
-                            detail: lang.t(
-                                "Choose 'Long Connection' in BOTH Event Subscriptions & Callbacks (Breso must be Online first).",
-                                "「事件配置」与「回调配置」均选「使用长连接」：前者加消息事件，后者加卡片按钮回调（需先启动 Breso）：",
-                            ),
-                            copy_chips: &["im.message.receive_v1", "card.action.trigger"],
-                        },
-                        GuideStep {
-                            title: lang.t("Publish version & pair", "发布版本并私聊配对"),
-                            detail: lang.t(
-                                "Create & publish an app version in Version Management, then DM your bot with /pair <CODE>.",
-                                "在「版本管理与发布」创建并发布版本（发布后生效），再在飞书私聊机器人发 /pair <配对码>。",
-                            ),
-                            copy_chips: &[],
-                        },
-                    ],
-                )
-            }
-            ImBotKind::Discord => (
-                lang.t("Setup Guide · 4 steps (~3 min)", "配置步骤 · 4 步（约 3 分钟）"),
-                Some((
-                    lang.t("Open Discord Portal ↗", "打开 Discord 开发者后台 ↗"),
-                    "https://discord.com/developers/applications",
-                )),
-                vec![
-                    GuideStep {
-                        title: lang.t("Create Application → Bot tab", "新建 Application 并进入 Bot 页"),
-                        detail: lang.t(
-                            "Click New Application in Discord Developer Portal and open Bot.",
-                            "在 Discord Developer Portal 点击 New Application，切换到左侧 Bot 页签。",
-                        ),
-                        copy_chips: &[],
-                    },
-                    GuideStep {
-                        title: lang.t("Enable Intent & copy Token", "开启特权开关并复制 Token"),
-                        detail: lang.t(
-                            "Turn ON Privileged Intent below, save, then reset & copy the Bot Token.",
-                            "务必开启下方的特权 Intent 并保存，随后重置并复制 Bot Token：",
-                        ),
-                        copy_chips: &["MESSAGE CONTENT INTENT"],
-                    },
-                    GuideStep {
-                        title: lang.t("Invite Bot to your private Server", "将机器人邀进你的私有 Server"),
-                        detail: lang.t(
-                            "OAuth2 → URL Generator: check 'bot', Send Messages & Read Message History.",
-                            "在 OAuth2 → URL Generator 勾选 bot、Send Messages 与 Read Message History，打开链接邀请。",
-                        ),
-                        copy_chips: &[],
-                    },
-                    GuideStep {
-                        title: lang.t("Enable & pair", "填入 Token 启动并配对"),
-                        detail: lang.t(
-                            "Paste Token below, click Enable, then send /pair <CODE> in channel or DM.",
-                            "粘贴 Token 并点击启动，在频道或私聊发送下方 6 位 /pair <配对码>。",
-                        ),
-                        copy_chips: &[],
-                    },
-                ],
-            ),
-            ImBotKind::Webhook => (
-                lang.t("Setup Guide · 2 steps (~30s)", "配置步骤 · 2 步（约 30 秒）"),
-                None,
-                vec![
-                    GuideStep {
-                        title: lang.t("Create Custom Group Robot", "添加群自定义机器人"),
-                        detail: lang.t(
-                            "Copy the Webhook URL from WeCom, DingTalk, Feishu, or any HTTP endpoint.",
-                            "在企业微信 / 钉钉 / 飞书群添加「自定义机器人」，复制 Webhook 地址。",
-                        ),
-                        copy_chips: &[],
-                    },
-                    GuideStep {
-                        title: lang.t("Paste URL & Enable", "粘贴并启动"),
-                        detail: lang.t(
-                            "Breso automatically pushes formatted alerts when any agent waits for approval.",
-                            "后台 Agent 等待审批或完成任务时自动推送提醒（自动适配企微 Markdown）。",
-                        ),
-                        copy_chips: &[],
-                    },
-                ],
-            ),
-        };
-
-        let mut guide_rows = div().flex().flex_col().gap_2().pt_2();
-        for (idx, step) in guide_steps.into_iter().enumerate() {
-            let mut chips_row = div().flex().flex_wrap().items_center().gap_1().pt_0p5();
-            let has_chips = !step.copy_chips.is_empty();
-            for &chip in step.copy_chips {
-                chips_row = chips_row.child(
-                    div()
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded(px(4.5))
-                        .bg(palette::surface())
-                        .border_1()
-                        .border_color(palette::border())
-                        .cursor_pointer()
-                        .hover(|s| s.border_color(palette::accent()))
-                        .font_family(self.font_family.clone())
-                        .text_size(px(9.5))
-                        .text_color(palette::accent())
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _w, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(chip.to_string()));
-                                let msg = if this.config.language.is_zh() {
-                                    format!("已复制：{chip}")
-                                } else {
-                                    format!("Copied: {chip}")
-                                };
-                                this.set_toast(msg, false, cx);
-                                cx.stop_propagation();
-                            }),
-                        )
-                        .child(format!("{chip} ⧉")),
-                );
-            }
-            guide_rows = guide_rows.child(
-                div()
                     .flex()
-                    .items_start()
-                    .gap_2()
+                    .flex_col()
+                    .gap_0p5()
                     .child(
                         div()
-                            .mt(px(1.0))
-                            .w(px(16.0))
-                            .h(px(16.0))
-                            .rounded_full()
-                            .bg(palette::accent_soft())
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .flex_shrink_0()
-                            .text_size(px(9.5))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(palette::accent())
-                            .child(format!("{}", idx + 1)),
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if active {
+                                        palette::accent()
+                                    } else {
+                                        palette::text_primary()
+                                    })
+                                    .child(title),
+                            )
+                            .when(active, |d| {
+                                d.child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(palette::accent())
+                                        .child(lang.t("Selected", "当前已选")),
+                                )
+                            }),
                     )
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(palette::text_primary())
-                                    .child(step.title),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .line_height(px(14.5))
-                                    .text_color(palette::text_muted())
-                                    .child(step.detail),
-                            )
-                            .when(has_chips, |d| d.child(chips_row)),
+                            .text_size(px(10.5))
+                            .text_color(palette::text_muted())
+                            .child(desc),
                     ),
             );
         }
 
-        div()
-            .flex()
-            .flex_col()
-            .gap_2p5()
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(palette::text_muted())
-                    .child(lang.t(
-                        "OUTBOUND IM BOT CHANNELS (ZERO PUBLIC PORTS · NATIVE MOBILE PUSH · 4 CHANNELS)",
-                        "出站 IM 机器人通道（零公网端口 · 原生锁屏推送 · 4 大通道）",
-                    )),
-            )
-            .child(platform_row)
-            .child(
+        // Channel-specific config panel
+        let config_panel: AnyElement = match selected {
+            RemoteTransportKind::CloudflareTunnel | RemoteTransportKind::LanDirect => div()
+                .p_3()
+                .rounded(px(8.0))
+                .bg(palette::surface())
+                .border_1()
+                .border_color(palette::border())
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::text_primary())
+                        .child(lang.t("Zero-Config Public Tunnel", "零配置公网隧道说明")),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(palette::text_secondary())
+                        .child(lang.t(
+                            "Prefers OS built-in SSH (localhost.run) and automatically falls back to cloudflared over TCP/443 if SSH is blocked. Public reachability is verified via /api/health before displaying the QR code.",
+                            "优先使用系统自带 SSH（localhost.run），若网络屏蔽 22 端口则自动回退到 cloudflared（TCP/443）。展示二维码前会实测公网 /api/health 连通性，不会出现假绿。",
+                        )),
+                )
+                .into_any_element(),
+
+            RemoteTransportKind::Tailscale => {
+                let (st_color, st_text) = if self.remote_tailscale_probing {
+                    (
+                        palette::diff_amber(),
+                        lang.t("Checking local Tailscale…", "正在检测本机 Tailscale 状态…")
+                            .to_string(),
+                    )
+                } else if let Some(ref p) = self.remote_tailscale_probe {
+                    if p.binary.is_none() {
+                        (
+                            palette::text_muted(),
+                            lang.t(
+                                "Tailscale CLI not found on this computer. Install & sign in to Tailscale first.",
+                                "未检测到本机 Tailscale CLI，请先安装并登录 Tailscale。",
+                            )
+                            .to_string(),
+                        )
+                    } else if !p.logged_in {
+                        (
+                            palette::diff_amber(),
+                            lang.t(
+                                "Tailscale is installed but not signed in / running.",
+                                "已检测到 Tailscale，但当前未登录或未启动。",
+                            )
+                            .to_string(),
+                        )
+                    } else if let Some(ref dns) = p.dns_name {
+                        let msg = if lang.is_zh() {
+                            format!("已就绪 · 固定地址：https://{dns}")
+                        } else {
+                            format!("Ready · Fixed URL: https://{dns}")
+                        };
+                        (palette::status_running(), msg)
+                    } else {
+                        (
+                            palette::diff_amber(),
+                            lang.t(
+                                "Signed in, but MagicDNS / HTTPS is not enabled in Tailscale Admin Console.",
+                                "已登录 Tailscale，但尚未在管理后台开启 MagicDNS 与 HTTPS 证书。",
+                            )
+                            .to_string(),
+                        )
+                    }
+                } else {
+                    (
+                        palette::text_muted(),
+                        lang.t("Click Check Status to probe local Tailscale.", "点击重新检测以检查本机 Tailscale 状态。")
+                            .to_string(),
+                    )
+                };
+
                 div()
                     .p_3()
                     .rounded(px(8.0))
@@ -3314,346 +2670,280 @@ impl BresoWorkspace {
                                     .items_center()
                                     .gap_1p5()
                                     .min_w_0()
-                                    .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(st_col))
+                                    .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(st_color))
                                     .child(
                                         div()
                                             .text_size(px(11.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(palette::text_primary())
                                             .truncate()
-                                            .child(format!(
-                                                "{} · {}",
-                                                kind.label(lang.is_zh()),
-                                                st_lbl
-                                            )),
+                                            .child(st_text),
                                     ),
                             )
-                            .when(kind == ImBotKind::Feishu, |d| {
-                                d.child(mode_pill(
-                                    if ch_cfg.international {
-                                        "Lark (larksuite.com)"
-                                    } else {
-                                        lang.t("Feishu (feishu.cn)", "飞书国内 (feishu.cn)")
-                                    },
-                                    ch_cfg.international,
-                                    cx.listener(|this, _, _w, cx| {
-                                        this.toggle_im_bot_international(cx);
-                                        cx.stop_propagation();
-                                    }),
-                                ))
-                            }),
+                            .child(mode_pill(
+                                lang.t("Re-check", "重新检测"),
+                                false,
+                                cx.listener(|this, _, _w, cx| {
+                                    this.probe_tailscale_async(cx);
+                                    cx.stop_propagation();
+                                }),
+                            )),
                     )
                     .child(
                         div()
                             .text_size(px(10.5))
                             .text_color(palette::text_muted())
-                            .child(setup_hint),
+                            .child(lang.t(
+                                "Breso runs `tailscale serve --bg http://127.0.0.1:<port>` on start and cleans it up on stop.",
+                                "启动时自动执行 `tailscale serve --bg`，停止远程时自动清理端口映射，不会暴露公网端口。",
+                            )),
                     )
-                    .child(
-                        div()
-                            .px_2p5()
-                            .py_1p5()
-                            .rounded(px(6.5))
-                            .bg(palette::app_bg())
-                            .border_1()
-                            .border_color(palette::border())
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _w, cx| {
-                                            this.toggle_im_bot_guide(cx);
-                                            cx.stop_propagation();
-                                        }),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .text_size(px(10.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(palette::text_primary())
-                                            .child(if self.im_bot_guide_expanded {
-                                                "▾"
-                                            } else {
-                                                "▸"
-                                            })
-                                            .child(guide_summary),
-                                    )
-                                    .when_some(portal_opt, |d, (p_lbl, p_url)| {
-                                        d.child(
-                                            div()
-                                                .px_2()
-                                                .py_0p5()
-                                                .rounded(px(5.0))
-                                                .bg(palette::surface())
-                                                .border_1()
-                                                .border_color(palette::border())
-                                                .cursor_pointer()
-                                                .text_size(px(10.0))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(palette::accent())
-                                                .hover(|s| s.border_color(palette::accent()))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |_, _, _w, cx| {
-                                                        platform::open_url_in_browser(p_url);
-                                                        cx.stop_propagation();
-                                                    }),
-                                                )
-                                                .child(p_lbl),
-                                        )
-                                    }),
-                            )
-                            .when(self.im_bot_guide_expanded, |d| d.child(guide_rows)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_size(px(10.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(palette::text_muted())
-                                            .child(primary_lbl),
-                                    )
-                                    .when(kind.primary_is_secret(), |d| {
-                                        d.child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_1p5()
-                                                .child(
-                                                    div()
-                                                        .text_size(px(9.5))
-                                                        .text_color(palette::text_muted())
-                                                        .child(vault_badge.clone()),
-                                                )
-                                                .child(preview_action_btn(
-                                                    reveal_lbl,
-                                                    self.im_bot_reveal_secrets,
-                                                    chrome,
-                                                    cx.listener(|this, _, _w, cx| {
-                                                        this.toggle_im_bot_reveal_secrets(cx);
-                                                        cx.stop_propagation();
-                                                    }),
-                                                )),
-                                        )
-                                    }),
-                            )
-                            .child(self.im_bot_primary_input.clone()),
-                    )
-                    .when_some(secondary_lbl_opt, |d, lbl| {
-                        d.child(
+                    .into_any_element()
+            }
+
+            RemoteTransportKind::CloudflareNamed => div()
+                .p_3()
+                .rounded(px(8.0))
+                .bg(palette::surface())
+                .border_1()
+                .border_color(palette::border())
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::text_muted())
+                        .child(lang.t(
+                            "CLOUDFLARE TUNNEL TOKEN (PASSED VIA ENV VAR, NEVER ARGV)",
+                            "CLOUDFLARE TUNNEL TOKEN（通过环境变量安全传入，不出现在命令行参数中）",
+                        )),
+                )
+                .child(self.remote_cf_token_input.clone())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
                             div()
+                                .flex_1()
                                 .flex()
                                 .flex_col()
                                 .gap_1()
                                 .child(
                                     div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .text_size(px(10.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(palette::text_muted())
-                                                .child(lbl),
-                                        )
-                                        .when(kind.secondary_is_secret(), |dd| {
-                                            dd.child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_1p5()
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(9.5))
-                                                            .text_color(palette::text_muted())
-                                                            .child(vault_badge.clone()),
-                                                    )
-                                                    .child(preview_action_btn(
-                                                        reveal_lbl,
-                                                        self.im_bot_reveal_secrets,
-                                                        chrome,
-                                                        cx.listener(|this, _, _w, cx| {
-                                                            this.toggle_im_bot_reveal_secrets(cx);
-                                                            cx.stop_propagation();
-                                                        }),
-                                                    )),
-                                            )
-                                        }),
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(palette::text_muted())
+                                        .child(lang.t("BOUND HTTPS DOMAIN", "绑定的 HTTPS 域名")),
                                 )
-                                .child(self.im_bot_secondary_input.clone()),
+                                .child(self.remote_custom_url_input.clone()),
                         )
-                    })
-                    .when_some(pair_code_opt, |d, code| {
-                        let cmd_copy = format!("/pair {code}");
-                        let paired_cnt = ch_cfg.allowed_ids.len();
-                        d.child(
+                        .child(
                             div()
-                                .px_2p5()
-                                .py_1p5()
-                                .rounded(px(6.5))
-                                .bg(palette::app_bg())
-                                .border_1()
-                                .border_color(palette::border())
+                                .w(px(120.0))
                                 .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
+                                .flex_col()
+                                .gap_1()
                                 .child(
                                     div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_0p5()
-                                        .min_w_0()
-                                        .child(
-                                            div()
-                                                .font_family(self.font_family.clone())
-                                                .text_size(px(11.5))
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(palette::accent())
-                                                .child(if lang.is_zh() {
-                                                    format!("向机器人发送：/pair {code}")
-                                                } else {
-                                                    format!("Send to bot: /pair {code}")
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(10.0))
-                                                .text_color(palette::text_muted())
-                                                .child(if lang.is_zh() {
-                                                    format!("已授权 {paired_cnt} 个账号（未配对陌生人无法操作）")
-                                                } else {
-                                                    format!("{paired_cnt} authorized chat(s) — strangers are blocked")
-                                                }),
-                                        ),
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(palette::text_muted())
+                                        .child(lang.t("LOCAL PORT", "本机固定端口")),
                                 )
+                                .child(self.remote_local_port_input.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(palette::text_muted())
+                        .child(if lang.is_zh() {
+                            format!(
+                                "在 Cloudflare Zero Trust → Tunnels → Public Hostname 中，将 Service URL 指向 http://127.0.0.1:{port_preview} 即可。"
+                            )
+                        } else {
+                            format!(
+                                "In Cloudflare Zero Trust → Tunnels → Public Hostname, point the Service URL to http://127.0.0.1:{port_preview}."
+                            )
+                        }),
+                )
+                .into_any_element(),
+
+            RemoteTransportKind::CustomUrl => div()
+                .p_3()
+                .rounded(px(8.0))
+                .bg(palette::surface())
+                .border_1()
+                .border_color(palette::border())
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
                                 .child(
                                     div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(preview_action_btn(
-                                            lang.t("Copy", "复制"),
-                                            false,
-                                            chrome,
-                                            cx.listener(move |this, _, _w, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    cmd_copy.clone(),
-                                                ));
-                                                let msg = this.t(
-                                                    "Copied /pair command",
-                                                    "已复制 /pair 配对指令",
-                                                );
-                                                this.set_toast(msg, false, cx);
-                                                cx.stop_propagation();
-                                            }),
-                                        ))
-                                        .child(preview_action_btn(
-                                            lang.t("Rotate", "刷新"),
-                                            false,
-                                            chrome,
-                                            cx.listener(|this, _, _w, cx| {
-                                                this.refresh_im_bot_pairing_code(cx);
-                                                cx.stop_propagation();
-                                            }),
-                                        ))
-                                        .when(paired_cnt > 0, |dd| {
-                                            dd.child(preview_action_btn(
-                                                lang.t("Revoke", "解绑"),
-                                                false,
-                                                chrome,
-                                                cx.listener(|this, _, window, cx| {
-                                                    this.clear_im_bot_paired_users(window, cx);
-                                                    cx.stop_propagation();
-                                                }),
-                                            ))
-                                        }),
-                                ),
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(palette::text_muted())
+                                        .child(lang.t("PUBLIC HTTPS URL", "公网访问地址 (HTTPS)")),
+                                )
+                                .child(self.remote_custom_url_input.clone()),
                         )
-                    })
+                        .child(
+                            div()
+                                .w(px(120.0))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(palette::text_muted())
+                                        .child(lang.t("LOCAL PORT", "本机固定端口")),
+                                )
+                                .child(self.remote_local_port_input.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(palette::text_muted())
+                        .child(if lang.is_zh() {
+                            format!(
+                                "Breso 将固定监听 127.0.0.1:{port_preview}。将你的 frpc / ngrok / Caddy / Nginx 转发到此地址即可（需支持 WebSocket 升级）。"
+                            )
+                        } else {
+                            format!(
+                                "Breso listens on 127.0.0.1:{port_preview}. Forward frpc, ngrok, Caddy, or Nginx to this upstream (with WebSocket Upgrade enabled)."
+                            )
+                        }),
+                )
+                .into_any_element(),
+        };
+
+        let live_status_note = self.remote_control.as_ref().map(|rc| {
+            let snap = rc.snapshot();
+            let ch_tag = match snap.transport {
+                RemoteTransportKind::CloudflareTunnel | RemoteTransportKind::LanDirect => {
+                    lang.t("Auto", "自动")
+                }
+                RemoteTransportKind::Tailscale => "Tailscale",
+                RemoteTransportKind::CloudflareNamed => "Cloudflare",
+                RemoteTransportKind::CustomUrl => lang.t("Custom", "自定义端口"),
+            };
+            match snap.phase {
+                RemoteServerPhase::Running => {
+                    let url = snap.public_url.unwrap_or_default();
+                    if lang.is_zh() {
+                        format!(
+                            "运行中 [{ch_tag}] · 127.0.0.1:{} → {}",
+                            snap.local_port, url
+                        )
+                    } else {
+                        format!(
+                            "Running [{ch_tag}] · 127.0.0.1:{} → {}",
+                            snap.local_port, url
+                        )
+                    }
+                }
+                RemoteServerPhase::Starting => {
+                    if lang.is_zh() {
+                        format!("连接中 [{ch_tag}]…")
+                    } else {
+                        format!("Connecting [{ch_tag}]…")
+                    }
+                }
+                RemoteServerPhase::Error { detail, .. } => {
+                    if lang.is_zh() {
+                        format!("连接异常 [{ch_tag}]：{detail}")
+                    } else {
+                        format!("Error [{ch_tag}]: {detail}")
+                    }
+                }
+                RemoteServerPhase::Stopped => lang.t("Stopped", "已停止").to_string(),
+            }
+        });
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette::text_muted())
+                    .child(lang.t(
+                        "MOBILE REMOTE CHANNEL (TOPBAR QR MODAL STAYS 1-CLICK SIMPLE)",
+                        "手机远程连接通道（顶栏扫码弹窗保持极简，仅在此处按需切换稳定通道）",
+                    )),
+            )
+            .child(channel_list)
+            .child(config_panel)
+            .when_some(live_status_note, |d, note| {
+                d.child(
+                    div()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded(px(6.0))
+                        .bg(palette::surface())
+                        .border_1()
+                        .border_color(palette::border())
+                        .font_family(self.font_family.clone())
+                        .text_size(px(10.5))
+                        .text_color(palette::text_secondary())
+                        .truncate()
+                        .child(note),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .pt_1()
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .pt_1()
-                            .child(mode_pill(
-                                if ch_cfg.push_on_attention {
-                                    lang.t("Auto-push Waiting Alerts: On", "待审批自动推送：开")
-                                } else {
-                                    lang.t("Auto-push Waiting Alerts: Off", "待审批自动推送：关")
-                                },
-                                ch_cfg.push_on_attention,
-                                cx.listener(|this, _, _w, cx| {
-                                    this.toggle_im_bot_push_attention(cx);
+                            .px_3p5()
+                            .py_1p5()
+                            .rounded(px(7.0))
+                            .bg(chrome.cta_bg)
+                            .cursor_pointer()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(chrome.cta_fg)
+                            .hover(|s| s.opacity(0.90))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.save_remote_settings_and_apply(true, window, cx);
                                     cx.stop_propagation();
                                 }),
-                            ))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .when(ch_cfg.enabled, |d| {
-                                        d.child(preview_action_btn(
-                                            lang.t("Disable", "停用"),
-                                            false,
-                                            chrome,
-                                            cx.listener(|this, _, window, cx| {
-                                                this.save_and_toggle_im_bot(false, window, cx);
-                                                cx.stop_propagation();
-                                            }),
-                                        ))
-                                    })
-                                    .child(
-                                        div()
-                                            .px_3()
-                                            .py_1()
-                                            .rounded(px(6.5))
-                                            .bg(chrome.cta_bg)
-                                            .cursor_pointer()
-                                            .text_size(px(11.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(chrome.cta_fg)
-                                            .hover(|s| s.opacity(0.90))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, window, cx| {
-                                                    this.save_and_toggle_im_bot(true, window, cx);
-                                                    cx.stop_propagation();
-                                                }),
-                                            )
-                                            .child(if ch_cfg.enabled {
-                                                lang.t("Save & Reconnect", "保存并重连")
-                                            } else {
-                                                lang.t("Save & Enable", "保存并启用")
-                                            }),
-                                    ),
-                            ),
-                    ),
+                            )
+                            .child(lang.t("Save & Open QR", "保存并生成二维码")),
+                    )
+                    .child(preview_action_btn(
+                        lang.t("Save Settings", "仅保存设置"),
+                        false,
+                        chrome,
+                        cx.listener(|this, _, window, cx| {
+                            this.save_remote_settings_and_apply(false, window, cx);
+                            cx.stop_propagation();
+                        }),
+                    )),
             )
     }
 
@@ -4027,6 +3317,142 @@ impl BresoWorkspace {
                 )
             })
             .child(actions)
+    }
+
+    fn render_broadcast_modal(
+        &self,
+        targets: &[String],
+        max_w: Pixels,
+        max_h: Pixels,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let lang = self.config.language;
+        let infos = self.all_session_infos();
+        let names: Vec<String> = targets
+            .iter()
+            .map(|id| {
+                infos
+                    .iter()
+                    .find(|s| &s.id == id)
+                    .map(|s| s.title.clone())
+                    .unwrap_or_else(|| id[..id.len().min(8)].to_string())
+            })
+            .collect();
+        let count = targets.len();
+        let mut chips = div()
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .max_h(px(72.0))
+            .overflow_hidden();
+        for name in names.iter().take(8) {
+            chips = chips.child(
+                div()
+                    .px_2()
+                    .py(px(2.0))
+                    .rounded(px(5.0))
+                    .bg(palette::surface())
+                    .border_1()
+                    .border_color(palette::border())
+                    .text_size(px(10.5))
+                    .text_color(palette::text_secondary())
+                    .truncate()
+                    .child(name.clone()),
+            );
+        }
+        if count > 8 {
+            chips = chips.child(
+                div()
+                    .px_2()
+                    .py(px(2.0))
+                    .rounded(px(5.0))
+                    .bg(palette::accent_soft())
+                    .text_size(px(10.5))
+                    .text_color(palette::accent())
+                    .child(format!("+{}", count - 8)),
+            );
+        }
+
+        let heading = if lang.is_zh() {
+            format!("广播给 {count} 个 Agent")
+        } else if count == 1 {
+            "Broadcast to 1 agent".to_string()
+        } else {
+            format!("Broadcast to {count} agents")
+        };
+
+        div()
+            .w(px(500.0))
+            .max_w(max_w)
+            .max_h(max_h)
+            .p_4()
+            .rounded(px(12.0))
+            .bg(palette::modal_bg())
+            .border_1()
+            .border_color(palette::border_strong())
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .on_mouse_down(MouseButton::Left, |_, _w, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .text_size(px(14.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette::text_primary())
+                    .child(heading),
+            )
+            .child(chips)
+            .child(self.broadcast_input.clone())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        div()
+                            .px_3()
+                            .py_1p5()
+                            .rounded(px(6.0))
+                            .bg(palette::surface())
+                            .border_1()
+                            .border_color(palette::border())
+                            .cursor_pointer()
+                            .text_size(px(12.0))
+                            .text_color(palette::text_primary())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.close_modal(window, cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(lang.t("Cancel", "取消")),
+                    )
+                    .child(
+                        div()
+                            .px_3()
+                            .py_1p5()
+                            .rounded(px(6.0))
+                            .bg(palette::accent())
+                            .cursor_pointer()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette::app_bg())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    let text = this.broadcast_input.read(cx).text().to_string();
+                                    if !text.trim().is_empty() {
+                                        this.submit_broadcast_modal(text, window, cx);
+                                    }
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(lang.t("Send to All", "发送给全部")),
+                    ),
+            )
     }
 
     fn render_file_preview_modal(

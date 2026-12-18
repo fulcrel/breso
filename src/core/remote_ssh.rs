@@ -1032,7 +1032,7 @@ __BRESO_AGENT__=codex\t/usr/local/bin/codex
             && d.resolved_path.as_deref() == Some("/home/ubuntu/.local/bin/claude")));
         assert!(detected.iter().any(|d| d.id == "codex" && d.available));
         assert!(detected.iter().any(|d| d.id == "shell" && d.available));
-        assert!(detected.iter().any(|d| d.id == "aider" && !d.available));
+        assert!(detected.iter().any(|d| d.id == "pi" && !d.available));
     }
 
     #[test]

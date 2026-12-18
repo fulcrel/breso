@@ -640,7 +640,7 @@ impl TerminalView {
         //    first, then local file paths (quoted, git a/b/, relative, spaced unquoted, monorepo, bare filename)
         let url_match = extract_url_span_at_index(&chars_only, idx).and_then(|(url, s, e)| {
             let t = parse_osc8_or_uri_target(&url, &cwd)?;
-            // If a plain-text `file://` URI broke at a space (e.g. `file:///Users/.../Nutstore Files/...`),
+            // If a plain-text `file://` URI broke at a space (e.g. `file:///Users/.../My Docs/...`),
             // only accept it if the resolved path exists; otherwise let the spaced-path detector handle it.
             if let HoveredLinkTarget::LocalFile { ref path, .. } = t {
                 if !std::path::Path::new(path).exists() {
@@ -3043,7 +3043,7 @@ fn strip_path_line_anchors(token: &str) -> (&str, Option<usize>) {
 }
 
 /// Detects a clickable local file/folder path under `idx` (iTerm2 Semantic History parity):
-/// - Quoted paths with spaces (`"/Users/heyu/My Docs/plan.md"`, `'./my file.png'`)
+/// - Quoted paths with spaces (`"/Users/alice/My Docs/plan.md"`, `'./my file.png'`)
 /// - `git diff` `a/src/foo.rs` & `b/src/foo.rs`
 /// - Relative, absolute, `~/...`, monorepo parent paths, and bare filenames captured in session
 /// - Anchors: `:42`, `:42:10`, `#L42-L50`
@@ -3183,7 +3183,7 @@ pub fn extract_local_file_span_at_index(
         }
     }
 
-    // Fallback: unquoted paths containing spaces (e.g. `/Users/heyu/Nutstore Files/Obsidian/个人/12周身心调整计划.md`)
+    // Fallback: unquoted paths containing spaces (e.g. `/Users/alice/My Docs/Notes/个人/年度计划.md`)
     extract_unquoted_spaced_path_at_index(row_chars, idx, cwd, known_files)
 }
 
@@ -3191,7 +3191,7 @@ fn is_soft_path_span_char(c: char) -> bool {
     c == ' ' || is_path_body_char(c)
 }
 
-/// Detects unquoted local paths containing spaces (such as `/Users/heyu/Nutstore Files/Obsidian/个人/计划.md`),
+/// Detects unquoted local paths containing spaces (such as `/Users/alice/My Docs/Notes/个人/计划.md`),
 /// even when preceded/followed by CJK or English prose and even when hovering directly on a space inside the path.
 fn extract_unquoted_spaced_path_at_index(
     row_chars: &[char],
@@ -3498,10 +3498,10 @@ mod tests {
             "/tmp/simple.rs"
         );
 
-        // Unquoted absolute path containing spaces + CJK (e.g. `/.../Nutstore Files/Obsidian/个人/12周身心调整计划.md`)
-        let vault_dir = dir.join("Nutstore Files").join("Obsidian").join("个人");
+        // Unquoted absolute path containing spaces + CJK (e.g. `/.../My Docs/Notes/个人/年度计划.md`)
+        let vault_dir = dir.join("My Docs").join("Notes").join("个人");
         std::fs::create_dir_all(&vault_dir).unwrap();
-        let cjk_md = vault_dir.join("12周身心调整计划.md");
+        let cjk_md = vault_dir.join("年度计划.md");
         std::fs::write(&cjk_md, "# 计划\n").unwrap();
         let full_cjk_path = cjk_md.to_string_lossy().to_string();
         let prose = format!("比如：{full_cjk_path} 已生成，请查看");
@@ -3509,7 +3509,7 @@ mod tests {
         let space_pos = prose_chars
             .iter()
             .position(|&c| c == ' ')
-            .expect("space in Nutstore Files");
+            .expect("space in My Docs");
         for probe_idx in [
             space_pos - 2,
             space_pos,
@@ -3521,7 +3521,7 @@ mod tests {
                     .expect("finds unquoted path with spaces and CJK");
             match t_sp {
                 HoveredLinkTarget::LocalFile { path, .. } => {
-                    assert!(path.ends_with("12周身心调整计划.md"));
+                    assert!(path.ends_with("年度计划.md"));
                 }
                 other => panic!("expected LocalFile, got {other:?}"),
             }
@@ -3538,7 +3538,7 @@ mod tests {
                 .expect("finds spaced path even with long trailing prose and glued CJK prefix");
         match t_long {
             HoveredLinkTarget::LocalFile { path, .. } => {
-                assert!(path.ends_with("12周身心调整计划.md"));
+                assert!(path.ends_with("年度计划.md"));
             }
             other => panic!("expected LocalFile, got {other:?}"),
         }
@@ -3559,7 +3559,7 @@ mod tests {
                         .expect("finds file:// URI with unencoded spaces");
                 match t_uri {
                     HoveredLinkTarget::LocalFile { path, .. } => {
-                        assert!(path.ends_with("12周身心调整计划.md"));
+                        assert!(path.ends_with("年度计划.md"));
                     }
                     other => panic!("expected LocalFile, got {other:?}"),
                 }

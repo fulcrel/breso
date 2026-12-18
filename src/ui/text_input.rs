@@ -60,13 +60,6 @@ impl TextInput {
         self
     }
 
-    pub fn set_masked(&mut self, masked: bool, cx: &mut Context<Self>) {
-        if self.masked != masked {
-            self.masked = masked;
-            cx.notify();
-        }
-    }
-
     pub fn on_change(mut self, cb: impl Fn(&str, &mut Window, &mut App) + 'static) -> Self {
         self.on_change = Some(Arc::new(cb));
         self

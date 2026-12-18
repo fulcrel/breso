@@ -76,6 +76,8 @@ EOF
 codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
 
 cp -R "$APP_BUNDLE" "$DMG_STAGING/"
+cp "$ROOT_DIR/LICENSE" "$DMG_STAGING/LICENSE"
+cp "$ROOT_DIR/THIRD_PARTY_NOTICES.md" "$DMG_STAGING/THIRD_PARTY_NOTICES.md"
 ln -s /Applications "$DMG_STAGING/Applications"
 
 hdiutil create \
