@@ -24,5 +24,7 @@ pub mod pty_shell;
 pub mod qr_code;
 pub mod remote_control;
 pub mod remote_ssh;
+pub mod routing;
 pub mod session_manager;
 pub mod task_store;
+pub mod team;

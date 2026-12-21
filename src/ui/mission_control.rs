@@ -8,7 +8,8 @@ use crate::ui::workspace::{
     ActiveModal, BresoWorkspace, MissionFilter, MissionSort, SettingsTab, WorkspaceViewMode,
 };
 use crate::ui::{
-    agent_badge_colors_with_accent, living_agent_glyph, palette, StatusTokens, ThemeChrome,
+    agent_badge_colors_with_accent, living_agent_glyph, palette, render_team_kind_tag,
+    team_kind_colors, team_kind_from_agent_id, StatusTokens, ThemeChrome,
 };
 use gpui::{
     div, prelude::*, px, rgba, Context, FontWeight, IntoElement, MouseButton, MouseDownEvent, Rgba,
@@ -1649,6 +1650,144 @@ impl BresoWorkspace {
             )
     }
 
+    fn team_preview_rows(
+        &self,
+        run: &crate::team::TeamRun,
+        term_theme: &TerminalTheme,
+        max_cols: usize,
+        max_rows: usize,
+    ) -> Vec<Vec<(String, Rgba)>> {
+        let lang = self.config.language;
+        let fg = rgb_parts_to_rgba(term_theme.fg.r, term_theme.fg.g, term_theme.fg.b);
+        let max_cols = max_cols.max(12);
+        let fit = |s: String| -> String {
+            if s.chars().count() <= max_cols {
+                s
+            } else {
+                let mut out: String = s.chars().take(max_cols.saturating_sub(1)).collect();
+                out.push('…');
+                out
+            }
+        };
+        let mut lines: Vec<String> = Vec::new();
+        match run.kind {
+            crate::team::TeamKind::Workflow => {
+                lines.push(format!(
+                    "{} · {} {}",
+                    lang.t("Workflow", "Workflow"),
+                    run.stages.len(),
+                    lang.t("stages", "阶段")
+                ));
+                for i in 0..run.stages.len() {
+                    let cfg = run.stages.get(i);
+                    let member = run.stage_member(i);
+                    let status = if run.status == crate::team::TeamStatus::Completed
+                        || i < run.current_stage
+                        || member.is_some_and(|m| m.handoff_written)
+                    {
+                        "done"
+                    } else if i == run.current_stage {
+                        match run.status {
+                            crate::team::TeamStatus::Running => "run ",
+                            crate::team::TeamStatus::Waiting => "wait",
+                            crate::team::TeamStatus::Failed => "fail",
+                            _ => "stop",
+                        }
+                    } else {
+                        "que "
+                    };
+                    let agent = cfg.map(|c| c.agent_id.as_str()).unwrap_or("-");
+                    let model = cfg
+                        .map(|c| c.model.as_str())
+                        .filter(|m| !m.is_empty())
+                        .map(|m| format!(" · {m}"))
+                        .unwrap_or_default();
+                    lines.push(format!(
+                        "[{status}] {}. {:<7} {}{}",
+                        i + 1,
+                        crate::team::stage_label(i),
+                        agent,
+                        model
+                    ));
+                    if let Some(h) = run
+                        .handoffs
+                        .iter()
+                        .find(|h| h.label == crate::team::stage_label(i))
+                    {
+                        if !h.summary.is_empty() {
+                            lines.push(format!("      ↳ {}", h.summary));
+                        }
+                    }
+                }
+            }
+            crate::team::TeamKind::Swarm => {
+                let members = run.members.len();
+                let workers = run.worker_members().len();
+                lines.push(format!(
+                    "{} · {} {} · {} {}",
+                    lang.t("Swarm", "Swarm"),
+                    members,
+                    lang.t("members", "个成员"),
+                    workers,
+                    lang.t("workers/verifiers", "Worker/Verifier")
+                ));
+                for member in run.members.iter().take(4) {
+                    let st = self
+                        .session_info_by_id(&member.task_id)
+                        .map(|i| match i.status {
+                            SessionStatus::Running | SessionStatus::Starting => "run ",
+                            SessionStatus::Attention => "wait",
+                            SessionStatus::Idle => "idle",
+                            _ => "stop",
+                        })
+                        .unwrap_or("qu  ");
+                    lines.push(format!(
+                        "[{st}] {} · {} · {}{}",
+                        member.handle,
+                        member.role,
+                        member.agent_id,
+                        if member.model.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · {}", member.model)
+                        }
+                    ));
+                }
+                if let Some(post) = run.board.last() {
+                    lines.push(format!("{}: {}", post.author, post.text));
+                }
+            }
+        }
+        let (kind_fg, _) = team_kind_colors(run.kind);
+        let mut rows: Vec<Vec<(String, Rgba)>> = Vec::new();
+        // Notice is the actionable line for Waiting Inbox / attention cards: never let tail
+        // truncation hide it behind stage or member rows.
+        if let Some(notice) = run.notice.as_ref() {
+            rows.push(vec![(fit(format!("! {notice}")), rgba(0xf59e0bff))]);
+        }
+        let budget = max_rows.saturating_sub(rows.len());
+        if budget > 0 && !lines.is_empty() {
+            let mut content: Vec<(String, Rgba)> = lines
+                .into_iter()
+                .enumerate()
+                .map(|(i, line)| (fit(line), if i == 0 { kind_fg } else { fg }))
+                .collect();
+            if content.len() > budget {
+                if budget == 1 {
+                    content.truncate(1);
+                } else {
+                    // Keep the kind header plus the most recent rows.
+                    let tail_start = content.len() - (budget - 1);
+                    let mut selected = vec![content[0].clone()];
+                    selected.extend_from_slice(&content[tail_start..]);
+                    content = selected;
+                }
+            }
+            rows.extend(content.into_iter().map(|(line, color)| vec![(line, color)]));
+        }
+        rows
+    }
+
     /// Resolve bounded styled tail rows against the active terminal theme.
     fn styled_preview_rows(
         &self,
@@ -1658,6 +1797,9 @@ impl BresoWorkspace {
         max_cols: usize,
         max_rows: usize,
     ) -> Vec<Vec<(String, Rgba)>> {
+        if let Some(run) = self.team_runs.iter().find(|r| r.id == session_id) {
+            return self.team_preview_rows(run, term_theme, max_cols, max_rows);
+        }
         let rows: Vec<Vec<(String, Rgba)>> = self
             .sessions
             .get(session_id)
@@ -1822,6 +1964,7 @@ impl BresoWorkspace {
             .text_color(chrome.cta_fg)
             .child("✓");
 
+        let team_kind = team_kind_from_agent_id(&s.agent_id);
         let meta_row = div()
             .flex()
             .flex_col()
@@ -1833,6 +1976,14 @@ impl BresoWorkspace {
                     .flex_wrap()
                     .items_center()
                     .gap_x(px(5.0))
+                    .when_some(team_kind, |d, kind| {
+                        d.child(render_team_kind_tag(kind, mono)).child(
+                            div()
+                                .text_size(px(9.0))
+                                .text_color(chrome.text_muted)
+                                .child("·"),
+                        )
+                    })
                     .child(render_agent_pill(
                         &s.agent_id,
                         accent_hex,
@@ -1932,34 +2083,42 @@ impl BresoWorkspace {
                     .child(meta_row),
             );
 
+        let is_team_card = team_kind.is_some();
         let mut actions = div().flex().items_center().gap_1p5();
-        actions = actions.child(
-            div()
-                .px_1p5()
-                .py(px(2.5))
-                .rounded(px(5.0))
-                .border_1()
-                .border_color(rgba(0x00000000))
-                .cursor_pointer()
-                .font_family(mono.to_string())
-                .text_size(px(9.0))
-                .text_color(chrome.text_muted)
-                .hover(|st| {
-                    st.bg(chrome.surface_hover)
-                        .border_color(chrome.border)
-                        .text_color(chrome.text_primary)
-                })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, window, cx| {
-                        this.select_session(&sid_comp, window, cx);
-                        this.open_companion_shell_with_command(None, window, cx);
-                        cx.stop_propagation();
-                    }),
-                )
-                .child(lang.t("Shell", "副终端")),
-        );
-        if is_attention {
+        if !is_team_card {
+            actions = actions.child(
+                div()
+                    .px_1p5()
+                    .py(px(2.5))
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(rgba(0x00000000))
+                    .cursor_pointer()
+                    .font_family(mono.to_string())
+                    .text_size(px(9.0))
+                    .text_color(chrome.text_muted)
+                    .hover(|st| {
+                        st.bg(chrome.surface_hover)
+                            .border_color(chrome.border)
+                            .text_color(chrome.text_primary)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            this.select_session(&sid_comp, window, cx);
+                            this.open_companion_shell_with_command(None, window, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(lang.t("Shell", "副终端")),
+            );
+        }
+        let team_done_allowed = self
+            .team_runs
+            .iter()
+            .find(|r| r.id == s.id)
+            .is_none_or(|r| r.status == crate::team::TeamStatus::Completed);
+        if is_attention && team_done_allowed {
             actions = actions.child(
                 div()
                     .px_2()
@@ -2002,7 +2161,7 @@ impl BresoWorkspace {
                         cx.stop_propagation();
                     }),
                 )
-                .child(if s.is_live {
+                .child(if s.is_live || is_team_card {
                     lang.t("Open →", "打开 →")
                 } else {
                     lang.t("Wake →", "唤醒 →")
@@ -2291,6 +2450,8 @@ impl BresoWorkspace {
                                     None,
                                     None,
                                     false,
+                                    Vec::new(),
+                                    true,
                                     window,
                                     cx,
                                 );

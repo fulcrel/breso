@@ -14,6 +14,7 @@ use crate::themes;
 use crate::ui::code_highlight::{
     format_json_pretty, highlight_code_line, parse_markdown_blocks, CodeLanguage, MdBlock, MdInline,
 };
+use crate::ui::icons::{icon, IconKind};
 use crate::ui::workspace::{
     external_kind_label, ActiveModal, BresoWorkspace, QuickSwitchItem, RemoteAgentProbeState,
     SettingsTab,
@@ -150,6 +151,7 @@ impl BresoWorkspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let lang = self.config.language;
+        let chrome = self.chrome();
         let project_opt = self.config.projects.iter().find(|p| p.id == project_id);
         let project_name = project_opt
             .map(|p| p.name.clone())
@@ -193,6 +195,12 @@ impl BresoWorkspace {
             }
         }
 
+        let team_kind = if is_ssh_project {
+            None
+        } else {
+            self.new_task_team_kind
+        };
+
         let pid_m1 = project_id.to_string();
         let pid_m2 = project_id.to_string();
         let pid_m3 = project_id.to_string();
@@ -204,9 +212,9 @@ impl BresoWorkspace {
         let fh_wt = folder_history.clone();
 
         let mut card = div()
-            .w(px(460.0))
+            .w(px(580.0))
             .max_w(max_w)
-            .max_h(max_h.min(px(640.0)))
+            .max_h(max_h.min(px(700.0)))
             .p_4()
             .rounded(px(12.0))
             .bg(palette::modal_bg())
@@ -222,6 +230,7 @@ impl BresoWorkspace {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .flex_shrink_0()
                     .child(
                         div()
                             .flex()
@@ -232,11 +241,19 @@ impl BresoWorkspace {
                                     .text_size(px(14.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(palette::text_primary())
-                                    .child(if lang.is_zh() {
-                                        format!("新建任务 · {project_name}")
-                                    } else {
-                                        format!("New Task · {project_name}")
-                                    }),
+                                    .child(lang.t("New Task", "新建任务")),
+                            )
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .bg(palette::surface())
+                                    .border_1()
+                                    .border_color(palette::border())
+                                    .text_size(px(10.5))
+                                    .text_color(palette::text_secondary())
+                                    .child(project_name),
                             )
                             .when_some(ssh_location, |d, loc| {
                                 d.child(
@@ -248,7 +265,7 @@ impl BresoWorkspace {
                                         .text_size(px(10.0))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(gpui::rgba(0x22d3eeff))
-                                        .max_w(px(190.0))
+                                        .max_w(px(180.0))
                                         .truncate()
                                         .child(format!("SSH · {loc}")),
                                 )
@@ -273,293 +290,127 @@ impl BresoWorkspace {
                             .child("✕"),
                     ),
             )
-            .child(self.new_task_title_input.clone())
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_1p5()
-                    .child(mode_pill(
-                        lang.t("Continue or New", "继续或新建"),
-                        launch_mode == LaunchMode::ContinueLast,
-                        cx.listener(move |this, _, _w, cx| {
-                            this.modal = ActiveModal::NewTask {
-                                project_id: pid_m1.clone(),
-                                launch_mode: LaunchMode::ContinueLast,
-                                folder_history: fh_m1.clone(),
-                                is_git_repo,
-                                use_worktree,
-                            };
-                            cx.notify();
-                            cx.stop_propagation();
-                        }),
-                    ))
-                    .child(mode_pill(
-                        lang.t("Pick History", "选择历史会话"),
-                        launch_mode == LaunchMode::PickHistory,
-                        cx.listener(move |this, _, _w, cx| {
-                            this.modal = ActiveModal::NewTask {
-                                project_id: pid_m2.clone(),
-                                launch_mode: LaunchMode::PickHistory,
-                                folder_history: fh_m2.clone(),
-                                is_git_repo,
-                                use_worktree,
-                            };
-                            cx.notify();
-                            cx.stop_propagation();
-                        }),
-                    ))
-                    .child(mode_pill(
-                        lang.t("New Session", "全新会话"),
-                        launch_mode == LaunchMode::Fresh,
-                        cx.listener(move |this, _, _w, cx| {
-                            this.modal = ActiveModal::NewTask {
-                                project_id: pid_m3.clone(),
-                                launch_mode: LaunchMode::Fresh,
-                                folder_history: fh_m3.clone(),
-                                is_git_repo,
-                                use_worktree,
-                            };
-                            cx.notify();
-                            cx.stop_propagation();
-                        }),
-                    ))
-                    .when(is_git_repo && !is_ssh_project, |d| {
-                        d.child(mode_pill(
-                            if use_worktree {
-                                lang.t("✓ Isolate in Git Worktree", "✓ Git Worktree 隔离")
+                    .flex_col()
+                    .gap_1()
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette::text_muted())
+                            .child(if team_kind.is_some() {
+                                lang.t("GOAL", "任务目标")
                             } else {
-                                lang.t("Git Worktree: off", "Git Worktree：关")
-                            },
-                            use_worktree,
-                            cx.listener(move |this, _, _w, cx| {
-                                this.modal = ActiveModal::NewTask {
-                                    project_id: pid_wt.clone(),
-                                    launch_mode: mode_wt.clone(),
-                                    folder_history: fh_wt.clone(),
-                                    is_git_repo,
-                                    use_worktree: !use_worktree,
-                                };
-                                cx.notify();
-                                cx.stop_propagation();
+                                lang.t("TITLE / GOAL", "标题 / 目标")
                             }),
-                        ))
-                    }),
+                    )
+                    .child(self.new_task_title_input.clone()),
             );
 
-        let agents_max_h = (max_h - px(185.0)).clamp(px(140.0), px(360.0));
-        let mut agents_list = div()
-            .id("new-task-agents-scroll")
-            .max_h(agents_max_h)
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap_1p5();
-
-        let pid_rescan = project_id.to_string();
-        let installed_header_text = if is_ssh_project {
-            match remote_probe {
-                Some(RemoteAgentProbeState::Probing) => lang.t(
-                    "INSTALLED AGENTS (SCANNING REMOTE HOST…)",
-                    "已安装 AGENT（正在扫描远端主机…）",
-                ),
-                Some(RemoteAgentProbeState::Detected(_)) => lang.t(
-                    "INSTALLED AGENTS (DETECTED ON REMOTE)",
-                    "已安装 AGENT（远端主机已检测）",
-                ),
-                _ => lang.t(
-                    "REMOTE CLI AGENTS (CONNECT ONCE TO AUTO-DETECT)",
-                    "远端 CLI AGENT（首次连接后自动探测）",
-                ),
-            }
-        } else {
-            lang.t("INSTALLED AGENTS", "已安装 AGENT")
-        };
-        agents_list = agents_list.child(
-            div()
+        // Type selector: Agent | Workflow | Swarm. Team templates live inside New Task instead of
+        // opening a second nested modal.
+        if !is_ssh_project {
+            let mut tabs = div()
                 .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette::text_muted())
-                        .child(installed_header_text),
-                )
-                .when(is_ssh_project, |d| {
-                    d.child(
-                        div()
-                            .px_1p5()
-                            .py(px(1.0))
-                            .rounded(px(4.0))
-                            .cursor_pointer()
-                            .text_size(px(10.0))
-                            .text_color(palette::accent())
-                            .hover(|s| s.bg(palette::surface_hover()))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _w, cx| {
-                                    this.probe_remote_agents_for_project(&pid_rescan, true, cx);
-                                    cx.stop_propagation();
-                                }),
-                            )
-                            .child(lang.t("↻ Re-scan", "↻ 重新扫描")),
-                    )
-                }),
-        );
-
-        for agent in installed {
-            let pid = project_id.to_string();
-            let aid = agent.id.clone();
-            let mode = launch_mode.clone();
-            let (agent_fg, _) =
-                agent_badge_colors_with_accent(&agent.id, agent.accent_color.as_deref());
-            let cmd_preview = if agent.command.is_empty() {
-                if is_ssh_project {
-                    lang.t("Remote login shell", "远端登录 Shell").to_string()
-                } else if lang.is_zh() {
-                    format!("交互式 {}", platform::default_shell_short_label())
-                } else {
-                    format!("Interactive {}", platform::default_shell_short_label())
-                }
-            } else if launch_mode == LaunchMode::ContinueLast
-                && (!agent.resume_args.is_empty()
-                    || folder_history.get(&agent.id).copied()
-                        == Some(FolderHistoryState::HasHistory))
-            {
-                match (!is_ssh_project).then(|| {
-                    folder_history
-                        .get(&agent.id)
-                        .copied()
-                        .unwrap_or(FolderHistoryState::Unknown)
-                }) {
-                    Some(FolderHistoryState::HasHistory) => {
-                        let args_str = match agent.id.as_str() {
-                            "agy" => "--conversation <id>".to_string(),
-                            "codex" => "resume <id>".to_string(),
-                            "opencode" | "pi" => "--session <id>".to_string(),
-                            "cursor" | "qwen" => "--resume <id>".to_string(),
-                            "kilo" => "--session <id>".to_string(),
-                            "copilot" => "--resume=<id>".to_string(),
-                            "cline" => "--id <id>".to_string(),
-                            _ => agent.resume_args.join(" "),
-                        };
-                        if lang.is_zh() {
-                            format!("{} {}（恢复本目录专属会话）", agent.command, args_str)
-                        } else {
-                            format!("{} {} (resume folder session)", agent.command, args_str)
-                        }
-                    }
-                    Some(FolderHistoryState::NoHistory) => {
-                        if lang.is_zh() {
-                            format!("{}（当前目录无历史 · 新建）", agent.command)
-                        } else {
-                            format!("{} (no folder history · new)", agent.command)
-                        }
-                    }
-                    _ => {
-                        if lang.is_zh() {
-                            format!("{}（继续或新建）", agent.command)
-                        } else {
-                            format!("{} (continue or new)", agent.command)
-                        }
-                    }
-                }
-            } else if launch_mode == LaunchMode::PickHistory && !agent.pick_args.is_empty() {
-                format!("{} {}", agent.command, agent.pick_args.join(" "))
-            } else if launch_mode == LaunchMode::PickHistory {
-                if lang.is_zh() {
-                    format!("{}（新建 · 进入后可用 /resume）", agent.command)
-                } else {
-                    format!("{} (fresh · use /resume inside)", agent.command)
-                }
-            } else if lang.is_zh() {
-                format!("{}（在当前目录新建）", agent.command)
-            } else {
-                format!("{} (new in folder)", agent.command)
-            };
-            agents_list = agents_list.child(
+                .items_stretch()
+                .gap_2()
+                .w_full()
+                .flex_shrink_0();
+            let agent_active = team_kind.is_none();
+            tabs = tabs.child(
                 div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
+                    .flex_1()
                     .px_3()
                     .py_2()
                     .rounded(px(8.0))
-                    .bg(palette::surface())
-                    .border_1()
-                    .border_color(palette::border())
-                    .cursor_pointer()
-                    .hover(|s| {
-                        s.bg(palette::surface_hover())
-                            .border_color(palette::accent_border())
+                    .bg(if agent_active {
+                        palette::accent_soft()
+                    } else {
+                        palette::surface()
                     })
+                    .border_1()
+                    .border_color(if agent_active {
+                        palette::accent_border()
+                    } else {
+                        palette::border()
+                    })
+                    .cursor_pointer()
+                    .hover(|s| s.bg(palette::surface_hover()))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            let title = this.new_task_title_input.read(cx).text().to_string();
-                            this.create_task_session(
-                                &pid,
-                                &aid,
-                                mode.clone(),
-                                Some(title),
-                                None,
-                                use_worktree,
-                                window,
-                                cx,
-                            );
+                        cx.listener(|this, _, _, cx| {
+                            this.select_new_task_team_kind(crate::team::TeamKind::Workflow, cx);
+                            this.new_task_team_kind = None;
+                            cx.notify();
                             cx.stop_propagation();
                         }),
                     )
                     .child(
                         div()
                             .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(div().w(px(7.5)).h(px(7.5)).rounded(px(99.0)).bg(agent_fg))
+                            .flex_col()
+                            .gap(px(2.0))
                             .child(
                                 div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(palette::text_primary())
-                                    .child(agent.name.clone()),
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if agent_active {
+                                        palette::accent()
+                                    } else {
+                                        palette::text_primary()
+                                    })
+                                    .child(lang.t("Agent", "单 Agent")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(palette::text_muted())
+                                    .child(lang.t("One CLI session", "一个 CLI 会话")),
                             ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(palette::text_muted())
-                            .child(cmd_preview),
                     ),
             );
-        }
-
-        if !missing.is_empty() {
-            agents_list = agents_list.child(
-                div()
-                    .mt_2()
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(palette::text_muted())
-                    .child(lang.t("NOT INSTALLED", "未安装")),
-            );
-            for agent in missing {
-                let pid = project_id.to_string();
-                let install_cmd = agent.install_command.clone();
-                let agent_name = agent.name.clone();
-                agents_list = agents_list.child(
+            for (kind, title, subtitle) in [
+                (
+                    crate::team::TeamKind::Workflow,
+                    lang.t("Workflow", "Workflow"),
+                    lang.t("Plan → Run → Review", "Plan → Run → Review"),
+                ),
+                (
+                    crate::team::TeamKind::Swarm,
+                    lang.t("Swarm", "Swarm"),
+                    lang.t("Coordinator + Workers", "Coordinator + Workers"),
+                ),
+            ] {
+                let active = team_kind == Some(kind);
+                tabs = tabs.child(
                     div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
+                        .flex_1()
                         .px_3()
                         .py_2()
                         .rounded(px(8.0))
-                        .bg(palette::app_bg())
+                        .bg(if active {
+                            palette::accent_soft()
+                        } else {
+                            palette::surface()
+                        })
                         .border_1()
-                        .border_color(palette::border())
+                        .border_color(if active {
+                            palette::accent_border()
+                        } else {
+                            palette::border()
+                        })
+                        .cursor_pointer()
+                        .hover(|s| s.bg(palette::surface_hover()))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.select_new_task_team_kind(kind, cx);
+                                cx.stop_propagation();
+                            }),
+                        )
                         .child(
                             div()
                                 .flex()
@@ -568,56 +419,577 @@ impl BresoWorkspace {
                                 .child(
                                     div()
                                         .text_size(px(12.0))
-                                        .text_color(palette::text_secondary())
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if active {
+                                            palette::accent()
+                                        } else {
+                                            palette::text_primary()
+                                        })
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .text_color(palette::text_muted())
+                                        .child(subtitle),
+                                ),
+                        ),
+                );
+            }
+            card = card.child(tabs);
+        }
+
+        let body_max_h = (max_h - px(245.0)).clamp(px(180.0), px(450.0));
+        let mut body = div()
+            .id("new-task-modal-body")
+            .flex_shrink_0()
+            .max_h(body_max_h)
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .w_full()
+            .pr(px(2.0));
+
+        if let Some(kind) = team_kind {
+            let config = self.render_new_task_team_config(kind, chrome, cx);
+            body = body.child(config).child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_size(px(10.0))
+                    .text_color(palette::text_muted())
+                    .child(lang.t(
+                        "Runs directly in this project folder; context moves via Brief and handoff files.",
+                        "直接在该项目目录中运行；上下文通过 Brief 与阶段交接文件传递。",
+                    )),
+            );
+        } else {
+            // Session mode for a single CLI agent.
+            let mode_hint = match launch_mode {
+                LaunchMode::ContinueLast => lang.t(
+                    "Resume this folder's last session when the CLI supports it; otherwise start fresh.",
+                    "本目录有历史会话时恢复上次会话，否则用当前目录新建。",
+                ),
+                LaunchMode::PickHistory => lang.t(
+                    "Open the CLI's own history/session picker (e.g. claude --resume, codex resume).",
+                    "打开 CLI 自带的历史会话列表（如 claude --resume、codex resume）挑一个继续。",
+                ),
+                LaunchMode::Fresh => lang.t(
+                    "Always start a brand-new conversation, ignoring folder history.",
+                    "始终开启全新对话，不读取本目录历史会话。",
+                ),
+            };
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .w(px(72.0))
+                                    .flex_shrink_0()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette::text_muted())
+                                    .child(lang.t("SESSION", "会话方式")),
+                            )
+                            .child(mode_pill(
+                                lang.t("Continue / New", "继续或新建"),
+                                launch_mode == LaunchMode::ContinueLast,
+                                cx.listener(move |this, _, _w, cx| {
+                                    this.modal = ActiveModal::NewTask {
+                                        project_id: pid_m1.clone(),
+                                        launch_mode: LaunchMode::ContinueLast,
+                                        folder_history: fh_m1.clone(),
+                                        is_git_repo,
+                                        use_worktree,
+                                    };
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            ))
+                            .child(mode_pill(
+                                lang.t("Pick History", "选择历史会话"),
+                                launch_mode == LaunchMode::PickHistory,
+                                cx.listener(move |this, _, _w, cx| {
+                                    this.modal = ActiveModal::NewTask {
+                                        project_id: pid_m2.clone(),
+                                        launch_mode: LaunchMode::PickHistory,
+                                        folder_history: fh_m2.clone(),
+                                        is_git_repo,
+                                        use_worktree,
+                                    };
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            ))
+                            .child(mode_pill(
+                                lang.t("New Session", "全新会话"),
+                                launch_mode == LaunchMode::Fresh,
+                                cx.listener(move |this, _, _w, cx| {
+                                    this.modal = ActiveModal::NewTask {
+                                        project_id: pid_m3.clone(),
+                                        launch_mode: LaunchMode::Fresh,
+                                        folder_history: fh_m3.clone(),
+                                        is_git_repo,
+                                        use_worktree,
+                                    };
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .pl(px(80.0))
+                            .text_size(px(10.0))
+                            .text_color(palette::text_muted())
+                            .child(mode_hint),
+                    ),
+            );
+
+            if is_git_repo && !is_ssh_project {
+                let worktree_hint = if use_worktree {
+                    lang.t(
+                        "On: each session runs in its own git worktree branch, leaving your main folder clean.",
+                        "已开启：每个会话使用独立 git worktree 分支，不污染主目录。",
+                    )
+                } else {
+                    lang.t(
+                        "Off: sessions run directly in the project folder (changes touch your current branch).",
+                        "已关闭：会话直接在项目目录运行，改动会落在当前分支。",
+                    )
+                };
+                body = body.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .w(px(72.0))
+                                        .flex_shrink_0()
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(palette::text_muted())
+                                        .child(lang.t("WORKTREE", "隔离方式")),
+                                )
+                                .child(mode_pill(
+                                    if use_worktree {
+                                        lang.t("Worktree: ON", "Worktree：开")
+                                    } else {
+                                        lang.t("Worktree: OFF", "Worktree：关")
+                                    },
+                                    use_worktree,
+                                    cx.listener(move |this, _, _w, cx| {
+                                        this.modal = ActiveModal::NewTask {
+                                            project_id: pid_wt.clone(),
+                                            launch_mode: mode_wt.clone(),
+                                            folder_history: fh_wt.clone(),
+                                            is_git_repo,
+                                            use_worktree: !use_worktree,
+                                        };
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .pl(px(80.0))
+                                .text_size(px(10.0))
+                                .text_color(palette::text_muted())
+                                .child(worktree_hint),
+                        ),
+                );
+            } else if !is_ssh_project && !is_git_repo {
+                body = body.child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(palette::text_muted())
+                        .child(lang.t(
+                            "Not a Git repository — runs directly in the project folder.",
+                            "当前目录不是 Git 仓库：任务会直接在项目目录运行。",
+                        )),
+                );
+            }
+
+            let pid_rescan = project_id.to_string();
+            let installed_header_text = if is_ssh_project {
+                match remote_probe {
+                    Some(RemoteAgentProbeState::Probing) => lang.t(
+                        "AGENTS (SCANNING REMOTE HOST…)",
+                        "AGENT（正在扫描远端主机…）",
+                    ),
+                    Some(RemoteAgentProbeState::Detected(_)) => {
+                        lang.t("AGENTS (REMOTE)", "AGENT（远端）")
+                    }
+                    _ => lang.t(
+                        "AGENTS (CONNECT ONCE TO AUTO-DETECT)",
+                        "AGENT（首次连接后自动探测）",
+                    ),
+                }
+            } else {
+                lang.t("AGENTS — CLICK TO START", "AGENT — 点击开始")
+            };
+            body = body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette::text_muted())
+                            .child(installed_header_text),
+                    )
+                    .when(is_ssh_project, |d| {
+                        d.child(
+                            div()
+                                .px_1p5()
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .text_size(px(10.0))
+                                .text_color(palette::accent())
+                                .hover(|s| s.bg(palette::surface_hover()))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _w, cx| {
+                                        this.probe_remote_agents_for_project(&pid_rescan, true, cx);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child(lang.t("↻ Re-scan", "↻ 重新扫描")),
+                        )
+                    }),
+            );
+
+            let mut agents_list = div().flex().flex_col().gap_1p5();
+            for agent in installed {
+                let pid = project_id.to_string();
+                let aid = agent.id.clone();
+                let mode = launch_mode.clone();
+                let (agent_fg, _) =
+                    agent_badge_colors_with_accent(&agent.id, agent.accent_color.as_deref());
+                let resume_note = (launch_mode == LaunchMode::ContinueLast
+                    && !is_ssh_project
+                    && agent.id != "shell"
+                    && (!agent.resume_args.is_empty()
+                        || folder_history.get(&agent.id).copied()
+                            == Some(FolderHistoryState::HasHistory)))
+                .then(|| {
+                    match folder_history
+                        .get(&agent.id)
+                        .copied()
+                        .unwrap_or(FolderHistoryState::Unknown)
+                    {
+                        FolderHistoryState::HasHistory => {
+                            lang.t("resumes folder session", "恢复本目录会话")
+                        }
+                        FolderHistoryState::NoHistory => {
+                            lang.t("no history · new", "无历史 · 新建")
+                        }
+                        FolderHistoryState::Unknown => lang.t("resume or new", "恢复或新建"),
+                    }
+                });
+                agents_list = agents_list.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.0))
+                        .bg(palette::surface())
+                        .border_1()
+                        .border_color(palette::border())
+                        .cursor_pointer()
+                        .hover(|s| {
+                            s.bg(palette::surface_hover())
+                                .border_color(palette::accent_border())
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                let title = this.new_task_title_input.read(cx).text().to_string();
+                                this.create_task_session(
+                                    &pid,
+                                    &aid,
+                                    mode.clone(),
+                                    Some(title),
+                                    None,
+                                    use_worktree,
+                                    Vec::new(),
+                                    true,
+                                    window,
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .min_w(px(0.0))
+                                .child(div().w(px(7.5)).h(px(7.5)).rounded(px(99.0)).bg(agent_fg))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(palette::text_primary())
                                         .child(agent.name.clone()),
                                 )
-                                .when_some(install_cmd.clone(), |d, cmd| {
+                                .when_some(resume_note, |d, note| {
                                     d.child(
                                         div()
-                                            .text_size(px(10.0))
+                                            .text_size(px(9.5))
                                             .text_color(palette::text_muted())
-                                            .max_w(px(290.0))
-                                            .overflow_hidden()
-                                            .child(cmd),
+                                            .child(note),
                                     )
                                 }),
                         )
-                        .when_some(install_cmd, |d, cmd| {
-                            d.child(
-                                div()
-                                    .px_2()
-                                    .py_1()
-                                    .rounded(px(5.0))
-                                    .bg(palette::accent_soft())
-                                    .border_1()
-                                    .border_color(palette::accent_border())
-                                    .cursor_pointer()
-                                    .text_size(px(10.5))
-                                    .text_color(palette::accent())
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, window, cx| {
-                                            this.create_task_session(
-                                                &pid,
-                                                "shell",
-                                                LaunchMode::Fresh,
-                                                Some(format!("Install {agent_name}")),
-                                                Some(cmd.clone()),
-                                                false,
-                                                window,
-                                                cx,
-                                            );
-                                            cx.stop_propagation();
-                                        }),
-                                    )
-                                    .child(lang.t("Install", "安装")),
-                            )
-                        }),
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(10.5))
+                                .text_color(palette::text_muted())
+                                .child("→"),
+                        ),
                 );
+            }
+            body = body.child(agents_list);
+
+            if !missing.is_empty() {
+                body = body.child(
+                    div()
+                        .mt_1()
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::text_muted())
+                        .child(lang.t("NOT INSTALLED", "未安装")),
+                );
+                for agent in missing {
+                    let pid = project_id.to_string();
+                    let install_cmd = agent.install_command.clone();
+                    let agent_name = agent.name.clone();
+                    body = body.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .px_3()
+                            .py_1p5()
+                            .rounded(px(7.0))
+                            .bg(palette::app_bg())
+                            .border_1()
+                            .border_color(palette::border())
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_w(px(0.0))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(px(11.5))
+                                            .text_color(palette::text_secondary())
+                                            .child(agent.name.clone()),
+                                    )
+                                    .when_some(install_cmd.clone(), |d, cmd| {
+                                        d.child(
+                                            div()
+                                                .text_size(px(9.5))
+                                                .text_color(palette::text_muted())
+                                                .truncate()
+                                                .child(cmd),
+                                        )
+                                    }),
+                            )
+                            .when_some(install_cmd, |d, cmd| {
+                                d.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(px(5.0))
+                                        .bg(palette::accent_soft())
+                                        .border_1()
+                                        .border_color(palette::accent_border())
+                                        .cursor_pointer()
+                                        .text_size(px(10.0))
+                                        .text_color(palette::accent())
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.create_task_session(
+                                                    &pid,
+                                                    "shell",
+                                                    LaunchMode::Fresh,
+                                                    Some(format!("Install {agent_name}")),
+                                                    Some(cmd.clone()),
+                                                    false,
+                                                    Vec::new(),
+                                                    true,
+                                                    window,
+                                                    cx,
+                                                );
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child(lang.t("Install", "安装")),
+                                )
+                            }),
+                    );
+                }
             }
         }
 
-        card = card.child(agents_list);
+        card = card.child(body);
+
+        // Footer: explicit primary action so it is obvious Team templates start immediately.
+        let mut footer = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .pt_1()
+            .border_t_1()
+            .border_color(palette::border())
+            .flex_shrink_0();
+        if let Some(kind) = team_kind {
+            footer = footer.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(icon(IconKind::Users, 12.0, palette::accent()))
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(palette::text_muted())
+                            .child(lang.t("Auto-starts after creation", "创建后自动启动")),
+                    ),
+            );
+            footer = footer
+                .child(
+                    div()
+                        .px_3()
+                        .py_1p5()
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(palette::border())
+                        .cursor_pointer()
+                        .text_size(px(11.5))
+                        .text_color(palette::text_primary())
+                        .hover(|s| s.bg(palette::surface_hover()))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                this.close_modal(window, cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(lang.t("Cancel", "取消")),
+                )
+                .child(
+                    div()
+                        .px_3()
+                        .py_1p5()
+                        .rounded(px(6.0))
+                        .bg(palette::accent())
+                        .cursor_pointer()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::app_bg())
+                        .hover(|s| s.opacity(0.88))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                let _ = kind;
+                                this.submit_team_modal(window, cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(match kind {
+                            crate::team::TeamKind::Workflow => {
+                                lang.t("Start Workflow", "启动 Workflow")
+                            }
+                            crate::team::TeamKind::Swarm => lang.t("Start Swarm", "启动 Swarm"),
+                        }),
+                );
+        } else {
+            footer = footer.child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(palette::text_muted())
+                    .child(lang.t(
+                        "Enter starts with the first installed agent",
+                        "回车使用第一个已安装 Agent 开始",
+                    )),
+            );
+            footer = footer
+                .child(
+                    div()
+                        .px_3()
+                        .py_1p5()
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(palette::border())
+                        .cursor_pointer()
+                        .text_size(px(11.5))
+                        .text_color(palette::text_primary())
+                        .hover(|s| s.bg(palette::surface_hover()))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                this.close_modal(window, cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(lang.t("Cancel", "取消")),
+                )
+                .child(
+                    div()
+                        .px_3()
+                        .py_1p5()
+                        .rounded(px(6.0))
+                        .bg(palette::accent())
+                        .cursor_pointer()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette::app_bg())
+                        .hover(|s| s.opacity(0.88))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                let title = this.new_task_title_input.read(cx).text().to_string();
+                                this.submit_new_task_default_agent(title, window, cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(lang.t("Start", "开始")),
+                );
+        }
+        card = card.child(footer);
         card
     }
 

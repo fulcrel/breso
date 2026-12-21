@@ -38,8 +38,16 @@ pub fn load_config() -> AppConfig {
             AppConfig::default()
         }
     };
-    ensure_defaults(&mut cfg);
+    migrate_config(&mut cfg);
     cfg
+}
+
+fn migrate_config(cfg: &mut AppConfig) {
+    if cfg.schema_version < 3 {
+        // Schema v3: Git worktree isolation is now the recommended default for new tasks.
+        cfg.default_git_worktree = true;
+    }
+    ensure_defaults(cfg);
 }
 
 pub fn backup_corrupt_file(path: &Path, reason: &str) {
@@ -222,6 +230,26 @@ mod tests {
         assert_eq!(goose.display_badge(), "goose");
         assert!(!goose.builtin);
     }
+    #[test]
+    fn schema_v2_migrates_worktree_default_on_but_v3_choice_is_preserved() {
+        let mut old = AppConfig {
+            schema_version: 2,
+            default_git_worktree: false,
+            ..Default::default()
+        };
+        migrate_config(&mut old);
+        assert_eq!(old.schema_version, CURRENT_CONFIG_SCHEMA_VERSION);
+        assert!(old.default_git_worktree);
+
+        let mut current = AppConfig {
+            schema_version: 3,
+            default_git_worktree: false,
+            ..Default::default()
+        };
+        migrate_config(&mut current);
+        assert!(!current.default_git_worktree);
+    }
+
     #[test]
     fn retires_untouched_builtin_aider_and_adds_pi() {
         let mut cfg = AppConfig {

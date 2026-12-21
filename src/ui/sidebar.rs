@@ -6,7 +6,7 @@ use crate::ui::workspace::{
     BresoWorkspace, ContextMenuKind, DraggedProject, DraggedSession, SidebarFilterTab,
     IDLE_FOLD_THRESHOLD,
 };
-use crate::ui::{living_agent_glyph, palette};
+use crate::ui::{living_agent_glyph, palette, render_team_kind_tag};
 use gpui::{
     div, prelude::*, px, AnyElement, Context, Focusable, FontWeight, IntoElement, MouseButton,
     MouseDownEvent, Window, WindowControlArea,
@@ -342,6 +342,18 @@ impl BresoWorkspace {
                     .iter()
                     .find(|a| a.id == ws.agent_id)
                     .and_then(|a| a.accent_color.as_deref());
+                let team_kind = self
+                    .team_runs
+                    .iter()
+                    .find(|r| r.id == ws.id)
+                    .map(|r| r.kind);
+                let subline = match team_kind {
+                    Some(crate::team::TeamKind::Workflow) => {
+                        format!("Team Workflow · {proj_label}")
+                    }
+                    Some(crate::team::TeamKind::Swarm) => format!("Team Swarm · {proj_label}"),
+                    None => proj_label,
+                };
                 needs_col = needs_col.child(
                     div()
                         .px_1p5()
@@ -376,18 +388,30 @@ impl BresoWorkspace {
                                 .flex_1()
                                 .child(
                                     div()
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(chrome.text_primary)
-                                        .truncate()
-                                        .child(ws.title.clone()),
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(chrome.text_primary)
+                                                .truncate()
+                                                .child(ws.title.clone()),
+                                        )
+                                        .when_some(team_kind, |d, kind| {
+                                            d.child(render_team_kind_tag(kind, &self.font_family))
+                                        }),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(9.5))
                                         .text_color(chrome.text_muted)
                                         .truncate()
-                                        .child(proj_label),
+                                        .child(subline),
                                 ),
                         ),
                 );
@@ -1078,9 +1102,16 @@ impl BresoWorkspace {
                 .flex_col()
                 .gap(px(1.5));
 
+            let chrome = self.chrome();
             for s in visible {
                 let sess_idx = task_indices.get(&s.id).copied().unwrap_or(0);
                 task_tree = task_tree.child(self.render_session_row(&s, sess_idx, compact, cx));
+                if let Some(run) = self.team_runs.iter().find(|r| r.id == s.id).cloned() {
+                    for member in &run.members {
+                        task_tree = task_tree
+                            .child(self.render_team_member_nested_row(&run, member, chrome, cx));
+                    }
+                }
             }
 
             if hidden_idle > 0 {
@@ -1173,6 +1204,7 @@ impl BresoWorkspace {
 
         let agent_preset = self.config.agents.iter().find(|a| a.id == s.agent_id);
         let accent_hex = agent_preset.and_then(|a| a.accent_color.as_deref());
+        let team_kind = self.team_runs.iter().find(|r| r.id == s.id).map(|r| r.kind);
         let mut row = div()
             .id(gpui::SharedString::from(format!("sess-row-{}", s.id)))
             .relative()
@@ -1299,7 +1331,10 @@ impl BresoWorkspace {
                                 })
                                 .truncate()
                                 .child(s.title.clone()),
-                        ),
+                        )
+                        .when_some(team_kind, |d, kind| {
+                            d.child(render_team_kind_tag(kind, &self.font_family))
+                        }),
                 )
                 .child(
                     div()

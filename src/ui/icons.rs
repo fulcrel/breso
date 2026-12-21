@@ -24,6 +24,7 @@ pub enum IconKind {
     Inbox,
     Plus,
     Smartphone,
+    Users,
 }
 
 /// Renders a razor-sharp 16x16 Retina vector stroke icon directly on the GPU via GPUI PathBuilder.
@@ -253,6 +254,38 @@ pub fn icon(kind: IconKind, size_px: f32, color: Rgba) -> impl IntoElement {
                     pb.move_to(p(2.5, 9.2));
                     pb.line_to(p(13.5, 9.2));
                 }
+                IconKind::Users => {
+                    // Lead circle + two teammate arcs
+                    let head = |cx: f32, cy: f32, r: f32, pb: &mut PathBuilder| {
+                        let steps = 12;
+                        for i in 0..=steps {
+                            let ang = i as f32 / steps as f32 * std::f32::consts::TAU;
+                            let pt = p(cx + r * ang.cos(), cy + r * ang.sin());
+                            if i == 0 {
+                                pb.move_to(pt);
+                            } else {
+                                pb.line_to(pt);
+                            }
+                        }
+                    };
+                    head(8.0, 5.2, 1.9, &mut pb);
+                    pb.move_to(p(4.2, 13.2));
+                    pb.line_to(p(4.2, 11.4));
+                    pb.line_to(p(5.2, 9.8));
+                    pb.line_to(p(7.4, 9.0));
+                    pb.line_to(p(8.6, 9.0));
+                    pb.line_to(p(10.8, 9.8));
+                    pb.line_to(p(11.8, 11.4));
+                    pb.line_to(p(11.8, 13.2));
+                    head(3.0, 6.0, 1.2, &mut pb);
+                    pb.move_to(p(1.8, 12.4));
+                    pb.line_to(p(1.8, 10.6));
+                    pb.line_to(p(3.2, 9.4));
+                    head(13.0, 6.0, 1.2, &mut pb);
+                    pb.move_to(p(14.2, 12.4));
+                    pb.line_to(p(14.2, 10.6));
+                    pb.line_to(p(12.8, 9.4));
+                }
                 IconKind::Terminal => {
                     // Crisp Breso `>_` prompt mark
                     pb.move_to(p(3.0, 4.2));
@@ -338,6 +371,8 @@ pub fn agent_totem(agent_id: &str, size_px: f32, color: Rgba) -> impl IntoElemen
         "gemini" => 4,
         "opencode" => 5,
         "shell" => 7,
+        "team-workflow" => 8,
+        "team-swarm" => 9,
         _ => 0,
     };
     canvas(
@@ -410,6 +445,61 @@ pub fn agent_totem(agent_id: &str, size_px: f32, color: Rgba) -> impl IntoElemen
                     pb.line_to(p(3.0, 11.6));
                     pb.move_to(p(8.2, 11.6));
                     pb.line_to(p(13.0, 11.6));
+                }
+                // Team Workflow: staged pipeline blocks + directional connector
+                8 => {
+                    pb.move_to(p(2.6, 2.4));
+                    pb.line_to(p(7.8, 2.4));
+                    pb.line_to(p(7.8, 5.6));
+                    pb.line_to(p(2.6, 5.6));
+                    pb.line_to(p(2.6, 2.4));
+                    pb.move_to(p(7.8, 4.0));
+                    pb.line_to(p(10.7, 4.0));
+                    pb.line_to(p(10.7, 9.4));
+                    pb.move_to(p(9.2, 7.8));
+                    pb.line_to(p(10.7, 9.4));
+                    pb.line_to(p(12.2, 7.8));
+                    pb.move_to(p(7.8, 9.4));
+                    pb.line_to(p(13.4, 9.4));
+                    pb.line_to(p(13.4, 12.6));
+                    pb.line_to(p(7.8, 12.6));
+                    pb.line_to(p(7.8, 9.4));
+                }
+                // Team Swarm: hub-and-spoke coordinator with orbiting workers
+                9 => {
+                    pb.move_to(p(8.0, 5.8));
+                    pb.line_to(p(10.2, 8.0));
+                    pb.line_to(p(8.0, 10.2));
+                    pb.line_to(p(5.8, 8.0));
+                    pb.line_to(p(8.0, 5.8));
+                    pb.move_to(p(8.0, 1.6));
+                    pb.line_to(p(9.0, 2.6));
+                    pb.line_to(p(8.0, 3.6));
+                    pb.line_to(p(7.0, 2.6));
+                    pb.line_to(p(8.0, 1.6));
+                    pb.move_to(p(8.0, 12.4));
+                    pb.line_to(p(9.0, 13.4));
+                    pb.line_to(p(8.0, 14.4));
+                    pb.line_to(p(7.0, 13.4));
+                    pb.line_to(p(8.0, 12.4));
+                    pb.move_to(p(1.6, 8.0));
+                    pb.line_to(p(2.6, 7.0));
+                    pb.line_to(p(3.6, 8.0));
+                    pb.line_to(p(2.6, 9.0));
+                    pb.line_to(p(1.6, 8.0));
+                    pb.move_to(p(12.4, 8.0));
+                    pb.line_to(p(13.4, 7.0));
+                    pb.line_to(p(14.4, 8.0));
+                    pb.line_to(p(13.4, 9.0));
+                    pb.line_to(p(12.4, 8.0));
+                    pb.move_to(p(8.0, 3.6));
+                    pb.line_to(p(8.0, 5.8));
+                    pb.move_to(p(8.0, 10.2));
+                    pb.line_to(p(8.0, 12.4));
+                    pb.move_to(p(3.6, 8.0));
+                    pb.line_to(p(5.8, 8.0));
+                    pb.move_to(p(10.2, 8.0));
+                    pb.line_to(p(12.4, 8.0));
                 }
                 // Custom agent: precision diamond node
                 _ => {

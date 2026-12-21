@@ -1,3 +1,4 @@
+use crate::routing::HarnessProfile;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -270,7 +271,7 @@ pub struct TerminalConfig {
     pub custom_command_template: Option<String>,
 }
 
-pub const CURRENT_CONFIG_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_CONFIG_SCHEMA_VERSION: u32 = 3;
 
 fn default_schema_version() -> u32 {
     CURRENT_CONFIG_SCHEMA_VERSION
@@ -478,6 +479,10 @@ pub struct AppConfig {
     /// Mobile remote control configuration (paired devices store SHA-256 token hashes only)
     #[serde(default)]
     pub remote_control: RemoteControlConfig,
+    /// User overrides/additions for automatic Harness/model routing profiles.
+    /// Match on `(agent_id, model)`; `enabled: false` disables a built-in profile.
+    #[serde(default)]
+    pub auto_route_profiles: Vec<HarnessProfile>,
 }
 
 pub fn default_terminal_theme() -> String {
@@ -520,9 +525,10 @@ impl Default for AppConfig {
             terminal_font_size: None,
             terminal_line_spacing: None,
             sidebar_density: default_sidebar_density(),
-            default_git_worktree: false,
+            default_git_worktree: true,
             desktop_notifications: true,
             remote_control: RemoteControlConfig::default(),
+            auto_route_profiles: Vec::new(),
         }
     }
 }

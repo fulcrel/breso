@@ -11,8 +11,8 @@ mod ui;
 pub(crate) use core::{
     artifacts, config_store, credential_guard, env_probe, external_terminal, git_info, git_ops,
     git_worktree, hook_server, ipc_server, iterm_profile, local_preview, models, notifications,
-    platform, proxy_router, pty_protocol, pty_shell, qr_code, remote_control, remote_ssh,
-    session_manager, task_store,
+    platform, proxy_router, pty_protocol, pty_shell, qr_code, remote_control, remote_ssh, routing,
+    session_manager, task_store, team,
 };
 
 #[cfg(target_os = "macos")]

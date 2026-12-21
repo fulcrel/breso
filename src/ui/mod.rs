@@ -6,6 +6,7 @@ pub mod modals;
 pub mod remote_modal;
 pub mod right_panel;
 pub mod sidebar;
+pub mod teams;
 pub mod terminal_view;
 pub mod text_input;
 pub mod topbar;
@@ -433,6 +434,43 @@ pub mod palette {
     }
 }
 
+/// Semantic colors for composite Team kinds `(fg, soft_bg)`.
+/// Workflow (fixed pipeline) is blue; Swarm (dynamic coordinator + workers) is amber.
+pub fn team_kind_colors(kind: crate::team::TeamKind) -> (Rgba, Rgba) {
+    match kind {
+        crate::team::TeamKind::Workflow => (rgba(0x3b82f6ff), rgba(0x3b82f626)),
+        crate::team::TeamKind::Swarm => (rgba(0xf59e0bff), rgba(0xf59e0b22)),
+    }
+}
+
+pub fn team_kind_from_agent_id(agent_id: &str) -> Option<crate::team::TeamKind> {
+    match agent_id {
+        "team-workflow" => Some(crate::team::TeamKind::Workflow),
+        "team-swarm" => Some(crate::team::TeamKind::Swarm),
+        _ => None,
+    }
+}
+
+/// Compact WF / SW kind tag shared by Sidebar, Waiting Inbox, and Mission Control cards.
+pub fn render_team_kind_tag(kind: crate::team::TeamKind, font_family: &str) -> impl IntoElement {
+    let (fg, bg) = team_kind_colors(kind);
+    let tag = match kind {
+        crate::team::TeamKind::Workflow => "WF",
+        crate::team::TeamKind::Swarm => "SW",
+    };
+    div()
+        .flex_shrink_0()
+        .px_1()
+        .py(px(1.0))
+        .rounded(px(4.0))
+        .bg(bg)
+        .font_family(font_family.to_string())
+        .text_size(px(8.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(fg)
+        .child(tag)
+}
+
 /// Distinct semantic brand colors for each CLI coding agent `(fg, soft_bg)`.
 pub fn agent_badge_colors(agent_id: &str) -> (Rgba, Rgba) {
     match agent_id {
@@ -449,6 +487,8 @@ pub fn agent_badge_colors(agent_id: &str) -> (Rgba, Rgba) {
         "cline" => (rgba(0x14b8a6ff), rgba(0x14b8a626)),
         "kilo" => (rgba(0xeab308ff), rgba(0xeab30826)),
         "shell" => (rgba(0x4ade80ff), rgba(0x22c55e20)),
+        "team-workflow" => team_kind_colors(crate::team::TeamKind::Workflow),
+        "team-swarm" => team_kind_colors(crate::team::TeamKind::Swarm),
         _ => (rgba(0x94a3b8ff), rgba(0x64748b28)),
     }
 }

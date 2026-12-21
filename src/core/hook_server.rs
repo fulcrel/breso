@@ -141,8 +141,43 @@ pub fn emit_hook_from_cli(args: &[String]) -> i32 {
         return 0;
     };
 
+    // Claude Code's Notification hook forwards both real permission prompts and benign
+    // "waiting for input"/auth messages. Only promote actionable permission/approval payloads
+    // to Attention; otherwise a finished turn would be mislabeled as needing approval 60s later.
+    if state.eq_ignore_ascii_case("attention") {
+        use std::io::{IsTerminal, Read as _};
+        let stdin = std::io::stdin();
+        if !stdin.is_terminal() {
+            let mut payload = String::new();
+            let _ = stdin.lock().take(8192).read_to_string(&mut payload);
+            if !payload.trim().is_empty() && !attention_payload_is_actionable(&payload) {
+                return 0;
+            }
+        }
+    }
+
     let _ = send_hook_sync(port, &token, &sid, run_id, &state);
     0
+}
+
+pub fn attention_payload_is_actionable(payload: &str) -> bool {
+    let lower = payload.to_lowercase();
+    let permission = [
+        "permission_prompt",
+        "permission",
+        "needs your approval",
+        "requires approval",
+        "needs approval",
+        "approve",
+        "allow ",
+        "run this command",
+    ]
+    .iter()
+    .any(|k| lower.contains(k));
+    let benign = ["idle_prompt", "auth_success", "waiting for your input"]
+        .iter()
+        .any(|k| lower.contains(k));
+    permission || (lower.contains("notification") && !benign)
 }
 
 pub fn send_hook_sync(
@@ -425,5 +460,21 @@ mod tests {
         );
 
         server.shutdown();
+    }
+
+    #[test]
+    fn notification_payload_filter_keeps_permission_and_drops_idle() {
+        assert!(attention_payload_is_actionable(
+            r#"{"notification_type":"permission_prompt","message":"Claude needs your permission to use Bash"}"#
+        ));
+        assert!(attention_payload_is_actionable(
+            r#"{"message":"Allow this command to run?"}"#
+        ));
+        assert!(!attention_payload_is_actionable(
+            r#"{"notification_type":"idle_prompt","message":"Claude is waiting for your input"}"#
+        ));
+        assert!(!attention_payload_is_actionable(
+            r#"{"notification_type":"auth_success"}"#
+        ));
     }
 }

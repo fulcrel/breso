@@ -35,6 +35,9 @@ impl BresoWorkspace {
                 .find(|p| p.id == s.project_id)
                 .map(|p| p.name.clone())
         });
+        let is_team_active = active
+            .as_ref()
+            .is_some_and(|info| self.team_runs.iter().any(|r| r.id == info.id));
 
         // Left side: when sidebar is collapsed, leave room for macOS traffic lights + expand button
         let mut left = div()
@@ -190,9 +193,8 @@ impl BresoWorkspace {
 
         // Attention Queue pill: surfaces background tasks waiting for user input (click jumps to next)
         let attention_waiting = self
-            .sessions
-            .list_infos()
-            .values()
+            .all_session_infos()
+            .into_iter()
             .filter(|s| s.status == SessionStatus::Attention)
             .count();
         if attention_waiting > 0 {
@@ -449,7 +451,9 @@ impl BresoWorkspace {
                 );
                 proxy_wrap = proxy_wrap.child(deferred(menu).with_priority(1));
             }
-            right = right.child(proxy_wrap);
+            if !is_team_active {
+                right = right.child(proxy_wrap);
+            }
 
             // External terminal handoff icon button
             let mut ext_wrap = div().relative().child(
@@ -546,63 +550,69 @@ impl BresoWorkspace {
                 }
                 ext_wrap = ext_wrap.child(deferred(emenu).with_priority(1));
             }
-            stage_tools = stage_tools.child(ext_wrap);
+            if !is_team_active {
+                stage_tools = stage_tools.child(ext_wrap);
+            }
 
-            // Companion split shell toggle icon (⌘⇧\ / Ctrl+Shift+J)
-            stage_tools = stage_tools.child(
-                div()
-                    .w(px(24.0))
-                    .h(px(22.0))
-                    .rounded(px(6.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .bg(if self.is_active_companion_open() {
-                        chrome.accent_soft
-                    } else {
-                        gpui::rgba(0x00000000)
-                    })
-                    .hover(|s| s.bg(chrome.surface_hover))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            this.toggle_companion_shell(window, cx);
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .child(icon(
-                        IconKind::SplitBottom,
-                        13.5,
-                        if self.is_active_companion_open() {
-                            chrome.accent
+            if !is_team_active {
+                // Companion split shell toggle icon (⌘⇧\ / Ctrl+Shift+J)
+                stage_tools = stage_tools.child(
+                    div()
+                        .w(px(24.0))
+                        .h(px(22.0))
+                        .rounded(px(6.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .bg(if self.is_active_companion_open() {
+                            chrome.accent_soft
                         } else {
-                            chrome.text_secondary
-                        },
-                    )),
-            );
+                            gpui::rgba(0x00000000)
+                        })
+                        .hover(|s| s.bg(chrome.surface_hover))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                this.toggle_companion_shell(window, cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(icon(
+                            IconKind::SplitBottom,
+                            13.5,
+                            if self.is_active_companion_open() {
+                                chrome.accent
+                            } else {
+                                chrome.text_secondary
+                            },
+                        )),
+                );
+            }
 
-            // Search icon button (⌘F)
-            stage_tools = stage_tools.child(
-                div()
-                    .w(px(24.0))
-                    .h(px(22.0))
-                    .rounded(px(6.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(chrome.surface_hover))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            this.terminal_view
-                                .update(cx, |tv, cx| tv.open_search(window, cx));
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .child(icon(IconKind::Search, 13.5, chrome.text_secondary)),
-            );
+            if !is_team_active {
+                // Search icon button (⌘F)
+                stage_tools = stage_tools.child(
+                    div()
+                        .w(px(24.0))
+                        .h(px(22.0))
+                        .rounded(px(6.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(chrome.surface_hover))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                this.terminal_view
+                                    .update(cx, |tv, cx| tv.open_search(window, cx));
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(icon(IconKind::Search, 13.5, chrome.text_secondary)),
+                );
+            }
         }
 
         // Mobile Remote Control status pill / quick entry

@@ -16,8 +16,8 @@ use crate::iterm_profile::{load_iterm2_default_visual_profile, ItermVisualProfil
 use crate::models::{
     AgentHookKind, AgentPreset, AppConfig, AppSkin, DetectedAgent, DetectedEnvironment,
     ExternalTerminalKind, LaunchMode, PersistedTask, Project, ProjectGroup, ProxyMode,
-    ProxyProbeResult, ProxyProfile, RemoteAccessMode, RemoteTransportKind, SessionInfo,
-    SessionStatus, UiLanguage, WorkspaceTarget,
+    ProxyProbeResult, ProxyProfile, RemoteAccessMode, RemoteTransportKind, RuntimeKind,
+    SessionInfo, SessionStatus, UiLanguage, WorkspaceTarget,
 };
 use crate::notifications;
 use crate::platform;
@@ -32,6 +32,7 @@ use crate::remote_control::{
 use crate::remote_ssh::{self, SshConfigHost};
 use crate::session_manager::{LiveTerminalSession, SessionManager, SpawnSessionRequest};
 use crate::task_store;
+use crate::team::{self, TeamKind, TeamRun};
 use crate::themes::{self, TerminalTheme};
 use crate::ui::terminal_view::{TerminalAppearance, TerminalView};
 use crate::ui::text_input::TextInput;
@@ -234,6 +235,10 @@ pub struct BresoWorkspace {
     pub root_focus: FocusHandle,
     pub window_is_active: bool,
     pub notified_attention_sessions: HashSet<String>,
+    pub notified_team_waiting: HashSet<String>,
+    /// Per-session serialization lanes for follow-up prompt delivery. A second send waits instead
+    /// of interleaving paste/Enter retries with the first (matching Orca's per-PTY submit queue).
+    pub followup_lanes: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
 
     // Left Icon Rail & View Mode
     pub view_mode: WorkspaceViewMode,
@@ -251,6 +256,35 @@ pub struct BresoWorkspace {
     pub mission_selected_ids: Vec<String>,
     /// Text field rendered inside the Broadcast modal.
     pub broadcast_input: Entity<TextInput>,
+
+    // Lightweight Teams (fixed-stage Workflow + dynamic Swarm)
+    pub team_runs: Vec<TeamRun>,
+    /// Team ids interrupted by app restart that should auto-resume on the next tick.
+    pub startup_resume_ids: Vec<String>,
+    /// Selected Team template inside the unified New Task modal (None = single agent task).
+    pub new_task_team_kind: Option<TeamKind>,
+    pub workflow_model_inputs: Vec<Entity<TextInput>>,
+    pub workflow_stage_agents: Vec<String>,
+    pub workflow_picker_stage: Option<usize>,
+    pub workflow_model_picker: Option<usize>,
+    /// Automatic capability-profile routing for Workflow stages (manual pickers still available).
+    pub workflow_auto_route: bool,
+    /// Automatic capability-profile routing for the Swarm Coordinator and roles.
+    pub swarm_auto_route: bool,
+    /// Explicitly user-chosen Coordinator harness (empty = not chosen yet).
+    pub swarm_lead_agent: String,
+    /// Explicitly user-assigned harness per canonical Swarm role (aligned with SWARM_ROLES).
+    pub swarm_role_agents: Vec<String>,
+    /// Optional model input per canonical Swarm role.
+    pub swarm_role_models: Vec<Entity<TextInput>>,
+    pub swarm_role_picker: Option<usize>,
+    pub swarm_role_model_picker: Option<usize>,
+    pub swarm_agent_picker: bool,
+    pub swarm_model_input: Entity<TextInput>,
+    pub swarm_model_picker: bool,
+    pub team_board_input: Entity<TextInput>,
+    /// Fingerprint of Team/member states to refresh Sidebar/Mission Control previews on changes.
+    pub team_ui_fingerprint: String,
 
     // Sidebar state
     pub sidebar_open: bool,
@@ -364,6 +398,15 @@ impl BresoWorkspace {
         let config = config_store::load_config();
         let recovery_notice = config_store::take_last_recovery_notice();
         let tasks = task_store::load_tasks();
+        let mut team_runs = team::load_runs();
+        if team::normalize_loaded_runs(&mut team_runs) {
+            team::save_runs(&team_runs);
+        }
+        let startup_resume_ids: Vec<String> = team_runs
+            .iter()
+            .filter(|r| r.resume_pending)
+            .map(|r| r.id.clone())
+            .collect();
 
         // Start loopback HookServer for Claude Code & Codex deterministic status hooks
         let sessions_for_hook = Arc::clone(&sessions);
@@ -564,10 +607,97 @@ impl BresoWorkspace {
                 })
         });
 
+        let model_placeholder = if config.language.is_zh() {
+            "模型（留空用默认）"
+        } else {
+            "Model (blank = default)"
+        };
+        let mut workflow_model_inputs = Vec::new();
+        for _ in 0..team::STAGE_COUNT {
+            let weak_m_sub = cx.weak_entity();
+            let weak_m_esc = cx.weak_entity();
+            workflow_model_inputs.push(cx.new(|cx| {
+                TextInput::new(model_placeholder, cx)
+                    .with_font_size(11.5)
+                    .on_submit(move |_val, window, cx| {
+                        let _ = weak_m_sub.update(cx, |this, cx| {
+                            this.submit_team_modal(window, cx);
+                        });
+                    })
+                    .on_escape(move |window, cx| {
+                        let _ = weak_m_esc.update(cx, |this, cx| {
+                            this.close_modal(window, cx);
+                        });
+                    })
+            }));
+        }
+
+        let swarm_model_placeholder = if config.language.is_zh() {
+            "模型（留空用默认）"
+        } else {
+            "Model (blank = default)"
+        };
+        let mut swarm_role_models = Vec::new();
+        for _ in 0..team::SWARM_ROLES.len() {
+            let weak_m_sub = cx.weak_entity();
+            let weak_m_esc = cx.weak_entity();
+            swarm_role_models.push(cx.new(|cx| {
+                TextInput::new(swarm_model_placeholder, cx)
+                    .with_font_size(11.5)
+                    .on_submit(move |_val, window, cx| {
+                        let _ = weak_m_sub.update(cx, |this, cx| {
+                            this.submit_team_modal(window, cx);
+                        });
+                    })
+                    .on_escape(move |window, cx| {
+                        let _ = weak_m_esc.update(cx, |this, cx| {
+                            this.close_modal(window, cx);
+                        });
+                    })
+            }));
+        }
+        let weak_sm_sub = cx.weak_entity();
+        let weak_sm_esc = cx.weak_entity();
+        let swarm_model_input = cx.new(|cx| {
+            TextInput::new(swarm_model_placeholder, cx)
+                .with_font_size(11.5)
+                .on_submit(move |_val, window, cx| {
+                    let _ = weak_sm_sub.update(cx, |this, cx| {
+                        this.submit_team_modal(window, cx);
+                    });
+                })
+                .on_escape(move |window, cx| {
+                    let _ = weak_sm_esc.update(cx, |this, cx| {
+                        this.close_modal(window, cx);
+                    });
+                })
+        });
+        let board_placeholder = if config.language.is_zh() {
+            "发到共享 Board…"
+        } else {
+            "Message the Board..."
+        };
+        let weak_tb_sub = cx.weak_entity();
+        let team_board_input = cx.new(|cx| {
+            TextInput::new(board_placeholder, cx)
+                .with_font_size(11.5)
+                .on_submit(move |val, window, cx| {
+                    let text = val.to_string();
+                    let _ = weak_tb_sub.update(cx, |this, cx| {
+                        this.submit_team_board_message(text, window, cx);
+                    });
+                })
+        });
+
         let weak_nt_sub = cx.weak_entity();
         let weak_nt_esc = cx.weak_entity();
+        let new_task_placeholder = if config.language.is_zh() {
+            "描述任务或目标，回车开始…"
+        } else {
+            "Describe a task or goal… (Enter to start)"
+        };
         let new_task_title_input = cx.new(|cx| {
-            TextInput::new("Optional task title (press Enter to launch)...", cx)
+            TextInput::new(new_task_placeholder, cx)
                 .with_font_size(12.5)
                 .on_submit(move |val, window, cx| {
                     let title = val.to_string();
@@ -996,6 +1126,24 @@ impl BresoWorkspace {
                 .detach();
         }
 
+        // Loop 6: Team orchestration tick (fixed-stage Workflow advancement + Swarm status)
+        let weak_team_tick = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(300))
+                    .await;
+                let alive = cx.update(|window, app| {
+                    weak_team_tick
+                        .update(app, |this, cx| this.tick_team_runs(window, cx))
+                        .is_ok()
+                });
+                if !alive.unwrap_or(false) {
+                    break;
+                }
+            })
+            .detach();
+
         // Keep window focus state strictly in sync with the OS so:
         // 1) Switching away from Breso never emits a belated ghost notification for a session
         //    the user was already looking at.
@@ -1131,6 +1279,13 @@ impl BresoWorkspace {
             ti
         });
         let first_session_id = tasks.first().map(|t| t.id.clone());
+        let initial_available: Vec<String> = config
+            .agents
+            .iter()
+            .filter(|a| !a.hidden && a.id != "shell")
+            .map(|a| a.id.clone())
+            .collect();
+        let initial_stage_agents = team::default_stage_agents(&initial_available);
         let mut ws = Self {
             runtime,
             config,
@@ -1149,6 +1304,8 @@ impl BresoWorkspace {
             root_focus: cx.focus_handle(),
             window_is_active: true,
             notified_attention_sessions: HashSet::new(),
+            notified_team_waiting: HashSet::new(),
+            followup_lanes: HashMap::new(),
             view_mode: WorkspaceViewMode::Terminal,
             mission_filter: MissionFilter::Active,
             mission_sort: MissionSort::Project,
@@ -1158,6 +1315,25 @@ impl BresoWorkspace {
             return_view: None,
             mission_selected_ids: Vec::new(),
             broadcast_input,
+            team_runs,
+            startup_resume_ids,
+            new_task_team_kind: None,
+            workflow_model_inputs,
+            workflow_stage_agents: initial_stage_agents,
+            workflow_picker_stage: None,
+            workflow_model_picker: None,
+            workflow_auto_route: true,
+            swarm_auto_route: true,
+            swarm_lead_agent: String::new(),
+            swarm_role_agents: vec![String::new(); team::SWARM_ROLES.len()],
+            swarm_role_models,
+            swarm_role_picker: None,
+            swarm_role_model_picker: None,
+            swarm_agent_picker: false,
+            swarm_model_input,
+            swarm_model_picker: false,
+            team_board_input,
+            team_ui_fingerprint: String::new(),
             sidebar_open: true,
             sidebar_filter_input,
             sidebar_filter: String::new(),
@@ -1283,10 +1459,7 @@ impl BresoWorkspace {
         let p_filter = lang.t("Filter projects & tasks...", "筛选项目或任务…");
         let p_rename = lang.t("Task title...", "任务标题…");
         let p_group = lang.t("New group name...", "新建分组名称…");
-        let p_new_task = lang.t(
-            "Optional task title (press Enter to launch)...",
-            "可选任务标题（回车直接启动）…",
-        );
+        let p_new_task = lang.t("Describe the task or goal...", "描述任务或目标…");
         let p_qs = lang.t("Jump to task or project...", "跳转到任务或项目…");
         let p_proxy_name = lang.t("Profile name (e.g. Clash)", "配置名称（如 Clash）");
         let p_proxy_url = lang.t(
@@ -1402,7 +1575,7 @@ impl BresoWorkspace {
         }
     }
 
-    pub fn all_session_infos(&self) -> Vec<SessionInfo> {
+    fn raw_session_infos(&self) -> Vec<SessionInfo> {
         let live_map = self.sessions.list_infos();
         let mut out = Vec::with_capacity(self.tasks.len());
         let mut seen = HashSet::new();
@@ -1428,17 +1601,147 @@ impl BresoWorkspace {
         out
     }
 
-    pub fn active_session_info(&self) -> Option<SessionInfo> {
-        let sid = self.active_session_id.as_deref()?;
+    /// Session lookup for an individual task/member (live snapshot or dormant persisted task).
+    pub(crate) fn session_info_by_id(&self, session_id: &str) -> Option<SessionInfo> {
         self.sessions
-            .get(sid)
+            .get(session_id)
             .map(|s| s.info_snapshot())
             .or_else(|| {
                 self.tasks
                     .iter()
-                    .find(|t| t.id == sid)
+                    .find(|t| t.id == session_id)
                     .map(|t| t.to_stopped_session_info())
             })
+    }
+
+    /// Synthetic composite-task row for a Team parent (rendered in Sidebar / Mission Control / Waiting).
+    pub(crate) fn team_session_info(&self, run: &TeamRun) -> SessionInfo {
+        let lang = self.config.language;
+        let member_statuses: Vec<SessionStatus> = run
+            .members
+            .iter()
+            .filter_map(|m| self.session_info_by_id(&m.task_id))
+            .map(|info| info.status)
+            .collect();
+        let any_live = run
+            .members
+            .iter()
+            .any(|m| self.sessions.get(&m.task_id).is_some_and(|s| s.is_live()));
+        let any_running = member_statuses
+            .iter()
+            .any(|st| matches!(st, SessionStatus::Starting | SessionStatus::Running));
+        let status = if run.pending_question.is_some() && !run.acknowledged {
+            SessionStatus::Attention
+        } else {
+            match run.status {
+                team::TeamStatus::Completed => {
+                    if run.acknowledged {
+                        SessionStatus::Idle
+                    } else {
+                        SessionStatus::Attention
+                    }
+                }
+                team::TeamStatus::Waiting => {
+                    if run.acknowledged {
+                        SessionStatus::Idle
+                    } else {
+                        SessionStatus::Attention
+                    }
+                }
+                team::TeamStatus::Running => {
+                    if run.awaiting_confirmation && !any_running && !run.acknowledged {
+                        SessionStatus::Attention
+                    } else {
+                        SessionStatus::Running
+                    }
+                }
+                team::TeamStatus::Failed | team::TeamStatus::Interrupted => SessionStatus::Stopped,
+            }
+        };
+        let workspace = self
+            .config
+            .projects
+            .iter()
+            .find(|p| p.id == run.project_id)
+            .map(|p| p.path.clone())
+            .unwrap_or_default();
+        let raw_goal = run.goal.split_whitespace().collect::<Vec<_>>().join(" ");
+        let goal_title = if raw_goal.chars().count() > 24 {
+            format!("{}…", raw_goal.chars().take(24).collect::<String>())
+        } else if raw_goal.is_empty() {
+            lang.t("Untitled Team", "未命名 Team").to_string()
+        } else {
+            raw_goal
+        };
+        let kind_label = if run.kind == TeamKind::Workflow {
+            lang.t("Workflow", "Workflow")
+        } else {
+            lang.t("Swarm", "Swarm")
+        };
+        SessionInfo {
+            id: run.id.clone(),
+            project_id: run.project_id.clone(),
+            agent_id: run.kind.agent_id().to_string(),
+            agent_name: format!("Team {kind_label}"),
+            title: goal_title,
+            custom_title: true,
+            cwd: workspace,
+            target: WorkspaceTarget::Local,
+            worktree_path: None,
+            worktree_branch: None,
+            git_branch: None,
+            runtime: RuntimeKind::BuiltinPty,
+            status,
+            proxy_mode: ProxyMode::InheritShell,
+            local_proxy_port: None,
+            router_wired: false,
+            is_live: any_live || run.status.is_active(),
+            created_at: run.created_at,
+        }
+    }
+
+    /// UI-facing session list: regular tasks plus one synthetic parent row per Team; Team members
+    /// are nested under their parent instead of appearing as top-level tasks.
+    pub fn all_session_infos(&self) -> Vec<SessionInfo> {
+        let member_ids: HashSet<&str> = self
+            .team_runs
+            .iter()
+            .flat_map(|r| {
+                r.members
+                    .iter()
+                    .map(|m| m.task_id.as_str())
+                    .chain(r.archived_task_ids.iter().map(String::as_str))
+            })
+            .collect();
+        let mut out: Vec<SessionInfo> = self
+            .raw_session_infos()
+            .into_iter()
+            .filter(|s| !member_ids.contains(s.id.as_str()))
+            .collect();
+        for run in &self.team_runs {
+            out.push(self.team_session_info(run));
+        }
+        out
+    }
+
+    /// Control-plane view: includes member tasks (plus synthetic Team parent rows) so agents can
+    /// inspect and drive workers through the Breso CLI.
+    pub fn ipc_session_infos(&self) -> Vec<SessionInfo> {
+        let mut out = self.raw_session_infos();
+        for run in &self.team_runs {
+            out.push(self.team_session_info(run));
+        }
+        out
+    }
+
+    pub fn active_session_info(&self) -> Option<SessionInfo> {
+        let sid = self.active_session_id.as_deref()?;
+        self.session_info_by_id(sid).or_else(|| {
+            self.team_runs
+                .iter()
+                .find(|r| r.id == sid)
+                .map(|r| self.team_session_info(r))
+        })
     }
 
     pub fn effective_shell(&self) -> String {
@@ -1492,6 +1795,9 @@ impl BresoWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Opening a waiting task is the user's acknowledgement: clear its Needs You state
+        // immediately instead of leaving the ticket stuck after it was opened.
+        self.dismiss_session_attention(session_id, cx);
         self.select_session_inner(session_id, true, window, cx);
     }
 
@@ -1547,6 +1853,9 @@ impl BresoWorkspace {
 
     /// Toggle a session in the Broadcast multi-selection.
     pub fn toggle_mission_selection(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        if self.team_runs.iter().any(|r| r.id == session_id) {
+            return;
+        }
         if let Some(pos) = self
             .mission_selected_ids
             .iter()
@@ -1586,7 +1895,11 @@ impl BresoWorkspace {
         let visible_ids = self.visible_mission_session_ids();
         let live_visible_ids: Vec<String> = infos
             .iter()
-            .filter(|s| s.is_live && visible_ids.iter().any(|v| v == &s.id))
+            .filter(|s| {
+                s.is_live
+                    && !s.agent_id.starts_with("team-")
+                    && visible_ids.iter().any(|v| v == &s.id)
+            })
             .map(|s| s.id.clone())
             .collect();
         let had_selection = !self.mission_selected_ids.is_empty();
@@ -1684,6 +1997,22 @@ impl BresoWorkspace {
 
     /// Explicitly acknowledge a waiting session without sending input to the agent.
     pub fn dismiss_session_attention(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        if let Some(run) = self.team_runs.iter().find(|r| r.id == session_id) {
+            let waiting_for_user = matches!(
+                run.status,
+                team::TeamStatus::Completed | team::TeamStatus::Waiting
+            ) || (run.status == team::TeamStatus::Running
+                && run.awaiting_confirmation);
+            if waiting_for_user && !run.acknowledged {
+                if let Some(run_mut) = self.team_runs.iter_mut().find(|r| r.id == session_id) {
+                    run_mut.acknowledged = true;
+                }
+                let saved = self.team_runs.clone();
+                team::save_runs(&saved);
+                cx.notify();
+            }
+            return;
+        }
         let was_attention = self
             .sessions
             .get(session_id)
@@ -1728,9 +2057,21 @@ impl BresoWorkspace {
         self.peek_session_id = None;
         self.view_mode = WorkspaceViewMode::Terminal;
         self.active_session_id = Some(session_id.to_string());
-        // Viewing a task is not an acknowledgement: Attention persists until the agent is
-        // actually responded to (terminal/IM input or explicit dismiss) or resumes working.
-        // Mark only genuinely waiting tasks as seen so future Attention turns still notify.
+        // Composite Team task: show the Team detail stage (timeline / Board + Members), never a PTY.
+        if self.team_runs.iter().any(|r| r.id == session_id) {
+            self.terminal_view
+                .update(cx, |tv, cx| tv.set_session(None, cx));
+            let fh = self.root_focus.clone();
+            fh.focus(window, cx);
+            if self.right_panel_open {
+                self.refresh_git_changes_now(cx);
+                self.refresh_active_files_root(cx);
+            }
+            cx.notify();
+            return;
+        }
+        // Explicit selection already acknowledged Attention in `select_session`; previews still
+        // reach here without clearing, and mark genuinely waiting tasks as seen for notifications.
         let viewing_attention = self
             .sessions
             .get(session_id)
@@ -2199,11 +2540,51 @@ impl BresoWorkspace {
         cx.notify();
     }
 
+    pub(crate) fn reset_team_draft_inputs(&mut self, cx: &mut Context<Self>) {
+        let available = self.team_available_agent_ids();
+        self.workflow_stage_agents = team::default_stage_agents(&available);
+        // Swarm Coordinator and every role harness/model are explicit user choices.
+        self.swarm_lead_agent.clear();
+        self.swarm_role_agents = vec![String::new(); team::SWARM_ROLES.len()];
+        self.workflow_picker_stage = None;
+        self.workflow_model_picker = None;
+        self.workflow_auto_route = true;
+        self.swarm_auto_route = true;
+        self.swarm_role_picker = None;
+        self.swarm_role_model_picker = None;
+        self.swarm_agent_picker = false;
+        self.swarm_model_picker = false;
+        for input in &self.workflow_model_inputs {
+            input.update(cx, |i, cx| i.clear(cx));
+        }
+        for input in &self.swarm_role_models {
+            input.update(cx, |i, cx| i.clear(cx));
+        }
+        self.swarm_model_input.update(cx, |i, cx| i.clear(cx));
+    }
+
+    pub(crate) fn select_new_task_team_kind(
+        &mut self,
+        kind: crate::team::TeamKind,
+        cx: &mut Context<Self>,
+    ) {
+        self.new_task_team_kind = Some(kind);
+        self.workflow_picker_stage = None;
+        self.workflow_model_picker = None;
+        self.swarm_role_picker = None;
+        self.swarm_role_model_picker = None;
+        self.swarm_agent_picker = false;
+        self.swarm_model_picker = false;
+        cx.notify();
+    }
+
     pub fn open_new_task_modal(&mut self, project_id: &str, cx: &mut Context<Self>) {
         self.open_context_menu = None;
         self.proxy_menu_open = false;
         self.external_menu_open = false;
         self.new_task_title_input.update(cx, |i, cx| i.clear(cx));
+        self.new_task_team_kind = None;
+        self.reset_team_draft_inputs(cx);
         let proj_opt = self
             .config
             .projects
@@ -2299,6 +2680,10 @@ impl BresoWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.new_task_team_kind.is_some() {
+            self.submit_team_modal(window, cx);
+            return;
+        }
         let (project_id, launch_mode, use_worktree) = match self.modal.clone() {
             ActiveModal::NewTask {
                 project_id,
@@ -2341,6 +2726,8 @@ impl BresoWorkspace {
             Some(title),
             None,
             use_worktree,
+            Vec::new(),
+            true,
             window,
             cx,
         );
@@ -2415,6 +2802,247 @@ impl BresoWorkspace {
         .detach();
     }
 
+    /// Sends a follow-up prompt to an already-live session without the paste-swallowed-Enter bug:
+    /// paste the body, let the TUI's bracketed-paste handling settle, then send Enter separately
+    /// and retry until the session actually enters Running (or a fresh Attention). Deliveries to
+    /// the same session are serialized, and retries are withheld while an approval/question dialog
+    /// owns the input area so Enter can never answer the dialog instead of submitting our prompt.
+    pub(crate) fn schedule_followup_prompt(
+        &mut self,
+        session_id: String,
+        text: String,
+        team_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let clean = text.trim().replace(['\r', '\n'], " ");
+        if clean.is_empty() {
+            return;
+        }
+        let sessions = Arc::clone(&self.sessions);
+        let lane = self
+            .followup_lanes
+            .entry(session_id.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone();
+        let prefix: String = clean.chars().take(24).collect();
+        cx.spawn(async move |weak, cx| {
+            let _lane_guard = lane.lock().await;
+            let Some(sess) = sessions.get(&session_id) else {
+                return;
+            };
+            if !sess.is_live() {
+                let _ = weak.update(cx, |this, cx| {
+                    if let Some(tid) = team_id.as_deref() {
+                        if let Some(run) = this.team_runs.iter_mut().find(|r| r.id == tid) {
+                            if run.status.is_active() {
+                                run.status = crate::team::TeamStatus::Waiting;
+                                run.awaiting_confirmation = false;
+                            }
+                            run.notice = Some("Session is not running — Retry to continue".to_string());
+                            team::save_runs(&this.team_runs);
+                        }
+                    }
+                    let msg = this
+                        .t(
+                            "Session is not running — prompt not sent",
+                            "会话未运行：提示未发送",
+                        )
+                        .to_string();
+                    this.set_toast(msg, true, cx);
+                    cx.notify();
+                });
+                return;
+            }
+            let info = sess.info_snapshot();
+            let digest = sess.digest();
+            let prior_status = info.status.clone();
+            let prior_since = digest.status_since_ms;
+            let outcome = if let Some(blocker) = crate::core::launch::prompt_blocker(
+                &info.status,
+                digest.attention_kind,
+                &sess.tail_plain_text(40),
+            ) {
+                crate::core::launch::FollowUpDeliveryOutcome::blocker(blocker)
+            } else if sess
+                .write_input(
+                    clean.as_bytes(),
+                    crate::session_manager::InputOrigin::Automation,
+                )
+                .is_err()
+            {
+                log::warn!("Follow-up prompt write failed for {session_id}");
+                crate::core::launch::FollowUpDeliveryOutcome::Unconfirmed
+            } else {
+                // Let the TUI finish bracketed-paste handling before submitting with Enter.
+                cx.background_executor()
+                    .timer(Duration::from_millis(550))
+                    .await;
+                let mut result = crate::core::launch::FollowUpDeliveryOutcome::Unconfirmed;
+                for attempt in 0..10 {
+                    if attempt > 0 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(450))
+                            .await;
+                    }
+                    let Some(sess) = sessions.get(&session_id) else {
+                        result = crate::core::launch::FollowUpDeliveryOutcome::NotLive;
+                        break;
+                    };
+                    if !sess.is_live() {
+                        result = crate::core::launch::FollowUpDeliveryOutcome::NotLive;
+                        break;
+                    }
+                    let info_before = sess.info_snapshot();
+                    let digest_before = sess.digest();
+                    if matches!(
+                        info_before.status,
+                        SessionStatus::Stopped | SessionStatus::Exited
+                    ) {
+                        break;
+                    }
+                    let tail_before = sess.tail_plain_text(40);
+                    if let Some(blocker) = crate::core::launch::prompt_blocker(
+                        &info_before.status,
+                        digest_before.attention_kind,
+                        &tail_before,
+                    ) {
+                        result = crate::core::launch::FollowUpDeliveryOutcome::blocker(blocker);
+                        break;
+                    }
+                    // Retry only while our own draft is still in the composer. If it vanished
+                    // without turn evidence, report unconfirmed instead of blind-Entering into
+                    // whatever screen the agent moved on to (Orca/Herder both make this split).
+                    if attempt > 0 && !tail_before.contains(&prefix) {
+                        break;
+                    }
+                    if sess
+                        .write_input(b"\r", crate::session_manager::InputOrigin::Automation)
+                        .is_err()
+                    {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(450))
+                        .await;
+                    let Some(sess) = sessions.get(&session_id) else {
+                        result = crate::core::launch::FollowUpDeliveryOutcome::NotLive;
+                        break;
+                    };
+                    let info = sess.info_snapshot();
+                    let digest = sess.digest();
+                    if crate::core::launch::follow_up_submission_confirmed(
+                        &prior_status,
+                        prior_since,
+                        &info.status,
+                        digest.status_since_ms,
+                    ) {
+                        result = crate::core::launch::FollowUpDeliveryOutcome::Submitted;
+                        break;
+                    }
+                    if matches!(info.status, SessionStatus::Stopped | SessionStatus::Exited) {
+                        break;
+                    }
+                    let tail_after = sess.tail_plain_text(40);
+                    if let Some(blocker) = crate::core::launch::prompt_blocker(
+                        &info.status,
+                        digest.attention_kind,
+                        &tail_after,
+                    ) {
+                        result = crate::core::launch::FollowUpDeliveryOutcome::blocker(blocker);
+                        break;
+                    }
+                    if !tail_after.contains(&prefix) {
+                        break;
+                    }
+                }
+                result
+            };
+            let delivered_at = crate::session_manager::now_epoch_ms();
+            let _ = weak.update(cx, |this, cx| {
+                if let Some(tid) = team_id.as_deref() {
+                    if let Some(run) = this.team_runs.iter_mut().find(|r| r.id == tid) {
+                        match outcome {
+                            crate::core::launch::FollowUpDeliveryOutcome::Submitted => {
+                                if let Some(member) = run.member_by_task_mut(&session_id) {
+                                    member.prompted = true;
+                                    member.prompted_at_ms = delivered_at;
+                                    member.started_after_prompt = false;
+                                    member.approval_pending = false;
+                                }
+                            }
+                            crate::core::launch::FollowUpDeliveryOutcome::BlockedApproval
+                            | crate::core::launch::FollowUpDeliveryOutcome::BlockedDialog => {
+                                if run.status.is_active() {
+                                    run.status = crate::team::TeamStatus::Waiting;
+                                    run.awaiting_confirmation = false;
+                                }
+                                let notice = if outcome
+                                    == crate::core::launch::FollowUpDeliveryOutcome::BlockedApproval
+                                {
+                                    "Agent is waiting for approval — open the terminal to respond"
+                                } else {
+                                    "Agent has an open dialog — open the terminal to respond"
+                                };
+                                run.notice = Some(notice.to_string());
+                                run.record_board(
+                                    "Breso",
+                                    "system",
+                                    format!("Follow-up not sent: {notice}"),
+                                    Some(session_id.clone()),
+                                    delivered_at / 1000,
+                                );
+                            }
+                            crate::core::launch::FollowUpDeliveryOutcome::NotLive => {
+                                if run.status.is_active() {
+                                    run.status = crate::team::TeamStatus::Waiting;
+                                    run.awaiting_confirmation = false;
+                                }
+                                run.notice =
+                                    Some("Session is not running — Retry to continue".to_string());
+                            }
+                            crate::core::launch::FollowUpDeliveryOutcome::Unconfirmed => {
+                                if run.status.is_active() {
+                                    run.status = crate::team::TeamStatus::Waiting;
+                                    run.awaiting_confirmation = false;
+                                }
+                                run.notice = Some(
+                                    "Could not confirm prompt delivery — open the terminal and press Enter"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                    }
+                    team::save_runs(&this.team_runs);
+                }
+                if outcome != crate::core::launch::FollowUpDeliveryOutcome::Submitted {
+                    let msg = match outcome {
+                        crate::core::launch::FollowUpDeliveryOutcome::BlockedApproval => this.t(
+                            "Agent is waiting for approval — open the terminal to respond; prompt not sent",
+                            "Agent 正在等待授权：请打开终端处理，提示未发送",
+                        ),
+                        crate::core::launch::FollowUpDeliveryOutcome::BlockedDialog => this.t(
+                            "Agent has an open dialog — open the terminal to respond; prompt not sent",
+                            "Agent 当前有弹窗：请打开终端处理，提示未发送",
+                        ),
+                        crate::core::launch::FollowUpDeliveryOutcome::NotLive => this
+                            .t(
+                                "Session is not running — prompt not sent",
+                                "会话未运行：提示未发送",
+                            ),
+                        _ => this.t(
+                            "Prompt was not submitted — open the terminal and press Enter",
+                            "提示未能确认提交：请打开终端并按 Enter",
+                        ),
+                    }
+                    .to_string();
+                    this.set_toast(msg, true, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn create_task_session(
         &mut self,
@@ -2424,6 +3052,8 @@ impl BresoWorkspace {
         custom_title_raw: Option<String>,
         initial_command: Option<String>,
         use_worktree: bool,
+        extra_args: Vec<String>,
+        activate: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<String> {
@@ -2433,12 +3063,15 @@ impl BresoWorkspace {
             .iter()
             .find(|p| p.id == project_id)
             .cloned()?;
-        let agent = self
+        let mut agent = self
             .config
             .agents
             .iter()
             .find(|a| a.id == agent_id)
             .cloned()?;
+        if !extra_args.is_empty() {
+            agent.args.extend(extra_args);
+        }
 
         let trimmed_title = custom_title_raw
             .as_deref()
@@ -2578,27 +3211,29 @@ impl BresoWorkspace {
                     }
                 }
 
-                self.active_session_id = Some(session_id.clone());
-                self.view_mode = WorkspaceViewMode::Terminal;
-                self.return_view = None;
-                self.peek_session_id = None;
-                self.modal = ActiveModal::None;
-                self.terminal_view
-                    .update(cx, |tv, cx| tv.set_session(Some(sess), cx));
-                self.sync_companion_to_active(cx);
-                let fh = self.terminal_view.read(cx).focus_handle(cx);
-                fh.focus(window, cx);
-                if let Some(ref br) = worktree_branch {
-                    let msg = if self.config.language.is_zh() {
-                        format!("已创建隔离 Worktree：{br}")
-                    } else {
-                        format!("Isolated worktree created: {br}")
-                    };
-                    self.set_toast(msg, false, cx);
-                }
-                if self.right_panel_open {
-                    self.refresh_git_changes_now(cx);
-                    self.refresh_active_files_root(cx);
+                if activate {
+                    self.active_session_id = Some(session_id.clone());
+                    self.view_mode = WorkspaceViewMode::Terminal;
+                    self.return_view = None;
+                    self.peek_session_id = None;
+                    self.modal = ActiveModal::None;
+                    self.terminal_view
+                        .update(cx, |tv, cx| tv.set_session(Some(sess), cx));
+                    self.sync_companion_to_active(cx);
+                    let fh = self.terminal_view.read(cx).focus_handle(cx);
+                    fh.focus(window, cx);
+                    if let Some(ref br) = worktree_branch {
+                        let msg = if self.config.language.is_zh() {
+                            format!("已创建隔离 Worktree：{br}")
+                        } else {
+                            format!("Isolated worktree created: {br}")
+                        };
+                        self.set_toast(msg, false, cx);
+                    }
+                    if self.right_panel_open {
+                        self.refresh_git_changes_now(cx);
+                        self.refresh_active_files_root(cx);
+                    }
                 }
                 cx.notify();
                 Some(session_id)
@@ -4142,7 +4777,17 @@ impl BresoWorkspace {
         if q.is_empty() {
             return self.active_session_id.clone();
         }
-        let all = self.all_session_infos();
+        // A Team id/title address resolves to its Coordinator/stage runner for send/tail/events.
+        if let Some(run) = self
+            .team_runs
+            .iter()
+            .find(|r| r.id == q || r.id.starts_with(q) || r.goal.eq_ignore_ascii_case(q))
+        {
+            if let Some(coord) = run.coordinator() {
+                return Some(coord.task_id.clone());
+            }
+        }
+        let all = self.ipc_session_infos();
         all.iter()
             .find(|s| s.id == q)
             .or_else(|| all.iter().find(|s| s.id.starts_with(q)))
@@ -4679,6 +5324,8 @@ impl BresoWorkspace {
                     None,
                     prompt,
                     wt,
+                    Vec::new(),
+                    true,
                     window,
                     cx,
                 ) {
@@ -4734,7 +5381,7 @@ impl BresoWorkspace {
                     .map(|p| (p.id.as_str(), p.name.as_str()))
                     .collect();
                 let sessions: Vec<IpcSessionSummary> = self
-                    .all_session_infos()
+                    .ipc_session_infos()
                     .into_iter()
                     .map(|s| {
                         let status_str = match s.status {
@@ -4744,6 +5391,25 @@ impl BresoWorkspace {
                             SessionStatus::Attention => "attention",
                             SessionStatus::Stopped => "stopped",
                             SessionStatus::Exited => "exited",
+                        };
+                        let (team_id, team_role, team_handle) = if let Some(run) =
+                            self.team_runs.iter().find(|r| r.id == s.id)
+                        {
+                            (
+                                Some(run.id.clone()),
+                                Some("Team".to_string()),
+                                Some(run.kind.label().to_string()),
+                            )
+                        } else if let Some((run, member)) = self.team_runs.iter().find_map(|r| {
+                            r.members.iter().find(|m| m.task_id == s.id).map(|m| (r, m))
+                        }) {
+                            (
+                                Some(run.id.clone()),
+                                Some(member.role.clone()),
+                                (!member.handle.trim().is_empty()).then(|| member.handle.clone()),
+                            )
+                        } else {
+                            (None, None, None)
                         };
                         IpcSessionSummary {
                             is_active: self.active_session_id.as_deref() == Some(s.id.as_str()),
@@ -4761,6 +5427,9 @@ impl BresoWorkspace {
                             is_live: s.is_live,
                             is_ssh: s.target.is_ssh(),
                             worktree_branch: s.worktree_branch,
+                            team_id,
+                            team_role,
+                            team_handle,
                         }
                     })
                     .collect();
@@ -4784,34 +5453,222 @@ impl BresoWorkspace {
                 let Some(proj) = proj else {
                     return IpcResponse::err(format!("Project not found: {q}"));
                 };
-                let agent_id = req.agent.unwrap_or_else(|| {
+                let team_id = req.team_id.clone();
+                let mut team_member_role: Option<String> = None;
+                let mut team_member_handle: Option<String> = None;
+                let mut effective_model = String::new();
+                let mut effective_agent = req.agent.clone();
+                if let Some(ref tid) = team_id {
+                    let Some(run) = self
+                        .team_runs
+                        .iter()
+                        .find(|r| r.id == *tid || r.id.starts_with(tid.as_str()))
+                        .cloned()
+                    else {
+                        return IpcResponse::err(format!("Team not found: {tid}"));
+                    };
+                    if run.kind != TeamKind::Swarm {
+                        return IpcResponse::err("Only Swarm teams accept dynamic members");
+                    }
+                    if !run.status.is_active() {
+                        return IpcResponse::err("Swarm is no longer running");
+                    }
+                    if run.worker_members().len() >= run.max_workers.max(1) {
+                        return IpcResponse::err("Swarm worker limit reached");
+                    }
+                    if proj.id != run.project_id {
+                        return IpcResponse::err(format!(
+                            "Swarm members must run in the Swarm project ({}), not {}",
+                            run.project_id, proj.id
+                        ));
+                    }
+                    let raw_role = req
+                        .role
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|r| !r.is_empty())
+                        .unwrap_or("Implementer");
+                    if raw_role.eq_ignore_ascii_case("Coordinator") {
+                        return IpcResponse::err(
+                            "Coordinator already exists; create Planner/Implementer/Tester/Reviewer/Verifier/Researcher/Docs members",
+                        );
+                    }
+                    let canonical_role = team::normalize_swarm_role(raw_role);
+                    let role = canonical_role.label().to_string();
+                    // Manual Swarm mapping is authoritative: ignore any Coordinator-supplied
+                    // --agent/--model (including old prompts) and use the user's role config.
+                    let Some(role_cfg) =
+                        team::swarm_role_config(&run.role_configs, canonical_role).cloned()
+                    else {
+                        return IpcResponse::err(format!(
+                            "No harness is configured for Swarm role {} — update the Swarm role mapping",
+                            canonical_role.label()
+                        ));
+                    };
+                    let assigned_agent = role_cfg.agent_id.trim().to_string();
+                    if assigned_agent.is_empty() || assigned_agent.eq_ignore_ascii_case("shell") {
+                        return IpcResponse::err(format!(
+                            "Swarm role {} has no valid harness configured",
+                            canonical_role.label()
+                        ));
+                    }
+                    let available = self.team_available_agent_ids();
+                    if !available
+                        .iter()
+                        .any(|id| id.eq_ignore_ascii_case(&assigned_agent))
+                    {
+                        return IpcResponse::err(format!(
+                            "Configured harness '{assigned_agent}' for Swarm role {} is not installed",
+                            canonical_role.label()
+                        ));
+                    }
+                    let mut handle = req
+                        .handle
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|h| !h.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| {
+                            format!(
+                                "@{}-{}",
+                                canonical_role.slug(),
+                                run.worker_members().len() + 1
+                            )
+                        });
+                    if !handle.starts_with('@') {
+                        handle.insert(0, '@');
+                    }
+                    handle.retain(|c| !c.is_whitespace() && !c.is_control());
+                    if handle.len() <= 1 {
+                        handle = format!(
+                            "@{}-{}",
+                            canonical_role.slug(),
+                            run.worker_members().len() + 1
+                        );
+                    }
+                    let base_handle = handle.clone();
+                    let mut suffix = 2usize;
+                    while run
+                        .members
+                        .iter()
+                        .any(|m| m.handle.eq_ignore_ascii_case(&handle))
+                    {
+                        handle = format!("{base_handle}-{suffix}");
+                        suffix += 1;
+                    }
+                    effective_model = role_cfg.model.trim().to_string();
+                    effective_agent = Some(assigned_agent);
+                    team_member_role = Some(role);
+                    team_member_handle = Some(handle);
+                }
+                let agent_id = effective_agent.unwrap_or_else(|| {
                     proj.default_agent_id
                         .clone()
                         .unwrap_or_else(|| "shell".to_string())
                 });
+                if !effective_model.is_empty()
+                    && team::model_args(&agent_id, &effective_model).is_empty()
+                {
+                    return IpcResponse::err("Model name cannot contain spaces or start with '-'");
+                }
                 let use_wt = req.worktree || self.config.default_git_worktree;
                 let prompt_for_inject = req.prompt;
+                let title = req.title.or_else(|| {
+                    team_member_handle.as_ref().map(|h| {
+                        let role = team_member_role.as_deref().unwrap_or("Worker");
+                        format!("Swarm · {h} · {role}")
+                    })
+                });
+                let extra_args = team::model_args(&agent_id, &effective_model);
+                let activate = team_id.is_none();
                 match self.create_task_session(
                     &proj.id,
                     &agent_id,
                     LaunchMode::Fresh,
-                    req.title,
+                    title,
                     None,
                     use_wt
                         && !proj.target.is_ssh()
                         && git_worktree::is_git_repo(std::path::Path::new(&proj.path)),
+                    extra_args,
+                    activate,
                     window,
                     cx,
                 ) {
                     Some(sid) => {
+                        let spawned_info = self.sessions.get(&sid).map(|s| s.info_snapshot());
+                        let branch = spawned_info
+                            .as_ref()
+                            .and_then(|i| i.worktree_branch.clone());
+                        if let Some(ref tid) = team_id {
+                            if let Some(run) = self.team_runs.iter_mut().find(|r| r.id == *tid) {
+                                let role = team_member_role
+                                    .clone()
+                                    .unwrap_or_else(|| "Worker".to_string());
+                                let handle = team_member_handle
+                                    .clone()
+                                    .unwrap_or_else(|| "@worker".to_string());
+                                let member_prompted = prompt_for_inject.is_none();
+                                run.members.push(crate::team::TeamMember {
+                                    task_id: sid.clone(),
+                                    role: role.clone(),
+                                    handle: handle.clone(),
+                                    agent_id: agent_id.clone(),
+                                    model: effective_model.clone(),
+                                    stage: None,
+                                    prompted: member_prompted,
+                                    prompted_at_ms: if member_prompted {
+                                        crate::session_manager::now_epoch_ms()
+                                    } else {
+                                        0
+                                    },
+                                    started_after_prompt: false,
+                                    handoff_written: false,
+                                    worktree_branch: branch.clone(),
+                                    approval_pending: false,
+                                    approval_output_ms: 0,
+                                    branch_merged: false,
+                                });
+                                run.notice = None;
+                                run.acknowledged = false;
+                                run.awaiting_confirmation = false;
+                                if run.status != team::TeamStatus::Running {
+                                    run.status = team::TeamStatus::Running;
+                                }
+                                run.record_board(
+                                    "Breso",
+                                    "system",
+                                    format!(
+                                        "Spawned {handle} ({role}, {agent_id}){}",
+                                        branch
+                                            .as_deref()
+                                            .map(|b| format!(" branch {b}"))
+                                            .unwrap_or_default()
+                                    ),
+                                    Some(sid.clone()),
+                                    crate::session_manager::now_epoch_ms() / 1000,
+                                );
+                                team::save_runs(&self.team_runs);
+                                cx.notify();
+                            }
+                        }
                         if let Some(p) = prompt_for_inject {
-                            self.schedule_prompt_injection(sid.clone(), p, cx);
+                            if let Some(tid) = team_id.clone() {
+                                self.schedule_team_prompt_injection(tid, sid.clone(), p, cx);
+                            } else {
+                                self.schedule_prompt_injection(sid.clone(), p, cx);
+                            }
                         }
                         let info = self.sessions.get(&sid).map(|s| s.info_snapshot());
                         IpcResponse::ok(serde_json::json!({
                             "session_id": sid,
                             "cwd": info.as_ref().map(|i| i.cwd.clone()),
                             "worktree_branch": info.and_then(|i| i.worktree_branch),
+                            "team_id": team_id,
+                            "role": team_member_role,
+                            "handle": team_member_handle,
+                            "agent_id": agent_id,
+                            "model": effective_model,
                         }))
                     }
                     None => IpcResponse::err("Failed creating session"),
@@ -4829,11 +5686,33 @@ impl BresoWorkspace {
                         "Session is dormant/stopped — focus or resume it first",
                     );
                 }
-                let mut payload = req.text;
-                if !req.no_enter {
-                    payload.push('\r');
+                if req.no_enter {
+                    sess.write_bytes(req.text.as_bytes());
+                } else {
+                    let info = sess.info_snapshot();
+                    let digest = sess.digest();
+                    if let Some(blocker) = crate::core::launch::prompt_blocker(
+                        &info.status,
+                        digest.attention_kind,
+                        &sess.tail_plain_text(40),
+                    ) {
+                        let message = match blocker {
+                            crate::core::launch::PromptBlocker::Approval => {
+                                "Agent is waiting for approval — open the terminal to respond; prompt not sent"
+                            }
+                            crate::core::launch::PromptBlocker::Dialog => {
+                                "Agent has an open dialog — open the terminal to respond; prompt not sent"
+                            }
+                        };
+                        return IpcResponse::err(message);
+                    }
+                    let team_id = self
+                        .team_runs
+                        .iter()
+                        .find(|r| r.members.iter().any(|m| m.task_id == sid))
+                        .map(|r| r.id.clone());
+                    self.schedule_followup_prompt(sid.clone(), req.text, team_id, cx);
                 }
-                sess.write_bytes(payload.as_bytes());
                 IpcResponse::ok(serde_json::json!({ "session_id": sid }))
             }
             IpcCommand::Broadcast(req) => {
@@ -4900,6 +5779,20 @@ impl BresoWorkspace {
                 }))
             }
             IpcCommand::Focus(req) => {
+                let q = req.target.trim();
+                if let Some(run) = self
+                    .team_runs
+                    .iter()
+                    .find(|r| r.id == q || r.id.starts_with(q) || r.goal.eq_ignore_ascii_case(q))
+                {
+                    let tid = run.id.clone();
+                    cx.activate(true);
+                    window.activate_window();
+                    self.select_session(&tid, window, cx);
+                    return IpcResponse::ok(
+                        serde_json::json!({ "session_id": tid, "team_id": tid }),
+                    );
+                }
                 let Some(sid) = self.resolve_ipc_session_id(&req.target) else {
                     return IpcResponse::err(format!("Session not found: {}", req.target));
                 };
@@ -4907,6 +5800,178 @@ impl BresoWorkspace {
                 window.activate_window();
                 self.select_session(&sid, window, cx);
                 IpcResponse::ok(serde_json::json!({ "session_id": sid }))
+            }
+            IpcCommand::TeamPost(req) => {
+                let q = req.team.trim();
+                let Some(tid) = self
+                    .team_runs
+                    .iter()
+                    .find(|r| r.id == q || r.id.starts_with(q))
+                    .map(|r| r.id.clone())
+                else {
+                    return IpcResponse::err(format!("Team not found: {}", req.team));
+                };
+                let text = team::sanitize_board_text(&req.text);
+                if text.is_empty() {
+                    return IpcResponse::err("Board post is empty after sanitization");
+                }
+                let author: String = req
+                    .author
+                    .trim()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(48)
+                    .collect();
+                let kind: String = req
+                    .kind
+                    .unwrap_or_else(|| "note".to_string())
+                    .trim()
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                    .take(24)
+                    .collect();
+                let now = crate::session_manager::now_epoch_ms() / 1000;
+                if let Some(run) = self.team_runs.iter_mut().find(|r| r.id == tid) {
+                    run.record_board(
+                        if author.is_empty() {
+                            "Agent".to_string()
+                        } else {
+                            author
+                        },
+                        if kind.is_empty() {
+                            "note".to_string()
+                        } else {
+                            kind
+                        },
+                        text,
+                        req.task_id,
+                        now,
+                    );
+                    team::save_runs(&self.team_runs);
+                    cx.notify();
+                    return IpcResponse::ok(serde_json::json!({ "team_id": tid, "ok": true }));
+                }
+                IpcResponse::err("Team vanished")
+            }
+            IpcCommand::TeamAsk(req) => {
+                let q = req.team.trim();
+                let Some(tid) = self
+                    .team_runs
+                    .iter()
+                    .find(|r| r.id == q || r.id.starts_with(q))
+                    .map(|r| r.id.clone())
+                else {
+                    return IpcResponse::err(format!("Team not found: {}", req.team));
+                };
+                let question = team::sanitize_board_text(&req.question);
+                let question: String = question.chars().take(500).collect();
+                if question.trim().is_empty() {
+                    return IpcResponse::err("Question is empty after sanitization");
+                }
+                let mut choices: Vec<String> = Vec::new();
+                for raw in &req.choices {
+                    let clean: String = team::sanitize_board_text(raw)
+                        .replace(['\r', '\n'], " ")
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let clean: String = clean.chars().take(80).collect();
+                    if !clean.is_empty() && !choices.iter().any(|c| c == &clean) {
+                        choices.push(clean);
+                    }
+                    if choices.len() >= 6 {
+                        break;
+                    }
+                }
+                if choices.is_empty() {
+                    return IpcResponse::err("At least one decision choice is required");
+                }
+                let author: String = req
+                    .author
+                    .trim()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(48)
+                    .collect();
+                let author = if author.is_empty() {
+                    "Agent".to_string()
+                } else {
+                    author
+                };
+                let Some(run) = self.team_runs.iter_mut().find(|r| r.id == tid) else {
+                    return IpcResponse::err("Team vanished");
+                };
+                if !run.status.is_active() {
+                    return IpcResponse::err(
+                        "Team is not active; cannot create a decision question for a finished or stopped Team",
+                    );
+                }
+                if run.pending_question.is_some() {
+                    return IpcResponse::err(
+                        "Team already has a pending decision question; wait for the user to answer it",
+                    );
+                }
+                let now = crate::session_manager::now_epoch_ms() / 1000;
+                let qid = uuid::Uuid::new_v4().to_string();
+                let gate = team::TeamQuestion {
+                    id: qid.clone(),
+                    question: question.clone(),
+                    choices: choices.clone(),
+                    author: author.clone(),
+                    task_id: req.task_id.clone(),
+                    created_at: now,
+                };
+                run.pending_question = Some(gate.clone());
+                run.status = team::TeamStatus::Waiting;
+                run.awaiting_confirmation = false;
+                run.acknowledged = false;
+                run.notice = Some(team::question_notice(&gate));
+                run.record_board(author, "question", question.clone(), req.task_id, now);
+                team::save_runs(&self.team_runs);
+                cx.notify();
+                IpcResponse::ok(serde_json::json!({
+                    "team_id": tid,
+                    "question_id": qid,
+                    "question": question,
+                    "choices": choices,
+                    "status": "waiting",
+                    "next": "End your turn and wait; Breso will wake the target session with the user's answer."
+                }))
+            }
+            IpcCommand::TeamAnswer(req) => {
+                let q = req.team.trim();
+                let Some(tid) = self
+                    .team_runs
+                    .iter()
+                    .find(|r| r.id == q || r.id.starts_with(q))
+                    .map(|r| r.id.clone())
+                else {
+                    return IpcResponse::err(format!("Team not found: {}", req.team));
+                };
+                let question_id = match req.question_id {
+                    Some(qid) if !qid.trim().is_empty() => qid,
+                    _ => match self
+                        .team_runs
+                        .iter()
+                        .find(|r| r.id == tid)
+                        .and_then(|r| r.pending_question.as_ref())
+                        .map(|pending| pending.id.clone())
+                    {
+                        Some(qid) => qid,
+                        None => {
+                            return IpcResponse::err("Team has no pending decision question");
+                        }
+                    },
+                };
+                match self.answer_team_question_inner(&tid, &question_id, &req.answer, window, cx) {
+                    Ok(()) => IpcResponse::ok(serde_json::json!({
+                        "team_id": tid,
+                        "question_id": question_id,
+                        "answer": req.answer.trim(),
+                        "status": "running",
+                    })),
+                    Err(e) => IpcResponse::err(e),
+                }
             }
         }
     }
@@ -5659,15 +6724,16 @@ impl BresoWorkspace {
     /// Returns session IDs ordered exactly as rendered top-to-bottom in the Sidebar
     /// (Pinned projects -> Ungrouped projects -> Grouped projects).
     pub fn visible_sidebar_session_ids(&self) -> Vec<String> {
+        let all = self.all_session_infos();
         let mut by_project: HashMap<&str, Vec<&str>> = HashMap::new();
-        for t in &self.tasks {
+        for s in &all {
             by_project
-                .entry(t.project_id.as_str())
+                .entry(s.project_id.as_str())
                 .or_default()
-                .push(t.id.as_str());
+                .push(s.id.as_str());
         }
 
-        let mut ordered = Vec::with_capacity(self.tasks.len());
+        let mut ordered = Vec::with_capacity(all.len());
         let mut seen: HashSet<&str> = HashSet::new();
 
         let mut push_project = |pid: &str| {
@@ -5701,23 +6767,30 @@ impl BresoWorkspace {
                 push_project(&p.id);
             }
         }
-        for t in &self.tasks {
-            if seen.insert(t.id.as_str()) {
-                ordered.push(t.id.clone());
+        for s in &all {
+            if seen.insert(s.id.as_str()) {
+                ordered.push(s.id.clone());
             }
         }
         ordered
+    }
+
+    fn nav_session_status(&self, session_id: &str) -> Option<SessionStatus> {
+        self.session_info_by_id(session_id)
+            .map(|i| i.status)
+            .or_else(|| {
+                self.team_runs
+                    .iter()
+                    .find(|r| r.id == session_id)
+                    .map(|r| self.team_session_info(r).status)
+            })
     }
 
     pub fn jump_to_next_attention(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ordered = self.visible_sidebar_session_ids();
         let waiting: Vec<String> = ordered
             .into_iter()
-            .filter(|id| {
-                self.sessions
-                    .get(id)
-                    .is_some_and(|s| s.info_snapshot().status == SessionStatus::Attention)
-            })
+            .filter(|id| self.nav_session_status(id) == Some(SessionStatus::Attention))
             .collect();
         if waiting.is_empty() {
             let msg = self
@@ -6303,7 +7376,13 @@ impl Render for BresoWorkspace {
                 stage = stage.child(self.render_mission_control(true, stage_width, chrome, cx));
             }
             WorkspaceViewMode::Terminal => {
-                if self.active_session_id.is_some() {
+                let active_team = self
+                    .active_session_id
+                    .as_deref()
+                    .and_then(|sid| self.team_runs.iter().find(|r| r.id == sid).cloned());
+                if let Some(run) = active_team {
+                    stage = stage.child(self.render_team_detail(&run, stage_width, chrome, cx));
+                } else if self.active_session_id.is_some() {
                     stage = stage.child(
                         div()
                             .flex_1()

@@ -603,13 +603,39 @@ pub fn git_merge_worktree_to_main(repo_root: &str, wt_branch: &str) -> GitCmdOut
     } else {
         None
     };
+    let mut stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    if !success {
+        let conflicts = bg_cmd("git")
+            .args(["-C", repo_root, "diff", "--name-only", "--diff-filter=U"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        let merge_head_exists = bg_cmd("git")
+            .args(["-C", repo_root, "rev-parse", "-q", "--verify", "MERGE_HEAD"])
+            .output()
+            .ok()
+            .is_some_and(|o| o.status.success());
+        if merge_head_exists {
+            let _ = bg_cmd("git")
+                .args(["-C", repo_root, "merge", "--abort"])
+                .output();
+            if !conflicts.is_empty() {
+                stderr.push_str(&format!("\nConflicting files: {conflicts}"));
+            }
+            stderr.push_str(
+                "\nMerge conflict detected; Breso aborted the merge and left the main checkout clean. Resolve conflicts manually before retrying.",
+            );
+        }
+    }
 
     GitCmdOutput {
         command_display,
         success,
         exit_code: out.status.code().unwrap_or(if success { 0 } else { 1 }),
         stdout: String::from_utf8_lossy(&out.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+        stderr,
         commit_sha,
         pr_url: None,
     }
@@ -797,6 +823,61 @@ mod tests {
         assert!(merged.success, "merge failed: {}", merged.combined_log());
         assert!(dir.join("staged.txt").exists());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_conflict_is_aborted_and_reports_conflicting_files() {
+        let (dir, cwd) = init_temp_git_repo();
+        let run = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-C", &cwd])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        // Create a conflicting branch from the initial commit.
+        run(&["checkout", "-b", "feat/conflict"]);
+        std::fs::write(dir.join("init.txt"), "branch change\n").unwrap();
+        run(&["add", "init.txt"]);
+        run(&["commit", "-m", "branch change"]);
+        run(&["checkout", "-"]);
+        std::fs::write(dir.join("init.txt"), "main change\n").unwrap();
+        run(&["add", "init.txt"]);
+        run(&["commit", "-m", "main change"]);
+
+        let merged = git_merge_worktree_to_main(&cwd, "feat/conflict");
+        assert!(!merged.success);
+        assert!(
+            merged.stderr.contains("Conflicting files: init.txt"),
+            "stderr should name conflict: {}",
+            merged.stderr
+        );
+        assert!(
+            merged.stderr.contains("aborted the merge"),
+            "stderr should explain abort: {}",
+            merged.stderr
+        );
+        // Merge must not be left in progress and main checkout must be clean.
+        let merge_head = Command::new("git")
+            .args(["-C", &cwd, "rev-parse", "-q", "--verify", "MERGE_HEAD"])
+            .output()
+            .unwrap();
+        assert!(!merge_head.status.success(), "MERGE_HEAD should be gone");
+        let status = Command::new("git")
+            .args(["-C", &cwd, "status", "--porcelain"])
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&status.stdout).trim().is_empty(),
+            "main checkout should be clean after aborted merge"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

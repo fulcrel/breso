@@ -29,6 +29,13 @@ pub struct IpcSessionSummary {
     pub is_ssh: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree_branch: Option<String>,
+    /// Composite Team parent/worker link, when this session belongs to a Team.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_handle: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,6 +63,50 @@ pub struct IpcNewRequest {
     pub worktree: bool,
     #[serde(default)]
     pub prompt: Option<String>,
+    /// Optional Swarm team id: links the newly spawned task as a dynamic worker/verifier.
+    #[serde(default)]
+    pub team_id: Option<String>,
+    /// Swarm member role from the fixed catalog (Planner, Implementer, Tester, Reviewer,
+    /// Verifier, Researcher, Docs); synonyms normalize to the catalog. Defaults to Implementer.
+    #[serde(default)]
+    pub role: Option<String>,
+    /// Swarm member handle such as @parser.
+    #[serde(default)]
+    pub handle: Option<String>,
+    /// Ignored for Swarm members: the Swarm's persisted role mapping (auto-routed or manually assigned) chooses
+    /// the harness and model. Kept for normal (non-Team) `new` requests.
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IpcTeamPostRequest {
+    pub team: String,
+    pub author: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+    pub text: String,
+    #[serde(default)]
+    pub task_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IpcTeamAskRequest {
+    pub team: String,
+    pub author: String,
+    pub question: String,
+    #[serde(default)]
+    pub choices: Vec<String>,
+    #[serde(default)]
+    pub task_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IpcTeamAnswerRequest {
+    pub team: String,
+    #[serde(default)]
+    pub question_id: Option<String>,
+    pub answer: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -121,6 +172,9 @@ pub enum IpcCommand {
     Events(IpcEventsRequest),
     Tail(IpcTailRequest),
     Focus(IpcFocusRequest),
+    TeamPost(IpcTeamPostRequest),
+    TeamAsk(IpcTeamAskRequest),
+    TeamAnswer(IpcTeamAnswerRequest),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -468,6 +522,7 @@ pub fn maybe_handle_cli_subcommand(args: &[String]) -> Option<i32> {
         "wait" => Some(run_cli_wait(&args[2..])),
         "tail" => Some(run_cli_tail(&args[2..])),
         "focus" => Some(run_cli_focus(&args[2..])),
+        "team" => Some(run_cli_team(&args[2..])),
         "--help" | "-h" | "help" => {
             print_cli_help();
             Some(0)
@@ -496,6 +551,18 @@ fn print_cli_skill() {
            `starting | running | idle | attention | stopped | exited`.\n\
          - `Breso new --project <name|id|path> [--agent <id>] [--title <text>] [--worktree] [--prompt <text>] [--json]`\n\
            — create a task (use `--worktree` to isolate parallel work); prints the new `session_id`.\n\
+         - `Breso new --project <project> --team <swarm-id> --role <Role> --handle @<name> --worktree --title <text> --prompt <brief> --json`\n\
+           — create a Swarm member task in the Swarm's project. `Role` must be one of\n\
+           Planner | Implementer | Tester | Reviewer | Verifier | Researcher | Docs; Breso\n\
+           assigns the user-configured harness + model for that role (do not pass --agent/--model)\n\
+           and returns `session_id`, `worktree_branch`, `role`, `handle`, `agent_id`, `model`.\n\
+         - `Breso team post --team <swarm-id> --author <@handle> --kind <brief|question|result|diff|test|decision> --text <text>`\n\
+           — append a post to the Swarm public Board.\n\
+         - `Breso team ask --team <swarm-id> --author <@handle> --question <text> --choices '<Option A>|<Option B>' [--task <session-id>] [--json]`\n\
+           — create a blocking decision gate for the user; it appears in Needs You / Team detail.\n\
+           End your turn after asking; Breso wakes the target session with the user's answer.\n\
+         - `Breso team answer --team <swarm-id> --answer <choice> [--question-id <id>] [--json]`\n\
+           — answer the Team's pending decision gate from automation or a remote shell.\n\
          - `Breso send <session-id|title> <text> [--no-enter]` — type into a session.\n\
          - `Breso broadcast --targets <id,id,...> <text> [--no-enter] [--json]` — send one message to multiple sessions.\n\
          - `Breso ack <session-id|title>` — explicitly acknowledge/dismiss an Attention (waiting) session\n\
@@ -540,6 +607,15 @@ fn print_cli_help() {
              --title <text>                           Optional task title\n\
              --worktree                               Isolate task in a dedicated Git worktree\n\
              --prompt <text>                          Initial prompt / command to send\n\
+             --team <swarm-id>                        Attach as a dynamic member of a running Swarm\n\
+             --role <role> --handle <@name>           Swarm member role and handle\n\
+             --model <model>                          Optional model override (blank inherits coordinator model)\n\
+           Breso team post --team <id> --author <who> --kind <kind> --text <text>\n\
+                                                      Post an update to the Swarm Board\n\
+           Breso team ask --team <id> --author <who> --question <text> --choices '<A>|<B>'\n\
+                                                      Ask the user a blocking decision question\n\
+           Breso team answer --team <id> --answer <choice> [--question-id <id>]\n\
+                                                      Answer the pending Team decision question\n\
            Breso send <session-id|title> <text>       Send input to a running session\n\
              --no-enter                               Do not append Enter/CR\n\
            Breso tail <session-id|title> [--lines N]  Read recent terminal output (default 40)\n\
@@ -607,6 +683,10 @@ fn run_cli_new(rest: &[String]) -> i32 {
     let mut title = None;
     let mut worktree = false;
     let mut prompt = None;
+    let mut team_id = None;
+    let mut role = None;
+    let mut handle = None;
+    let mut model = None;
     let mut json_mode = false;
 
     let mut i = 0;
@@ -648,6 +728,38 @@ fn run_cli_new(rest: &[String]) -> i32 {
                     i += 1;
                 }
             }
+            "--team" => {
+                if let Some(v) = rest.get(i + 1) {
+                    team_id = Some(v.clone());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--role" => {
+                if let Some(v) = rest.get(i + 1) {
+                    role = Some(v.clone());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--handle" => {
+                if let Some(v) = rest.get(i + 1) {
+                    handle = Some(v.clone());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--model" => {
+                if let Some(v) = rest.get(i + 1) {
+                    model = Some(v.clone());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
             "--json" => {
                 json_mode = true;
                 i += 1;
@@ -661,7 +773,7 @@ fn run_cli_new(rest: &[String]) -> i32 {
     }
 
     if project.is_empty() {
-        eprintln!("Usage: Breso new --project <name|id|path> [--agent <id>] [--title <title>] [--worktree] [--prompt <text>]");
+        eprintln!("Usage: Breso new --project <name|id|path> [--agent <id>] [--title <title>] [--worktree] [--prompt <text>] [--team <swarm-id> --role <role> --handle @<name> --model <model>]");
         return 2;
     }
 
@@ -671,6 +783,10 @@ fn run_cli_new(rest: &[String]) -> i32 {
         title,
         worktree,
         prompt,
+        team_id,
+        role,
+        handle,
+        model,
     };
     match send_ipc_command(&IpcCommand::New(req)) {
         Ok(resp) if resp.ok => {
@@ -1110,6 +1226,293 @@ fn run_cli_wait(rest: &[String]) -> i32 {
     }
 }
 
+fn run_cli_team(rest: &[String]) -> i32 {
+    let Some(action) = rest.first().map(String::as_str) else {
+        eprintln!(
+            "Usage: Breso team post --team <id> --author <who> --kind <kind> --text <text>\n       Breso team ask --team <id> --author <who> --question <text> --choices \"<A>|<B>\"\n       Breso team answer --team <id> --answer <choice> [--question-id <id>]"
+        );
+        return 2;
+    };
+    match action {
+        "post" => run_cli_team_post(&rest[1..]),
+        "ask" => run_cli_team_ask(&rest[1..]),
+        "answer" => run_cli_team_answer(&rest[1..]),
+        _ => {
+            eprintln!("Unknown team action: {action} (supported: post, ask, answer)");
+            2
+        }
+    }
+}
+
+fn run_cli_team_post(rest: &[String]) -> i32 {
+    let mut team = String::new();
+    let mut author = String::new();
+    let mut kind = None;
+    let mut text = String::new();
+    let mut task_id = None;
+    let mut json_mode = false;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--team" => {
+                if let Some(v) = rest.get(i + 1) {
+                    team = v.clone();
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--author" => {
+                if let Some(v) = rest.get(i + 1) {
+                    author = v.clone();
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--kind" => {
+                if let Some(v) = rest.get(i + 1) {
+                    kind = Some(v.clone());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--text" | "--message" => {
+                if let Some(v) = rest.get(i + 1) {
+                    text = v.clone();
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--task" => {
+                if let Some(v) = rest.get(i + 1) {
+                    task_id = Some(v.clone());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    if team.is_empty() || author.is_empty() || text.trim().is_empty() {
+        eprintln!("Usage: Breso team post --team <id> --author <who> --kind brief --text <text>");
+        return 2;
+    }
+    match send_ipc_command(&IpcCommand::TeamPost(IpcTeamPostRequest {
+        team,
+        author,
+        kind,
+        text,
+        task_id,
+    })) {
+        Ok(resp) if resp.ok => {
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&resp.data.unwrap_or(serde_json::Value::Null))
+                        .unwrap_or_default()
+                );
+            } else {
+                println!("posted");
+            }
+            0
+        }
+        Ok(resp) => {
+            eprintln!("breso team error: {}", resp.error.unwrap_or_default());
+            1
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+fn run_cli_team_ask(rest: &[String]) -> i32 {
+    let mut team = String::new();
+    let mut author = String::new();
+    let mut question = String::new();
+    let mut choices: Vec<String> = Vec::new();
+    let mut task_id = None;
+    let mut json_mode = false;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--team" => {
+                if let Some(v) = rest.get(i + 1) {
+                    team = v.clone();
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--author" => {
+                if let Some(v) = rest.get(i + 1) {
+                    author = v.clone();
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--question" | "--text" => {
+                if let Some(v) = rest.get(i + 1) {
+                    question = v.clone();
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--choice" => {
+                if let Some(v) = rest.get(i + 1) {
+                    let v = v.trim();
+                    if !v.is_empty() {
+                        choices.push(v.to_string());
+                    }
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--choices" => {
+                if let Some(v) = rest.get(i + 1) {
+                    for choice in v.split('|') {
+                        let choice = choice.trim();
+                        if !choice.is_empty() {
+                            choices.push(choice.to_string());
+                        }
+                    }
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--task" => {
+                if let Some(v) = rest.get(i + 1) {
+                    task_id = Some(v.clone());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    if team.is_empty() || author.is_empty() || question.trim().is_empty() || choices.is_empty() {
+        eprintln!("Usage: Breso team ask --team <id> --author <who> --question <text> --choices \"<A>|<B>\"");
+        return 2;
+    }
+    match send_ipc_command(&IpcCommand::TeamAsk(IpcTeamAskRequest {
+        team,
+        author,
+        question,
+        choices,
+        task_id,
+    })) {
+        Ok(resp) if resp.ok => {
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&resp.data.unwrap_or(serde_json::Value::Null))
+                        .unwrap_or_default()
+                );
+            } else {
+                println!("question posted — end your turn and wait for the user's answer");
+            }
+            0
+        }
+        Ok(resp) => {
+            eprintln!("breso team error: {}", resp.error.unwrap_or_default());
+            1
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+fn run_cli_team_answer(rest: &[String]) -> i32 {
+    let mut team = String::new();
+    let mut question_id = None;
+    let mut answer = String::new();
+    let mut json_mode = false;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--team" => {
+                if let Some(v) = rest.get(i + 1) {
+                    team = v.clone();
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--question-id" | "--question" => {
+                if let Some(v) = rest.get(i + 1) {
+                    question_id = Some(v.clone());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--answer" | "--choice" => {
+                if let Some(v) = rest.get(i + 1) {
+                    answer = v.clone();
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    if team.is_empty() || answer.trim().is_empty() {
+        eprintln!("Usage: Breso team answer --team <id> --answer <choice> [--question-id <id>]");
+        return 2;
+    }
+    match send_ipc_command(&IpcCommand::TeamAnswer(IpcTeamAnswerRequest {
+        team,
+        question_id,
+        answer,
+    })) {
+        Ok(resp) if resp.ok => {
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&resp.data.unwrap_or(serde_json::Value::Null))
+                        .unwrap_or_default()
+                );
+            } else {
+                println!("answer delivered");
+            }
+            0
+        }
+        Ok(resp) => {
+            eprintln!("breso team error: {}", resp.error.unwrap_or_default());
+            1
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
 fn run_cli_tail(rest: &[String]) -> i32 {
     let mut target = String::new();
     let mut lines = 40usize;
@@ -1246,6 +1649,9 @@ mod tests {
                 is_active: false,
                 is_ssh: false,
                 worktree_branch: None,
+                team_id: None,
+                team_role: None,
+                team_handle: None,
             },
             IpcSessionSummary {
                 id: "abcdef99-0000".into(),
@@ -1259,6 +1665,9 @@ mod tests {
                 is_active: false,
                 is_ssh: false,
                 worktree_branch: None,
+                team_id: None,
+                team_role: None,
+                team_handle: None,
             },
         ];
         assert_eq!(
