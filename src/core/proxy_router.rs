@@ -353,10 +353,14 @@ pub fn should_bypass(host: &str, rules: &[String]) -> bool {
                 }
                 continue;
             }
-            // Support Windows prefix wildcard rules such as "10.*" or "192.168.*"
+            // Support Windows prefix wildcard rules such as "10.*" or "192.168.*" without
+            // letting "10.*" match hostnames like "10.evil.com".
             if let Some(prefix) = r.strip_suffix('*') {
                 if !prefix.is_empty() && !prefix.contains('*') && h.starts_with(prefix) {
-                    return true;
+                    let is_ipv4_prefix = prefix.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+                    if !is_ipv4_prefix || h.parse::<std::net::Ipv4Addr>().is_ok() {
+                        return true;
+                    }
                 }
             }
             let cleaned = r.trim_start_matches('*');
@@ -690,7 +694,8 @@ async fn connect_via_upstream_inner(
 
             let resp_text = String::from_utf8_lossy(&resp_buf[..header_end]);
             let status_line = resp_text.lines().next().unwrap_or("");
-            if !status_line.contains(" 200") {
+            let status_code = status_line.split_whitespace().nth(1).unwrap_or("");
+            if status_code != "200" {
                 return Err(format!(
                     "Upstream HTTP proxy rejected CONNECT: {status_line}"
                 ));
@@ -875,6 +880,8 @@ fn parse_plain_http_target(
         let host = url
             .host_str()
             .ok_or_else(|| "Missing host in HTTP target".to_string())?
+            .trim_start_matches('[')
+            .trim_end_matches(']')
             .to_string();
         let port = url.port_or_known_default().unwrap_or(80);
         let mut path = url.path().to_string();
@@ -977,6 +984,17 @@ mod tests {
         assert!(should_bypass("git.company.local", &rules));
         assert!(!should_bypass("api.anthropic.com", &rules));
         assert!(!should_bypass("api.openai.com", &rules));
+
+        // IPv4 prefix wildcards must not match hostnames starting with digits.
+        let ip_rules = vec!["10.*".to_string()];
+        assert!(should_bypass("10.0.1.5", &ip_rules));
+        assert!(!should_bypass("10.evil.com", &ip_rules));
+
+        // Plain HTTP IPv6 target strips brackets cleanly for TcpStream::connect.
+        let (host, port, path) = parse_plain_http_target("http://[::1]:8080/health", "").unwrap();
+        assert_eq!(host, "::1");
+        assert_eq!(port, 8080);
+        assert_eq!(path, "/health");
     }
 
     #[test]

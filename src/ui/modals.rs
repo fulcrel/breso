@@ -99,6 +99,22 @@ impl BresoWorkspace {
                     cx,
                 )
                 .into_any_element(),
+            ActiveModal::ConfirmRemoveProject {
+                project_id,
+                name,
+                session_count,
+                is_ssh,
+            } => self
+                .render_confirm_remove_project_modal(
+                    &project_id,
+                    &name,
+                    session_count,
+                    is_ssh,
+                    max_w,
+                    max_h,
+                    cx,
+                )
+                .into_any_element(),
             ActiveModal::FilePreview {
                 preview,
                 pretty_mode,
@@ -202,12 +218,10 @@ impl BresoWorkspace {
         };
 
         let pid_m1 = project_id.to_string();
-        let pid_m2 = project_id.to_string();
         let pid_m3 = project_id.to_string();
         let pid_wt = project_id.to_string();
         let mode_wt = launch_mode.clone();
         let fh_m1 = folder_history.clone();
-        let fh_m2 = folder_history.clone();
         let fh_m3 = folder_history.clone();
         let fh_wt = folder_history.clone();
 
@@ -453,33 +467,69 @@ impl BresoWorkspace {
 
         if let Some(kind) = team_kind {
             let config = self.render_new_task_team_config(kind, chrome, cx);
-            body = body.child(config).child(
+            body = body.child(config);
+        } else {
+            // A fresh Git worktree always starts a new CLI session; keep the row visible so
+            // toggling Worktree never shifts the form, but lock the selector to New Session.
+            let uses_fresh_worktree = is_git_repo && use_worktree && !is_ssh_project;
+            let mode_hint = if uses_fresh_worktree {
+                lang.t(
+                    "Worktree isolation always starts a new session.",
+                    "Worktree 隔离始终以全新会话启动。",
+                )
+            } else {
+                match launch_mode {
+                    LaunchMode::ContinueLast => lang.t(
+                        "Resumes this folder's last session when available; otherwise starts fresh.",
+                        "有历史时恢复本目录上次会话，否则新建。",
+                    ),
+                    LaunchMode::Fresh => lang.t(
+                        "Always starts fresh, ignoring folder history.",
+                        "始终开启全新对话，不读取历史。",
+                    ),
+                }
+            };
+            let modes_row = if uses_fresh_worktree {
                 div()
                     .flex()
                     .items_center()
-                    .gap_1p5()
-                    .text_size(px(10.0))
-                    .text_color(palette::text_muted())
-                    .child(lang.t(
-                        "Runs directly in this project folder; context moves via Brief and handoff files.",
-                        "直接在该项目目录中运行；上下文通过 Brief 与阶段交接文件传递。",
-                    )),
-            );
-        } else {
-            // Session mode for a single CLI agent.
-            let mode_hint = match launch_mode {
-                LaunchMode::ContinueLast => lang.t(
-                    "Resume this folder's last session when the CLI supports it; otherwise start fresh.",
-                    "本目录有历史会话时恢复上次会话，否则用当前目录新建。",
-                ),
-                LaunchMode::PickHistory => lang.t(
-                    "Open the CLI's own history/session picker (e.g. claude --resume, codex resume).",
-                    "打开 CLI 自带的历史会话列表（如 claude --resume、codex resume）挑一个继续。",
-                ),
-                LaunchMode::Fresh => lang.t(
-                    "Always start a brand-new conversation, ignoring folder history.",
-                    "始终开启全新对话，不读取本目录历史会话。",
-                ),
+                    .gap_2()
+                    .child(mode_pill_static(lang.t("New Session", "全新会话"), true))
+            } else {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(mode_pill(
+                        lang.t("Resume / New", "继续 / 新建"),
+                        launch_mode == LaunchMode::ContinueLast,
+                        cx.listener(move |this, _, _w, cx| {
+                            this.modal = ActiveModal::NewTask {
+                                project_id: pid_m1.clone(),
+                                launch_mode: LaunchMode::ContinueLast,
+                                folder_history: fh_m1.clone(),
+                                is_git_repo,
+                                use_worktree,
+                            };
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    ))
+                    .child(mode_pill(
+                        lang.t("New Session", "全新会话"),
+                        launch_mode == LaunchMode::Fresh,
+                        cx.listener(move |this, _, _w, cx| {
+                            this.modal = ActiveModal::NewTask {
+                                project_id: pid_m3.clone(),
+                                launch_mode: LaunchMode::Fresh,
+                                folder_history: fh_m3.clone(),
+                                is_git_repo,
+                                use_worktree,
+                            };
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    ))
             };
             body = body.child(
                 div()
@@ -500,51 +550,7 @@ impl BresoWorkspace {
                                     .text_color(palette::text_muted())
                                     .child(lang.t("SESSION", "会话方式")),
                             )
-                            .child(mode_pill(
-                                lang.t("Continue / New", "继续或新建"),
-                                launch_mode == LaunchMode::ContinueLast,
-                                cx.listener(move |this, _, _w, cx| {
-                                    this.modal = ActiveModal::NewTask {
-                                        project_id: pid_m1.clone(),
-                                        launch_mode: LaunchMode::ContinueLast,
-                                        folder_history: fh_m1.clone(),
-                                        is_git_repo,
-                                        use_worktree,
-                                    };
-                                    cx.notify();
-                                    cx.stop_propagation();
-                                }),
-                            ))
-                            .child(mode_pill(
-                                lang.t("Pick History", "选择历史会话"),
-                                launch_mode == LaunchMode::PickHistory,
-                                cx.listener(move |this, _, _w, cx| {
-                                    this.modal = ActiveModal::NewTask {
-                                        project_id: pid_m2.clone(),
-                                        launch_mode: LaunchMode::PickHistory,
-                                        folder_history: fh_m2.clone(),
-                                        is_git_repo,
-                                        use_worktree,
-                                    };
-                                    cx.notify();
-                                    cx.stop_propagation();
-                                }),
-                            ))
-                            .child(mode_pill(
-                                lang.t("New Session", "全新会话"),
-                                launch_mode == LaunchMode::Fresh,
-                                cx.listener(move |this, _, _w, cx| {
-                                    this.modal = ActiveModal::NewTask {
-                                        project_id: pid_m3.clone(),
-                                        launch_mode: LaunchMode::Fresh,
-                                        folder_history: fh_m3.clone(),
-                                        is_git_repo,
-                                        use_worktree,
-                                    };
-                                    cx.notify();
-                                    cx.stop_propagation();
-                                }),
-                            )),
+                            .child(modes_row),
                     )
                     .child(
                         div()
@@ -558,13 +564,13 @@ impl BresoWorkspace {
             if is_git_repo && !is_ssh_project {
                 let worktree_hint = if use_worktree {
                     lang.t(
-                        "On: each session runs in its own git worktree branch, leaving your main folder clean.",
-                        "已开启：每个会话使用独立 git worktree 分支，不污染主目录。",
+                        "Isolated worktree branch; your main folder stays clean.",
+                        "独立 worktree 分支，不影响主目录。",
                     )
                 } else {
                     lang.t(
-                        "Off: sessions run directly in the project folder (changes touch your current branch).",
-                        "已关闭：会话直接在项目目录运行，改动会落在当前分支。",
+                        "Runs in your project folder on the current branch.",
+                        "直接在项目当前分支运行。",
                     )
                 };
                 body = body.child(
@@ -620,8 +626,8 @@ impl BresoWorkspace {
                         .text_size(px(10.0))
                         .text_color(palette::text_muted())
                         .child(lang.t(
-                            "Not a Git repository — runs directly in the project folder.",
-                            "当前目录不是 Git 仓库：任务会直接在项目目录运行。",
+                            "Not a Git repository — runs in the project folder.",
+                            "非 Git 仓库：直接在项目目录运行。",
                         )),
                 );
             }
@@ -1127,8 +1133,8 @@ impl BresoWorkspace {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(palette::text_muted())
                                     .child(lang.t(
-                                        "NAME (OPTIONAL — DEFAULTS TO FOLDER OR HOST)",
-                                        "名称（可选 — 留空默认使用目录名或主机名）",
+                                        "NAME (OPTIONAL)",
+                                        "名称（可选）",
                                     )),
                             )
                             .child(self.ssh_name_input.clone()),
@@ -1174,8 +1180,8 @@ impl BresoWorkspace {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(palette::text_muted())
                             .child(lang.t(
-                                "AUTHENTICATION (OPTIONAL — LEAVE BLANK TO USE ~/.ssh/config OR SSH-AGENT)",
-                                "认证方式（可选 — 留空默认复用 ~/.ssh/config 或 ssh-agent）",
+                                "AUTHENTICATION (OPTIONAL)",
+                                "认证方式（可选）",
                             )),
                     )
                     .child(
@@ -2289,10 +2295,7 @@ impl BresoWorkspace {
                             .text_size(px(10.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(palette::text_muted())
-                            .child(lang.t(
-                                "CONFIGURED CLI AGENTS (EDITABLE IN CONFIG.JSON)",
-                                "已配置的 CLI AGENT（可在 config.json 中编辑）",
-                            )),
+                            .child(lang.t("CONFIGURED AGENTS", "已配置的 AGENT")),
                     )
                     .child(mode_pill(
                         lang.t("Re-scan PATH", "重新扫描 PATH"),
@@ -2314,10 +2317,7 @@ impl BresoWorkspace {
                     .text_size(px(10.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(palette::text_muted())
-                    .child(lang.t(
-                        "ADD CUSTOM CLI AGENT (NO RECOMPILE NEEDED)",
-                        "添加自定义 CLI AGENT（无需重新编译）",
-                    )),
+                    .child(lang.t("ADD CUSTOM AGENT", "添加自定义 AGENT")),
             )
             .child(
                 div()
@@ -2452,19 +2452,57 @@ impl BresoWorkspace {
                 format!("{p}C / {p}V"),
                 lang.t("Copy / Paste in terminal", "终端内复制 / 粘贴"),
             ),
-            (format!("{p}K"), "Clear terminal screen & scrollback"),
-            (format!("{p}W"), "Close active task"),
+            (
+                if platform::IS_MACOS {
+                    "⌘⇧M".to_string()
+                } else {
+                    "Ctrl+Shift+M".to_string()
+                },
+                lang.t(
+                    "Toggle Mission Control Bento grid",
+                    "打开 / 关闭并行总览 Bento 墙",
+                ),
+            ),
+            (
+                format!("{p}F / {p}G / {s}G"),
+                lang.t(
+                    "Find / next / previous in terminal scrollback",
+                    "在终端历史中搜索 / 下一个 / 上一个",
+                ),
+            ),
+            (
+                format!("{p}K"),
+                lang.t("Clear terminal screen & scrollback", "清屏并清空终端回滚"),
+            ),
+            (format!("{p}W"), lang.t("Close active task", "关闭当前任务")),
+            (
+                "j / k / h / l".to_string(),
+                lang.t("Navigate Mission Control cards", "在并行总览卡片间移动焦点"),
+            ),
+            (
+                "Space / Enter / x / b / d / s".to_string(),
+                lang.t(
+                    "Peek / Open / Select / Broadcast / Done / Group",
+                    "预览 / 打开 / 多选 / 广播 / 完成 / 分组",
+                ),
+            ),
             (
                 "Shift+Enter".to_string(),
-                "Soft newline inside coding agents",
+                lang.t(
+                    "Soft newline inside coding agents",
+                    "在编码 Agent 输入框中换行",
+                ),
             ),
             (
                 format!("{s}+Click"),
-                "Open HTTP/HTTPS URL in default browser",
+                lang.t(
+                    "Open HTTP/HTTPS URL or local file",
+                    "打开 HTTP/HTTPS 链接或本地文件",
+                ),
             ),
             (
                 "Double-click titlebar".to_string(),
-                "Maximize / restore window",
+                lang.t("Maximize / restore window", "最大化 / 还原窗口"),
             ),
         ];
 
@@ -2964,8 +3002,8 @@ impl BresoWorkspace {
                         .text_size(px(11.0))
                         .text_color(palette::text_secondary())
                         .child(lang.t(
-                            "Prefers OS built-in SSH (localhost.run) and automatically falls back to cloudflared over TCP/443 if SSH is blocked. Public reachability is verified via /api/health before displaying the QR code.",
-                            "优先使用系统自带 SSH（localhost.run），若网络屏蔽 22 端口则自动回退到 cloudflared（TCP/443）。展示二维码前会实测公网 /api/health 连通性，不会出现假绿。",
+                            "Uses localhost.run with cloudflared TCP/443 fallback; public reachability is checked before showing the QR code.",
+                            "优先使用 localhost.run，失败时自动回退 cloudflared；展示二维码前会检查公网连通性。",
                         )),
                 )
                 .into_any_element(),
@@ -3065,8 +3103,8 @@ impl BresoWorkspace {
                             .text_size(px(10.5))
                             .text_color(palette::text_muted())
                             .child(lang.t(
-                                "Breso runs `tailscale serve --bg http://127.0.0.1:<port>` on start and cleans it up on stop.",
-                                "启动时自动执行 `tailscale serve --bg`，停止远程时自动清理端口映射，不会暴露公网端口。",
+                                "Runs `tailscale serve` while active; cleaned up on stop.",
+                                "运行时使用 `tailscale serve`，停止时自动清理。",
                             )),
                     )
                     .into_any_element()
@@ -3087,8 +3125,8 @@ impl BresoWorkspace {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette::text_muted())
                         .child(lang.t(
-                            "CLOUDFLARE TUNNEL TOKEN (PASSED VIA ENV VAR, NEVER ARGV)",
-                            "CLOUDFLARE TUNNEL TOKEN（通过环境变量安全传入，不出现在命令行参数中）",
+                            "CLOUDFLARE TUNNEL TOKEN",
+                            "CLOUDFLARE TUNNEL TOKEN",
                         )),
                 )
                 .child(self.remote_cf_token_input.clone())
@@ -3258,10 +3296,7 @@ impl BresoWorkspace {
                     .text_size(px(11.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(palette::text_muted())
-                    .child(lang.t(
-                        "MOBILE REMOTE CHANNEL (TOPBAR QR MODAL STAYS 1-CLICK SIMPLE)",
-                        "手机远程连接通道（顶栏扫码弹窗保持极简，仅在此处按需切换稳定通道）",
-                    )),
+                    .child(lang.t("MOBILE REMOTE CHANNEL", "手机远程连接通道")),
             )
             .child(channel_list)
             .child(config_panel)
@@ -3388,10 +3423,7 @@ impl BresoWorkspace {
                     .text_size(px(11.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(palette::text_muted())
-                    .child(lang.t(
-                        "DEFAULT SHELL (NEW TASKS · SUPPORTS POWERSHELL / CMD / WSL2 / ZSH)",
-                        "默认 SHELL（新建任务 · 支持 PowerShell / CMD / WSL2 / Zsh）",
-                    )),
+                    .child(lang.t("DEFAULT SHELL", "默认 SHELL")),
             )
             .child(shells_row)
             .child(
@@ -3400,10 +3432,7 @@ impl BresoWorkspace {
                     .text_size(px(11.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(palette::text_muted())
-                    .child(lang.t(
-                        "GIT WORKTREE ISOLATION (DEFAULT FOR NEW LOCAL GIT TASKS)",
-                        "GIT WORKTREE 任务隔离（本地 Git 仓库新建任务默认状态）",
-                    )),
+                    .child(lang.t("GIT WORKTREE ISOLATION", "GIT WORKTREE 隔离")),
             )
             .child(
                 div()
@@ -3433,10 +3462,7 @@ impl BresoWorkspace {
                     .text_size(px(11.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(palette::text_muted())
-                    .child(lang.t(
-                        "DESKTOP NOTIFICATIONS (WHEN BACKGROUND AGENT WAITS FOR INPUT)",
-                        "系统桌面通知（后台 Agent 等待输入或审批时提醒）",
-                    )),
+                    .child(lang.t("DESKTOP NOTIFICATIONS", "系统桌面通知")),
             )
             .child(
                 div()
@@ -3689,6 +3715,115 @@ impl BresoWorkspace {
                 )
             })
             .child(actions)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_confirm_remove_project_modal(
+        &self,
+        project_id: &str,
+        name: &str,
+        session_count: usize,
+        is_ssh: bool,
+        max_w: Pixels,
+        max_h: Pixels,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let lang = self.config.language;
+        let pid_rm = project_id.to_string();
+        let heading = lang.t("Remove Project", "移除项目");
+        let body_msg = if lang.is_zh() {
+            let ssh_note = if is_ssh {
+                " 并清理仅由该项目使用的 SSH 钥匙串密码"
+            } else {
+                ""
+            };
+            format!(
+                "确定要从 Breso 移除“{name}”吗？这将关闭并删除该项目下的 {session_count} 条任务记录{ssh_note}（不会删除本地项目文件夹）。"
+            )
+        } else {
+            let ssh_note = if is_ssh {
+                " and remove any SSH keychain password not shared with other projects"
+            } else {
+                ""
+            };
+            format!(
+                "Remove “{name}” from Breso? This will stop and delete {session_count} task record(s){ssh_note}. Your local project folder will not be deleted."
+            )
+        };
+
+        div()
+            .w(px(430.0))
+            .max_w(max_w)
+            .max_h(max_h)
+            .p_4()
+            .rounded(px(12.0))
+            .bg(palette::modal_bg())
+            .border_1()
+            .border_color(palette::border_strong())
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .on_mouse_down(MouseButton::Left, |_, _w, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .text_size(px(14.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette::text_primary())
+                    .child(heading),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(palette::text_secondary())
+                    .child(body_msg),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        div()
+                            .px_3()
+                            .py_1p5()
+                            .rounded(px(6.0))
+                            .bg(palette::surface())
+                            .border_1()
+                            .border_color(palette::border())
+                            .cursor_pointer()
+                            .text_size(px(12.0))
+                            .text_color(palette::text_primary())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.close_modal(window, cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(lang.t("Cancel", "取消")),
+                    )
+                    .child(
+                        div()
+                            .px_3()
+                            .py_1p5()
+                            .rounded(px(6.0))
+                            .bg(palette::status_danger())
+                            .cursor_pointer()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette::text_primary())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _w, cx| {
+                                    this.remove_project(&pid_rm, cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(lang.t("Remove Project", "确认移除")),
+                    ),
+            )
     }
 
     fn render_broadcast_modal(
@@ -5031,6 +5166,36 @@ fn settings_nav_item(
         })
         .hover(|s| s.bg(palette::surface_hover()))
         .on_mouse_down(MouseButton::Left, on_click)
+        .child(label)
+}
+
+fn mode_pill_static(label: &'static str, active: bool) -> impl IntoElement {
+    div()
+        .px_2p5()
+        .py_1()
+        .rounded(px(6.0))
+        .bg(if active {
+            palette::accent_soft()
+        } else {
+            palette::surface()
+        })
+        .border_1()
+        .border_color(if active {
+            palette::accent_border()
+        } else {
+            palette::border()
+        })
+        .text_size(px(11.5))
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::NORMAL
+        })
+        .text_color(if active {
+            palette::accent()
+        } else {
+            palette::text_muted()
+        })
         .child(label)
 }
 

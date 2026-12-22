@@ -3,7 +3,9 @@
 //! artifacts + workspace state rather than terminal history.
 
 use crate::models::{AttentionKind, SessionDigest, SessionInfo, SessionStatus, UiLanguage};
-use crate::team::{self, StageConfig, TeamKind, TeamMember, TeamQuestion, TeamRun, TeamStatus};
+use crate::team::{
+    self, StageConfig, SwarmSetupMode, TeamKind, TeamMember, TeamQuestion, TeamRun, TeamStatus,
+};
 use crate::ui::icons::agent_logo;
 use crate::ui::workspace::{ActiveModal, BresoWorkspace, WorkspaceViewMode};
 use crate::ui::{palette, team_kind_colors, ThemeChrome};
@@ -239,8 +241,11 @@ impl BresoWorkspace {
                             .get(i)
                             .cloned()
                             .unwrap_or_else(|| "claude".to_string());
+                        let available = self.team_available_agent_ids();
                         if agent_id == "shell"
-                            || !self.config.agents.iter().any(|a| a.id == agent_id)
+                            || !available
+                                .iter()
+                                .any(|id| id.eq_ignore_ascii_case(&agent_id))
                         {
                             self.set_toast(
                                 self.t(
@@ -321,39 +326,21 @@ impl BresoWorkspace {
                 self.set_toast(msg, false, cx);
             }
             TeamKind::Swarm => {
-                let available = self.team_available_agent_ids();
-                let (coordinator, model, role_configs) = if self.swarm_auto_route {
-                    let plan = crate::routing::resolve_swarm_auto(
-                        &available,
-                        &self.config.auto_route_profiles,
-                    );
-                    let Some(coord_choice) = plan.coordinator.selected() else {
-                        let msg = format!(
-                            "{} Coordinator: {}. {}",
-                            self.t(
-                                "Auto routing needs Manual input for",
-                                "自动匹配置信度不足，请切到 Manual："
-                            ),
-                            plan.coordinator.problem(),
-                            self.t(
-                                "Switch to Manual or adjust auto_route_profiles in config.json.",
-                                "请切到人工选择，或在 config.json 中调整 auto_route_profiles。"
-                            )
+                let (coordinator, model, role_configs) = match self.swarm_mode {
+                    SwarmSetupMode::Auto => {
+                        let available = self.team_available_agent_ids();
+                        let plan = crate::routing::resolve_swarm_auto(
+                            &available,
+                            &self.config.auto_route_profiles,
                         );
-                        self.set_toast(msg, true, cx);
-                        return;
-                    };
-                    let mut role_configs = Vec::with_capacity(team::SWARM_ROLES.len());
-                    for (role, outcome) in &plan.roles {
-                        let Some(choice) = outcome.selected() else {
+                        let Some(coord_choice) = plan.coordinator.selected() else {
                             let msg = format!(
-                                "{} {}: {}. {}",
+                                "{} Coordinator: {}. {}",
                                 self.t(
                                     "Auto routing needs Manual input for",
                                     "自动匹配置信度不足，请切到 Manual："
                                 ),
-                                role.label(),
-                                outcome.problem(),
+                                plan.coordinator.problem(),
                                 self.t(
                                     "Switch to Manual or adjust auto_route_profiles in config.json.",
                                     "请切到人工选择，或在 config.json 中调整 auto_route_profiles。"
@@ -362,88 +349,40 @@ impl BresoWorkspace {
                             self.set_toast(msg, true, cx);
                             return;
                         };
-                        role_configs.push(team::SwarmRoleConfig {
-                            role: role.slug().to_string(),
-                            agent_id: choice.agent_id.clone(),
-                            model: choice.model.clone(),
-                        });
-                    }
-                    (
-                        coord_choice.agent_id.clone(),
-                        coord_choice.model.clone(),
-                        role_configs,
-                    )
-                } else {
-                    let coordinator = self.swarm_lead_agent.clone();
-                    if coordinator.is_empty()
-                        || coordinator == "shell"
-                        || !available.iter().any(|a| a == &coordinator)
-                    {
-                        self.set_toast(
-                            self.t(
-                                "Pick an installed harness for the Swarm Coordinator",
-                                "请为 Swarm Coordinator 选择一个已安装的 Harness",
-                            ),
-                            true,
-                            cx,
-                        );
-                        return;
-                    }
-                    let model = self.swarm_model_input.read(cx).text().trim().to_string();
-                    if !model.is_empty() && team::model_args(&coordinator, &model).is_empty() {
-                        self.set_toast(
-                            self.t(
-                                "Model name cannot contain spaces or start with '-'",
-                                "模型名不能包含空格或以 '-' 开头",
-                            ),
-                            true,
-                            cx,
-                        );
-                        return;
-                    }
-                    let mut role_configs = Vec::with_capacity(team::SWARM_ROLES.len());
-                    for (idx, role) in team::SWARM_ROLES.iter().enumerate() {
-                        let agent_id = self.swarm_role_agents.get(idx).cloned().unwrap_or_default();
-                        if agent_id.is_empty()
-                            || agent_id == "shell"
-                            || !available.iter().any(|a| a == &agent_id)
-                        {
-                            let msg = format!(
-                                "{} {}",
-                                self.t(
-                                    "Pick an installed harness for role",
-                                    "请为角色选择已安装的 Harness：",
-                                ),
-                                role.label()
-                            );
-                            self.set_toast(msg, true, cx);
+                        let Some(role_configs) = self.resolve_swarm_auto_role_configs(cx) else {
                             return;
-                        }
-                        let role_model = self
-                            .swarm_role_models
-                            .get(idx)
-                            .map(|inp| inp.read(cx).text().trim().to_string())
-                            .unwrap_or_default();
-                        if !role_model.is_empty()
-                            && team::model_args(&agent_id, &role_model).is_empty()
-                        {
-                            self.set_toast(
-                                self.t(
-                                    "Model name cannot contain spaces or start with '-'",
-                                    "模型名不能包含空格或以 '-' 开头",
-                                ),
-                                true,
-                                cx,
-                            );
-                            return;
-                        }
-                        role_configs.push(team::SwarmRoleConfig {
-                            role: role.slug().to_string(),
-                            agent_id,
-                            model: role_model,
-                        });
+                        };
+                        (
+                            coord_choice.agent_id.clone(),
+                            coord_choice.model.clone(),
+                            role_configs,
+                        )
                     }
-                    (coordinator, model, role_configs)
+                    SwarmSetupMode::CoordinatorOnly => {
+                        let available = self.team_available_agent_ids();
+                        let Some((coordinator, model)) =
+                            self.validate_swarm_coordinator(&available, cx)
+                        else {
+                            return;
+                        };
+                        let Some(role_configs) = self.resolve_swarm_auto_role_configs(cx) else {
+                            return;
+                        };
+                        (coordinator, model, role_configs)
+                    }
+                    SwarmSetupMode::Manual => {
+                        let available = self.team_available_agent_ids();
+                        let Some((coordinator, model)) =
+                            self.validate_swarm_coordinator(&available, cx)
+                        else {
+                            return;
+                        };
+                        let Some(role_configs) = self.collect_swarm_manual_roles(&available, cx)
+                        else {
+                            return;
+                        };
+                        (coordinator, model, role_configs)
+                    }
                 };
                 let prompt = team::swarm_coordinator_prompt(
                     &goal,
@@ -507,6 +446,270 @@ impl BresoWorkspace {
                 self.set_toast(msg, false, cx);
             }
         }
+    }
+
+    fn validate_swarm_coordinator(
+        &mut self,
+        available: &[String],
+        cx: &mut Context<Self>,
+    ) -> Option<(String, String)> {
+        let coordinator = self.swarm_lead_agent.clone();
+        if coordinator.is_empty()
+            || coordinator == "shell"
+            || !available.iter().any(|a| a == &coordinator)
+        {
+            self.set_toast(
+                self.t(
+                    "Pick an installed harness for the Swarm Coordinator",
+                    "请为 Swarm Coordinator 选择一个已安装的 Harness",
+                ),
+                true,
+                cx,
+            );
+            return None;
+        }
+        let model = self.swarm_model_input.read(cx).text().trim().to_string();
+        if !model.is_empty() && team::model_args(&coordinator, &model).is_empty() {
+            self.set_toast(
+                self.t(
+                    "Model name cannot contain spaces or start with '-'",
+                    "模型名不能包含空格或以 '-' 开头",
+                ),
+                true,
+                cx,
+            );
+            return None;
+        }
+        Some((coordinator, model))
+    }
+
+    fn collect_swarm_manual_roles(
+        &mut self,
+        available: &[String],
+        cx: &mut Context<Self>,
+    ) -> Option<Vec<team::SwarmRoleConfig>> {
+        let mut role_configs = Vec::with_capacity(team::SWARM_ROLES.len());
+        for (idx, role) in team::SWARM_ROLES.iter().enumerate() {
+            let agent_id = self.swarm_role_agents.get(idx).cloned().unwrap_or_default();
+            if agent_id.is_empty()
+                || agent_id == "shell"
+                || !available.iter().any(|a| a == &agent_id)
+            {
+                let msg = format!(
+                    "{} {}",
+                    self.t(
+                        "Pick an installed harness for role",
+                        "请为角色选择已安装的 Harness：",
+                    ),
+                    role.label()
+                );
+                self.set_toast(msg, true, cx);
+                return None;
+            }
+            let role_model = self
+                .swarm_role_models
+                .get(idx)
+                .map(|inp| inp.read(cx).text().trim().to_string())
+                .unwrap_or_default();
+            if !role_model.is_empty() && team::model_args(&agent_id, &role_model).is_empty() {
+                self.set_toast(
+                    self.t(
+                        "Model name cannot contain spaces or start with '-'",
+                        "模型名不能包含空格或以 '-' 开头",
+                    ),
+                    true,
+                    cx,
+                );
+                return None;
+            }
+            role_configs.push(team::SwarmRoleConfig {
+                role: role.slug().to_string(),
+                agent_id,
+                model: role_model,
+            });
+        }
+        Some(role_configs)
+    }
+
+    fn resolve_swarm_auto_role_configs(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<Vec<team::SwarmRoleConfig>> {
+        let available = self.team_available_agent_ids();
+        let outcomes =
+            crate::routing::resolve_swarm_auto_roles(&available, &self.config.auto_route_profiles);
+        let mut role_configs = Vec::with_capacity(team::SWARM_ROLES.len());
+        for (role, outcome) in &outcomes {
+            let Some(choice) = outcome.selected() else {
+                let msg = format!(
+                    "{} {}: {}. {}",
+                    self.t(
+                        "Auto routing needs Manual input for",
+                        "自动匹配置信度不足，请切到 Manual："
+                    ),
+                    role.label(),
+                    outcome.problem(),
+                    self.t(
+                        "Switch to Manual or adjust auto_route_profiles in config.json.",
+                        "请切到人工选择，或在 config.json 中调整 auto_route_profiles。"
+                    )
+                );
+                self.set_toast(msg, true, cx);
+                return None;
+            };
+            role_configs.push(team::SwarmRoleConfig {
+                role: role.slug().to_string(),
+                agent_id: choice.agent_id.clone(),
+                model: choice.model.clone(),
+            });
+        }
+        Some(role_configs)
+    }
+
+    fn persist_team_defaults(&mut self, success: String, cx: &mut Context<Self>) {
+        match crate::config_store::save_config(&self.config) {
+            Ok(()) => self.set_toast(success, false, cx),
+            Err(e) => {
+                let msg = format!("{} {e}", self.t("Failed saving config:", "保存配置失败："));
+                self.set_toast(msg, true, cx);
+            }
+        }
+    }
+
+    pub(crate) fn save_workflow_defaults(&mut self, cx: &mut Context<Self>) {
+        if self.workflow_auto_route {
+            self.config.workflow_defaults = team::WorkflowDefaults::default();
+        } else {
+            let available = self.team_available_agent_ids();
+            let mut stages = Vec::with_capacity(team::STAGE_COUNT);
+            for i in 0..team::STAGE_COUNT {
+                let agent_id = self
+                    .workflow_stage_agents
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_default();
+                if agent_id.is_empty()
+                    || agent_id == "shell"
+                    || !available.iter().any(|a| a == &agent_id)
+                {
+                    self.set_toast(
+                        self.t(
+                            "Pick an installed agent harness for every stage",
+                            "请为每个阶段选择已安装的 Agent",
+                        ),
+                        true,
+                        cx,
+                    );
+                    return;
+                }
+                let model = self
+                    .workflow_model_inputs
+                    .get(i)
+                    .map(|inp| inp.read(cx).text().trim().to_string())
+                    .unwrap_or_default();
+                if !model.is_empty() && team::model_args(&agent_id, &model).is_empty() {
+                    self.set_toast(
+                        self.t(
+                            "Model name cannot contain spaces or start with '-'",
+                            "模型名不能包含空格或以 '-' 开头",
+                        ),
+                        true,
+                        cx,
+                    );
+                    return;
+                }
+                stages.push(StageConfig { agent_id, model });
+            }
+            self.config.workflow_defaults = team::WorkflowDefaults {
+                manual: true,
+                stages,
+            };
+        }
+        let msg = self
+            .t("Workflow default saved", "Workflow 默认配置已保存")
+            .to_string();
+        self.persist_team_defaults(msg, cx);
+    }
+
+    pub(crate) fn save_swarm_defaults(&mut self, cx: &mut Context<Self>) {
+        match self.swarm_mode {
+            SwarmSetupMode::Auto => {
+                self.config.swarm_defaults = team::SwarmDefaults::default();
+            }
+            SwarmSetupMode::CoordinatorOnly => {
+                let available = self.team_available_agent_ids();
+                let Some((coordinator_agent, coordinator_model)) =
+                    self.validate_swarm_coordinator(&available, cx)
+                else {
+                    return;
+                };
+                self.config.swarm_defaults = team::SwarmDefaults {
+                    mode: SwarmSetupMode::CoordinatorOnly,
+                    coordinator_agent,
+                    coordinator_model,
+                    role_configs: Vec::new(),
+                };
+            }
+            SwarmSetupMode::Manual => {
+                let available = self.team_available_agent_ids();
+                let Some((coordinator_agent, coordinator_model)) =
+                    self.validate_swarm_coordinator(&available, cx)
+                else {
+                    return;
+                };
+                let Some(role_configs) = self.collect_swarm_manual_roles(&available, cx) else {
+                    return;
+                };
+                self.config.swarm_defaults = team::SwarmDefaults {
+                    mode: SwarmSetupMode::Manual,
+                    coordinator_agent,
+                    coordinator_model,
+                    role_configs,
+                };
+            }
+        }
+        let msg = self
+            .t("Swarm default saved", "Swarm 默认配置已保存")
+            .to_string();
+        self.persist_team_defaults(msg, cx);
+    }
+
+    pub(crate) fn reset_workflow_default_to_auto(&mut self, cx: &mut Context<Self>) {
+        self.config.workflow_defaults = team::WorkflowDefaults::default();
+        self.workflow_auto_route = true;
+        let available = self.team_available_agent_ids();
+        self.workflow_stage_agents = team::default_stage_agents(&available);
+        self.workflow_picker_stage = None;
+        self.workflow_model_picker = None;
+        for input in &self.workflow_model_inputs {
+            input.update(cx, |inp, cx| inp.clear(cx));
+        }
+        let msg = self
+            .t(
+                "Workflow default reset to Auto",
+                "Workflow 默认配置已重置为 Auto",
+            )
+            .to_string();
+        self.persist_team_defaults(msg, cx);
+    }
+
+    pub(crate) fn reset_swarm_default_to_auto(&mut self, cx: &mut Context<Self>) {
+        self.config.swarm_defaults = team::SwarmDefaults::default();
+        self.swarm_mode = SwarmSetupMode::Auto;
+        self.swarm_lead_agent.clear();
+        self.swarm_role_agents = vec![String::new(); team::SWARM_ROLES.len()];
+        self.swarm_role_picker = None;
+        self.swarm_role_model_picker = None;
+        self.swarm_agent_picker = false;
+        self.swarm_model_picker = false;
+        for input in &self.swarm_role_models {
+            input.update(cx, |inp, cx| inp.clear(cx));
+        }
+        self.swarm_model_input.update(cx, |inp, cx| inp.clear(cx));
+        let msg = self
+            .t("Swarm default reset to Auto", "Swarm 默认配置已重置为 Auto")
+            .to_string();
+        self.persist_team_defaults(msg, cx);
     }
 
     /// Delivers a Team member prompt once and persists `prompted` on the member so completion
@@ -1690,12 +1893,22 @@ impl BresoWorkspace {
                     return;
                 };
                 let prev = run.handoffs.last();
-                let prompt = team::workflow_stage_prompt(
-                    &run.goal,
-                    stage_idx,
-                    prev.map(|h| h.summary.as_str()),
-                    prev.map(|h| h.artifact_path.as_str()),
-                );
+                let prompt = if let Some(question) = run.pending_question.as_ref() {
+                    format!(
+                        "You are resuming Breso Workflow {} ({} stage). A user decision is still pending: \"{}\". Choices: {}. Do NOT start, continue, or modify files until the user answers; wait for Breso to deliver the answer to this session.",
+                        run.id,
+                        team::stage_label(stage_idx),
+                        question.question.replace('"', "'"),
+                        question.choices.join(" / ")
+                    )
+                } else {
+                    team::workflow_stage_prompt(
+                        &run.goal,
+                        stage_idx,
+                        prev.map(|h| h.summary.as_str()),
+                        prev.map(|h| h.artifact_path.as_str()),
+                    )
+                };
                 let extra_args = team::model_args(&cfg.agent_id, &cfg.model);
                 let Some(new_sid) = self.create_task_session(
                     &run.project_id,
@@ -1968,7 +2181,12 @@ impl BresoWorkspace {
             .task_id
             .clone()
             .filter(|sid| self.sessions.get(sid).is_some())
-            .or_else(|| run.coordinator().map(|c| c.task_id.clone()));
+            .or_else(|| match run.kind {
+                TeamKind::Workflow => run
+                    .stage_member(run.current_stage)
+                    .map(|m| m.task_id.clone()),
+                TeamKind::Swarm => run.coordinator().map(|c| c.task_id.clone()),
+            });
         let Some(target) = target else {
             return Err(self
                 .t(
@@ -2138,7 +2356,17 @@ impl BresoWorkspace {
                     let msg = format!("Merged branch {branch}");
                     this.set_toast(msg, false, cx);
                 } else {
-                    let detail: String = fail_detail.trim().chars().take(180).collect();
+                    let trimmed = fail_detail.trim();
+                    let detail = if let Some(idx) = trimmed.find("Conflicting files:") {
+                        let tail = trimmed[idx..].trim();
+                        if tail.chars().count() <= 240 {
+                            tail.to_string()
+                        } else {
+                            tail.chars().take(240).collect()
+                        }
+                    } else {
+                        trimmed.chars().take(240).collect()
+                    };
                     let msg = format!("Merge failed for {branch}: {detail}");
                     this.set_toast(msg, true, cx);
                 }
@@ -2967,8 +3195,8 @@ impl BresoWorkspace {
                                 .text_color(chrome.text_primary)
                                 .child(lang_text(
                                     lang,
-                                    "The stage looks quiet. Confirm completion to continue to the next stage.",
-                                    "当前阶段疑似已结束，请确认完成后再进入下一阶段。",
+                                    "Stage may be finished — confirm to continue.",
+                                    "阶段疑似完成，确认后继续。",
                                 )),
                         )
                         .child(Self::render_team_small_button(
@@ -3131,16 +3359,6 @@ impl BresoWorkspace {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(chrome.text_secondary)
                             .child(lang_text(lang, "No Board posts yet", "Board 暂无内容")),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(chrome.text_muted)
-                            .child(lang_text(
-                                lang,
-                                "The Coordinator will post the plan, decisions, and results here.",
-                                "Coordinator 会在这里发布计划、决策和结果。",
-                            )),
                     ),
             );
         } else {
@@ -3490,28 +3708,14 @@ impl BresoWorkspace {
             .gap_2()
             .w_full()
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .font_family(mono.clone())
-                            .text_size(px(9.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(tokens.attention)
-                            .child(lang_text(lang, "SWARM CLOSEOUT", "SWARM 收口")),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(9.5))
-                            .text_color(chrome.text_muted)
-                            .child(lang_text(
-                                lang,
-                                "Review Board results, then merge member branches explicitly.",
-                                "先查看 Board 结果，再逐个明确合并成员分支。",
-                            )),
-                    ),
+                div().flex().items_center().gap_2().child(
+                    div()
+                        .font_family(mono.clone())
+                        .text_size(px(9.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(tokens.attention)
+                        .child(lang_text(lang, "SWARM CLOSEOUT", "SWARM 收口")),
+                ),
             )
             .child(summary_button);
         if branch_count == 0 {
@@ -3519,11 +3723,7 @@ impl BresoWorkspace {
                 div()
                     .text_size(px(9.5))
                     .text_color(chrome.text_muted)
-                    .child(lang_text(
-                        lang,
-                        "No member worktree branches recorded.",
-                        "没有记录成员 Worktree 分支。",
-                    )),
+                    .child(lang_text(lang, "No branches recorded.", "暂无分支记录。")),
             );
         }
         div()
@@ -3979,6 +4179,89 @@ impl BresoWorkspace {
             .child(label)
     }
 
+    fn team_default_actions_row(
+        &self,
+        kind: TeamKind,
+        chrome: ThemeChrome,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let lang = self.config.language;
+        let save_label = lang_text(lang, "Save as default", "保存为默认");
+        let reset_label = lang_text(lang, "Reset default to Auto", "重置默认回 Auto");
+        let hint = lang_text(
+            lang,
+            "Defaults apply to new tasks only",
+            "默认配置仅用于新建任务",
+        );
+        let save_btn = div()
+            .px_2()
+            .py_1()
+            .rounded(px(5.0))
+            .bg(chrome.accent_soft)
+            .border_1()
+            .border_color(chrome.accent_border)
+            .cursor_pointer()
+            .hover(|s| s.opacity(0.88))
+            .text_size(px(10.0))
+            .text_color(chrome.accent)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    match kind {
+                        TeamKind::Workflow => this.save_workflow_defaults(cx),
+                        TeamKind::Swarm => this.save_swarm_defaults(cx),
+                    }
+                    cx.stop_propagation();
+                }),
+            )
+            .child(save_label);
+        let reset_btn = div()
+            .px_2()
+            .py_1()
+            .rounded(px(5.0))
+            .bg(chrome.surface)
+            .border_1()
+            .border_color(chrome.border)
+            .cursor_pointer()
+            .hover(|s| s.bg(chrome.surface_hover))
+            .text_size(px(10.0))
+            .text_color(chrome.text_secondary)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    match kind {
+                        TeamKind::Workflow => this.reset_workflow_default_to_auto(cx),
+                        TeamKind::Swarm => this.reset_swarm_default_to_auto(cx),
+                    }
+                    cx.stop_propagation();
+                }),
+            )
+            .child(reset_label);
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .pt_1()
+            .w_full()
+            .child(
+                div()
+                    .text_size(px(9.5))
+                    .text_color(chrome.text_muted)
+                    .child(hint),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(save_btn)
+                    .child(reset_btn),
+            )
+            .into_any_element()
+    }
+
     fn render_auto_route_row(
         &self,
         label: &str,
@@ -3993,23 +4276,21 @@ impl BresoWorkspace {
             crate::routing::AutoRouteOutcome::Selected(choice) => {
                 let agent = self.team_agent_name(&choice.agent_id);
                 let model = choice.model_or_default(default_model);
-                content = content
-                    .child(
-                        div()
-                            .font_family(mono.to_string())
-                            .text_size(px(10.5))
-                            .text_color(chrome.text_primary)
-                            .child(format!("{agent} · {model}")),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(9.0))
-                            .text_color(chrome.text_muted)
-                            .child(truncate_chars(
-                                &format!("{} — {}", choice.note, choice.summary),
-                                170,
-                            )),
-                    );
+                content = content.child(
+                    div()
+                        .font_family(mono.to_string())
+                        .text_size(px(10.5))
+                        .text_color(chrome.text_primary)
+                        .child(format!("{agent} · {model}")),
+                );
+                let rationale = format!("{} — {}", choice.note, choice.summary);
+                content = content.child(
+                    div()
+                        .text_size(px(9.5))
+                        .text_color(chrome.text_muted)
+                        .truncate()
+                        .child(rationale),
+                );
             }
             crate::routing::AutoRouteOutcome::LowConfidence {
                 problem,
@@ -4284,8 +4565,8 @@ impl BresoWorkspace {
                             .text_color(chrome.text_muted)
                             .child(lang_text(
                                 lang,
-                                "Auto matches capability profiles deterministically; ties or weak matches stop for Manual input. Override profiles via auto_route_profiles in config.json.",
-                                "自动模式按能力档案确定性匹配；同分或置信度不足会停下让你切到 Manual。可在 config.json 的 auto_route_profiles 中覆盖能力档案。",
+                                "Deterministic routing · ties require Manual.",
+                                "按能力档案确定性路由；同分需手动选择。",
                             )),
                     );
                 } else {
@@ -4326,45 +4607,79 @@ impl BresoWorkspace {
                         if let Some(inp) = self.workflow_model_inputs.get(i).cloned() {
                             row = row.child(div().flex_1().min_w(px(0.0)).child(inp));
                         }
-                        row = row.child(
-                            div()
-                                .flex_shrink_0()
-                                .px_2()
-                                .py_1p5()
-                                .rounded(px(6.0))
-                                .bg(if model_open {
-                                    chrome.accent_soft
-                                } else {
-                                    chrome.surface
-                                })
-                                .border_1()
-                                .border_color(if model_open {
-                                    chrome.accent_border
-                                } else {
-                                    chrome.border
-                                })
-                                .cursor_pointer()
-                                .hover(|s| s.bg(chrome.surface_hover))
-                                .text_size(px(10.0))
-                                .text_color(chrome.text_secondary)
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.workflow_model_picker =
-                                            if this.workflow_model_picker == Some(i) {
-                                                None
-                                            } else {
-                                                Some(i)
-                                            };
-                                        this.workflow_picker_stage = None;
-                                        this.swarm_agent_picker = false;
-                                        this.swarm_model_picker = false;
-                                        cx.notify();
-                                        cx.stop_propagation();
-                                    }),
-                                )
-                                .child(lang_text(lang, "Default ▾", "默认 ▾")),
-                        );
+                        let has_model_text = self
+                            .workflow_model_inputs
+                            .get(i)
+                            .is_some_and(|inp| !inp.read(cx).text().trim().is_empty());
+                        let wf_clear_inp = self.workflow_model_inputs.get(i).cloned();
+                        if has_model_text {
+                            if let Some(inp_clear) = wf_clear_inp {
+                                row = row.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px_2()
+                                        .py_1p5()
+                                        .rounded(px(6.0))
+                                        .bg(chrome.surface)
+                                        .border_1()
+                                        .border_color(chrome.border)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(chrome.surface_hover))
+                                        .text_size(px(10.0))
+                                        .text_color(chrome.text_secondary)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                inp_clear.update(cx, |inp, cx| inp.clear(cx));
+                                                this.workflow_model_picker = None;
+                                                cx.notify();
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child(lang_text(lang, "Clear", "清除")),
+                                );
+                            }
+                        } else if !team::model_options(&agent_id).is_empty() {
+                            row = row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_2()
+                                    .py_1p5()
+                                    .rounded(px(6.0))
+                                    .bg(if model_open {
+                                        chrome.accent_soft
+                                    } else {
+                                        chrome.surface
+                                    })
+                                    .border_1()
+                                    .border_color(if model_open {
+                                        chrome.accent_border
+                                    } else {
+                                        chrome.border
+                                    })
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(chrome.surface_hover))
+                                    .text_size(px(10.0))
+                                    .text_color(chrome.text_secondary)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.workflow_model_picker =
+                                                if this.workflow_model_picker == Some(i) {
+                                                    None
+                                                } else {
+                                                    Some(i)
+                                                };
+                                            this.workflow_picker_stage = None;
+                                            this.swarm_agent_picker = false;
+                                            this.swarm_model_picker = false;
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(lang_text(lang, "Default ▾", "默认 ▾")),
+                            );
+                        }
                         col = col.child(row);
                         if agent_open {
                             let available_clone = available.clone();
@@ -4422,20 +4737,11 @@ impl BresoWorkspace {
                             let _ = input;
                         }
                     }
-                    col = col.child(
-                    div()
-                        .text_size(px(10.0))
-                        .text_color(chrome.text_muted)
-                        .child(lang_text(
-                            lang,
-                            "Starts automatically when you click Start Workflow. Each stage shares a brief + git snapshot in the project folder.",
-                            "点击“启动 Workflow”后自动开始：各阶段完成后自动把简报和 Git 快照交接给下一阶段。",
-                        )),
-                );
                 }
+                col = col.child(self.team_default_actions_row(TeamKind::Workflow, chrome, cx));
             }
             TeamKind::Swarm => {
-                let manual_mode = !self.swarm_auto_route;
+                let mode = self.swarm_mode;
                 let mode_row = div()
                     .flex()
                     .items_center()
@@ -4446,25 +4752,15 @@ impl BresoWorkspace {
                         chrome,
                     ))
                     .child(
-                        Self::team_mode_chip(lang_text(lang, "Auto", "自动"), !manual_mode, chrome)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.swarm_auto_route = true;
-                                    this.swarm_agent_picker = false;
-                                    this.swarm_model_picker = false;
-                                    this.swarm_role_picker = None;
-                                    this.swarm_role_model_picker = None;
-                                    cx.notify();
-                                    cx.stop_propagation();
-                                }),
-                            ),
-                    )
-                    .child(
-                        Self::team_mode_chip("Manual", manual_mode, chrome).on_mouse_down(
+                        Self::team_mode_chip(
+                            lang_text(lang, "Auto", "自动"),
+                            mode == SwarmSetupMode::Auto,
+                            chrome,
+                        )
+                        .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
-                                this.swarm_auto_route = false;
+                                this.swarm_mode = SwarmSetupMode::Auto;
                                 this.swarm_agent_picker = false;
                                 this.swarm_model_picker = false;
                                 this.swarm_role_picker = None;
@@ -4473,9 +4769,43 @@ impl BresoWorkspace {
                                 cx.stop_propagation();
                             }),
                         ),
+                    )
+                    .child(
+                        Self::team_mode_chip(
+                            lang_text(lang, "Coordinator only", "仅配置 Coordinator"),
+                            mode == SwarmSetupMode::CoordinatorOnly,
+                            chrome,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.swarm_mode = SwarmSetupMode::CoordinatorOnly;
+                                this.swarm_agent_picker = false;
+                                this.swarm_model_picker = false;
+                                this.swarm_role_picker = None;
+                                this.swarm_role_model_picker = None;
+                                cx.notify();
+                                cx.stop_propagation();
+                            }),
+                        ),
+                    )
+                    .child(
+                        Self::team_mode_chip("Manual", mode == SwarmSetupMode::Manual, chrome)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.swarm_mode = SwarmSetupMode::Manual;
+                                    this.swarm_agent_picker = false;
+                                    this.swarm_model_picker = false;
+                                    this.swarm_role_picker = None;
+                                    this.swarm_role_model_picker = None;
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            ),
                     );
                 col = col.child(mode_row);
-                if !manual_mode {
+                if mode == SwarmSetupMode::Auto {
                     let plan = crate::routing::resolve_swarm_auto(
                         &available,
                         &self.config.auto_route_profiles,
@@ -4502,8 +4832,8 @@ impl BresoWorkspace {
                             .text_color(chrome.text_muted)
                             .child(lang_text(
                                 lang,
-                                "Auto matches capability profiles deterministically (Verifier prefers a different harness from Implementer when confident); ties or weak matches stop for Manual input. Override profiles via auto_route_profiles in config.json.",
-                                "自动模式按能力档案确定性匹配（Verifier 在置信度足够时优先避开 Implementer 的 Harness）；同分或置信度不足会停下让你切到 Manual。可在 config.json 的 auto_route_profiles 中覆盖能力档案。",
+                                "Deterministic routing · ties require Manual.",
+                                "确定性路由；同分需手动选择。",
                             )),
                     );
                 } else {
@@ -4541,42 +4871,70 @@ impl BresoWorkspace {
                             .min_w(px(0.0))
                             .child(self.swarm_model_input.clone()),
                     );
-                    row = row.child(
-                        div()
-                            .flex_shrink_0()
-                            .px_2()
-                            .py_1p5()
-                            .rounded(px(6.0))
-                            .bg(if model_open {
-                                chrome.accent_soft
-                            } else {
-                                chrome.surface
-                            })
-                            .border_1()
-                            .border_color(if model_open {
-                                chrome.accent_border
-                            } else {
-                                chrome.border
-                            })
-                            .cursor_pointer()
-                            .hover(|s| s.bg(chrome.surface_hover))
-                            .text_size(px(10.0))
-                            .text_color(chrome.text_secondary)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.swarm_model_picker = !this.swarm_model_picker;
-                                    this.workflow_picker_stage = None;
-                                    this.workflow_model_picker = None;
-                                    this.swarm_agent_picker = false;
-                                    this.swarm_role_picker = None;
-                                    this.swarm_role_model_picker = None;
-                                    cx.notify();
-                                    cx.stop_propagation();
-                                }),
-                            )
-                            .child(lang_text(lang, "Default ▾", "默认 ▾")),
-                    );
+                    let coord_has_model = !self.swarm_model_input.read(cx).text().trim().is_empty();
+                    if coord_has_model {
+                        row = row.child(
+                            div()
+                                .flex_shrink_0()
+                                .px_2()
+                                .py_1p5()
+                                .rounded(px(6.0))
+                                .bg(chrome.surface)
+                                .border_1()
+                                .border_color(chrome.border)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(chrome.surface_hover))
+                                .text_size(px(10.0))
+                                .text_color(chrome.text_secondary)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.swarm_model_input.update(cx, |inp, cx| inp.clear(cx));
+                                        this.swarm_model_picker = false;
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child(lang_text(lang, "Clear", "清除")),
+                        );
+                    } else if !team::model_options(&coordinator).is_empty() {
+                        row = row.child(
+                            div()
+                                .flex_shrink_0()
+                                .px_2()
+                                .py_1p5()
+                                .rounded(px(6.0))
+                                .bg(if model_open {
+                                    chrome.accent_soft
+                                } else {
+                                    chrome.surface
+                                })
+                                .border_1()
+                                .border_color(if model_open {
+                                    chrome.accent_border
+                                } else {
+                                    chrome.border
+                                })
+                                .cursor_pointer()
+                                .hover(|s| s.bg(chrome.surface_hover))
+                                .text_size(px(10.0))
+                                .text_color(chrome.text_secondary)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.swarm_model_picker = !this.swarm_model_picker;
+                                        this.workflow_picker_stage = None;
+                                        this.workflow_model_picker = None;
+                                        this.swarm_agent_picker = false;
+                                        this.swarm_role_picker = None;
+                                        this.swarm_role_model_picker = None;
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child(lang_text(lang, "Default ▾", "默认 ▾")),
+                        );
+                    }
                     col = col.child(row);
                     if agent_open {
                         let available_clone = available.clone();
@@ -4623,169 +4981,237 @@ impl BresoWorkspace {
                                 )),
                         );
                     }
-                    col = col.child(
-                        div()
-                            .pt_1()
-                            .text_size(px(9.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(chrome.text_muted)
-                            .child(lang_text(
+                    if mode == SwarmSetupMode::CoordinatorOnly {
+                        let outcomes = crate::routing::resolve_swarm_auto_roles(
+                            &available,
+                            &self.config.auto_route_profiles,
+                        );
+                        col = col.child(
+                            div()
+                                .pt_1()
+                                .text_size(px(9.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(chrome.text_muted)
+                                .child(lang_text(
+                                    lang,
+                                    "MEMBER ROLES · AUTO-ROUTED BY BRESO",
+                                    "成员角色 · 由 Breso 自动路由",
+                                )),
+                        );
+                        for (role, outcome) in &outcomes {
+                            col = col.child(self.render_auto_route_row(
+                                role.label(),
+                                outcome,
+                                chrome,
+                                &mono,
                                 lang,
-                                "ROLE → HARNESS / MODEL (ASSIGNED BY YOU)",
-                                "角色 → HARNESS / 模型（由你指定）",
-                            )),
-                    );
-                    for (idx, role) in team::SWARM_ROLES.iter().enumerate() {
-                        let agent_id = self.swarm_role_agents.get(idx).cloned().unwrap_or_default();
-                        let role_open = self.swarm_role_picker == Some(idx);
-                        let role_model_open = self.swarm_role_model_picker == Some(idx);
-                        let mut role_row = div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .w_full()
-                            .child(
-                                div()
-                                    .w(px(76.0))
-                                    .flex_shrink_0()
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(chrome.text_muted)
-                                    .child(role.label()),
-                            )
-                            .child(
-                                self.team_agent_picker_button(&agent_id, role_open, chrome)
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.swarm_role_picker =
-                                                if this.swarm_role_picker == Some(idx) {
-                                                    None
-                                                } else {
-                                                    Some(idx)
-                                                };
-                                            this.swarm_role_model_picker = None;
-                                            this.workflow_picker_stage = None;
-                                            this.workflow_model_picker = None;
-                                            this.swarm_agent_picker = false;
-                                            this.swarm_model_picker = false;
-                                            cx.notify();
-                                            cx.stop_propagation();
-                                        }),
-                                    ),
-                            );
-                        if let Some(inp) = self.swarm_role_models.get(idx).cloned() {
-                            role_row = role_row.child(div().flex_1().min_w(px(0.0)).child(inp));
+                            ));
                         }
-                        if !agent_id.is_empty() {
-                            role_row = role_row.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px_2()
-                                    .py_1p5()
-                                    .rounded(px(6.0))
-                                    .bg(if role_model_open {
-                                        chrome.accent_soft
-                                    } else {
-                                        chrome.surface
-                                    })
-                                    .border_1()
-                                    .border_color(if role_model_open {
-                                        chrome.accent_border
-                                    } else {
-                                        chrome.border
-                                    })
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(chrome.surface_hover))
-                                    .text_size(px(10.0))
-                                    .text_color(chrome.text_secondary)
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.swarm_role_model_picker =
-                                                if this.swarm_role_model_picker == Some(idx) {
-                                                    None
-                                                } else {
-                                                    Some(idx)
-                                                };
-                                            this.swarm_role_picker = None;
-                                            this.workflow_picker_stage = None;
-                                            this.workflow_model_picker = None;
-                                            this.swarm_agent_picker = false;
-                                            this.swarm_model_picker = false;
-                                            cx.notify();
-                                            cx.stop_propagation();
-                                        }),
-                                    )
-                                    .child(lang_text(lang, "Default ▾", "默认 ▾")),
-                            );
+                    } else {
+                        col = col.child(
+                            div()
+                                .pt_1()
+                                .text_size(px(9.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(chrome.text_muted)
+                                .child(lang_text(
+                                    lang,
+                                    "ROLE → HARNESS / MODEL (ASSIGNED BY YOU)",
+                                    "角色 → HARNESS / 模型（由你指定）",
+                                )),
+                        );
+                        for (idx, role) in team::SWARM_ROLES.iter().enumerate() {
+                            let agent_id =
+                                self.swarm_role_agents.get(idx).cloned().unwrap_or_default();
+                            let role_open = self.swarm_role_picker == Some(idx);
+                            let role_model_open = self.swarm_role_model_picker == Some(idx);
+                            let mut role_row = div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .w_full()
+                                .child(
+                                    div()
+                                        .w(px(76.0))
+                                        .flex_shrink_0()
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(chrome.text_muted)
+                                        .child(role.label()),
+                                )
+                                .child(
+                                    self.team_agent_picker_button(&agent_id, role_open, chrome)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.swarm_role_picker =
+                                                    if this.swarm_role_picker == Some(idx) {
+                                                        None
+                                                    } else {
+                                                        Some(idx)
+                                                    };
+                                                this.swarm_role_model_picker = None;
+                                                this.workflow_picker_stage = None;
+                                                this.workflow_model_picker = None;
+                                                this.swarm_agent_picker = false;
+                                                this.swarm_model_picker = false;
+                                                cx.notify();
+                                                cx.stop_propagation();
+                                            }),
+                                        ),
+                                );
+                            if let Some(inp) = self.swarm_role_models.get(idx).cloned() {
+                                role_row = role_row.child(div().flex_1().min_w(px(0.0)).child(inp));
+                            }
+                            if !agent_id.is_empty() {
+                                let role_has_model = self
+                                    .swarm_role_models
+                                    .get(idx)
+                                    .is_some_and(|inp| !inp.read(cx).text().trim().is_empty());
+                                let role_clear_inp = self.swarm_role_models.get(idx).cloned();
+                                if role_has_model {
+                                    if let Some(inp_clear) = role_clear_inp {
+                                        role_row = role_row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px_2()
+                                                .py_1p5()
+                                                .rounded(px(6.0))
+                                                .bg(chrome.surface)
+                                                .border_1()
+                                                .border_color(chrome.border)
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(chrome.surface_hover))
+                                                .text_size(px(10.0))
+                                                .text_color(chrome.text_secondary)
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        inp_clear
+                                                            .update(cx, |inp, cx| inp.clear(cx));
+                                                        this.swarm_role_model_picker = None;
+                                                        cx.notify();
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
+                                                .child(lang_text(lang, "Clear", "清除")),
+                                        );
+                                    }
+                                } else if !team::model_options(&agent_id).is_empty() {
+                                    role_row = role_row.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px_2()
+                                            .py_1p5()
+                                            .rounded(px(6.0))
+                                            .bg(if role_model_open {
+                                                chrome.accent_soft
+                                            } else {
+                                                chrome.surface
+                                            })
+                                            .border_1()
+                                            .border_color(if role_model_open {
+                                                chrome.accent_border
+                                            } else {
+                                                chrome.border
+                                            })
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(chrome.surface_hover))
+                                            .text_size(px(10.0))
+                                            .text_color(chrome.text_secondary)
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.swarm_role_model_picker = if this
+                                                        .swarm_role_model_picker
+                                                        == Some(idx)
+                                                    {
+                                                        None
+                                                    } else {
+                                                        Some(idx)
+                                                    };
+                                                    this.swarm_role_picker = None;
+                                                    this.workflow_picker_stage = None;
+                                                    this.workflow_model_picker = None;
+                                                    this.swarm_agent_picker = false;
+                                                    this.swarm_model_picker = false;
+                                                    cx.notify();
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .child(lang_text(lang, "Default ▾", "默认 ▾")),
+                                    );
+                                }
+                            }
+                            col = col.child(role_row);
+                            if role_open {
+                                let available_clone = available.clone();
+                                col = col.child(
+                                    div()
+                                        .flex()
+                                        .items_start()
+                                        .gap_2()
+                                        .child(div().w(px(76.0)).flex_shrink_0())
+                                        .child(self.team_agent_chips(
+                                            &available_clone,
+                                            &agent_id,
+                                            chrome,
+                                            &mono,
+                                            move |this, picked, _, cx| {
+                                                if let Some(slot) =
+                                                    this.swarm_role_agents.get_mut(idx)
+                                                {
+                                                    *slot = picked.to_string();
+                                                }
+                                                if let Some(inp) = this.swarm_role_models.get(idx) {
+                                                    inp.update(cx, |inp, cx| inp.clear(cx));
+                                                }
+                                                this.swarm_role_picker = None;
+                                                cx.notify();
+                                            },
+                                            cx,
+                                        )),
+                                );
+                            }
+                            if role_model_open {
+                                let pick_agent = agent_id.clone();
+                                col = col.child(
+                                    div()
+                                        .flex()
+                                        .items_start()
+                                        .gap_2()
+                                        .child(div().w(px(76.0)).flex_shrink_0())
+                                        .child(self.render_model_presets(
+                                            &pick_agent,
+                                            chrome,
+                                            &mono,
+                                            move |this, picked, _, cx| {
+                                                if let Some(inp) = this.swarm_role_models.get(idx) {
+                                                    inp.update(cx, |inp, cx| {
+                                                        inp.set_text(picked.to_string(), cx)
+                                                    });
+                                                }
+                                                this.swarm_role_model_picker = None;
+                                                cx.notify();
+                                            },
+                                            cx,
+                                        )),
+                                );
+                            }
                         }
-                        col = col.child(role_row);
-                        if role_open {
-                            let available_clone = available.clone();
-                            col = col.child(
-                                div()
-                                    .flex()
-                                    .items_start()
-                                    .gap_2()
-                                    .child(div().w(px(76.0)).flex_shrink_0())
-                                    .child(self.team_agent_chips(
-                                        &available_clone,
-                                        &agent_id,
-                                        chrome,
-                                        &mono,
-                                        move |this, picked, _, cx| {
-                                            if let Some(slot) = this.swarm_role_agents.get_mut(idx)
-                                            {
-                                                *slot = picked.to_string();
-                                            }
-                                            if let Some(inp) = this.swarm_role_models.get(idx) {
-                                                inp.update(cx, |inp, cx| inp.clear(cx));
-                                            }
-                                            this.swarm_role_picker = None;
-                                            cx.notify();
-                                        },
-                                        cx,
-                                    )),
-                            );
-                        }
-                        if role_model_open {
-                            let pick_agent = agent_id.clone();
-                            col = col.child(
-                                div()
-                                    .flex()
-                                    .items_start()
-                                    .gap_2()
-                                    .child(div().w(px(76.0)).flex_shrink_0())
-                                    .child(self.render_model_presets(
-                                        &pick_agent,
-                                        chrome,
-                                        &mono,
-                                        move |this, picked, _, cx| {
-                                            if let Some(inp) = this.swarm_role_models.get(idx) {
-                                                inp.update(cx, |inp, cx| {
-                                                    inp.set_text(picked.to_string(), cx)
-                                                });
-                                            }
-                                            this.swarm_role_model_picker = None;
-                                            cx.notify();
-                                        },
-                                        cx,
-                                    )),
-                            );
-                        }
+                        col = col.child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(chrome.text_muted)
+                                .child(lang_text(
+                                    lang,
+                                    "Mapping enforced by Breso.",
+                                    "映射由 Breso 强制执行。",
+                                )),
+                        );
                     }
-                    col = col.child(
-                    div()
-                        .text_size(px(10.0))
-                        .text_color(chrome.text_muted)
-                        .child(lang_text(
-                            lang,
-                            "Coordinator only decomposes the goal and picks each member's role from the catalog. Breso starts every member with the Harness + model you assigned above for that role; Coordinator cannot override them. Workers run in isolated git worktrees on the shared Board.",
-                            "Coordinator 只负责拆解目标并从固定目录中为成员选择角色；Breso 严格按你为角色指定的 Harness + 模型启动成员，Coordinator 不能覆盖。Worker 在隔离 Git worktree 中运行并在共享 Board 协作。",
-                        )),
-                );
                 }
+                col = col.child(self.team_default_actions_row(TeamKind::Swarm, chrome, cx));
             }
         }
         col.into_any_element()

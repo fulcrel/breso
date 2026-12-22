@@ -54,19 +54,24 @@ pub fn load_tasks() -> Vec<PersistedTask> {
     let Ok(path) = tasks_file_path() else {
         return Vec::new();
     };
-    load_tasks_from_path(&path)
+    load_tasks_from_path(&path).unwrap_or_default()
 }
 
-fn load_tasks_from_path(path: &Path) -> Vec<PersistedTask> {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return Vec::new();
+fn load_tasks_from_path(path: &Path) -> Result<Vec<PersistedTask>, String> {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            eprintln!("[Breso] Failed reading {}: {err}", path.display());
+            return Err(format!("Failed reading {}: {err}", path.display()));
+        }
     };
     let mut tasks: Vec<PersistedTask> = match serde_json::from_str::<TasksFileCompat>(&raw) {
         Ok(TasksFileCompat::Versioned(v)) => v.tasks,
         Ok(TasksFileCompat::LegacyArray(arr)) => arr,
         Err(err) => {
             backup_corrupt_file(path, &err.to_string());
-            return Vec::new();
+            return Ok(Vec::new());
         }
     };
     let mut repaired = false;
@@ -86,7 +91,7 @@ fn load_tasks_from_path(path: &Path) -> Vec<PersistedTask> {
     if repaired {
         let _ = save_tasks_to_path(path, &tasks);
     }
-    tasks
+    Ok(tasks)
 }
 
 fn is_unambiguous_escape_garbage(s: &str) -> bool {
@@ -177,7 +182,7 @@ pub fn upsert_task(mut task: PersistedTask) -> Result<(), String> {
     }
     let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = tasks_file_path()?;
-    let mut tasks = load_tasks_from_path(&path);
+    let mut tasks = load_tasks_from_path(&path)?;
     if let Some(existing) = tasks.iter_mut().find(|t| t.id == task.id) {
         *existing = task;
     } else {
@@ -194,8 +199,14 @@ pub fn update_task_title(task_id: &str, title: &str, custom_title: bool) {
     let Ok(path) = tasks_file_path() else {
         return;
     };
-    let mut tasks = load_tasks_from_path(&path);
+    let Ok(mut tasks) = load_tasks_from_path(&path) else {
+        return;
+    };
     if let Some(existing) = tasks.iter_mut().find(|t| t.id == task_id) {
+        // Never allow an async auto-title write to clobber an explicit user rename.
+        if !custom_title && existing.custom_title {
+            return;
+        }
         existing.title = title.to_string();
         existing.custom_title = custom_title;
         let _ = save_tasks_to_path(&path, &tasks);
@@ -207,7 +218,9 @@ pub fn update_task_cwd(task_id: &str, cwd: &str) {
     let Ok(path) = tasks_file_path() else {
         return;
     };
-    let mut tasks = load_tasks_from_path(&path);
+    let Ok(mut tasks) = load_tasks_from_path(&path) else {
+        return;
+    };
     if let Some(existing) = tasks.iter_mut().find(|t| t.id == task_id) {
         existing.cwd = cwd.to_string();
         let _ = save_tasks_to_path(&path, &tasks);
@@ -219,7 +232,9 @@ pub fn cascade_delete_proxy_profile(profile_id: &str, fallback: &ProxyMode) {
     let Ok(path) = tasks_file_path() else {
         return;
     };
-    let mut tasks = load_tasks_from_path(&path);
+    let Ok(mut tasks) = load_tasks_from_path(&path) else {
+        return;
+    };
     let mut changed = false;
     for task in &mut tasks {
         if matches!(&task.proxy_mode, ProxyMode::Custom { profile_id: pid } if pid == profile_id) {
@@ -235,7 +250,7 @@ pub fn cascade_delete_proxy_profile(profile_id: &str, fallback: &ProxyMode) {
 pub fn reorder_tasks(ordered_ids: &[String]) -> Result<(), String> {
     let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = tasks_file_path()?;
-    let mut tasks = load_tasks_from_path(&path);
+    let mut tasks = load_tasks_from_path(&path)?;
     reorder_vec_by_ids(&mut tasks, ordered_ids);
     save_tasks_to_path(&path, &tasks)
 }
@@ -247,7 +262,7 @@ pub fn move_task_project(
 ) -> Result<Option<PersistedTask>, String> {
     let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = tasks_file_path()?;
-    let mut tasks = load_tasks_from_path(&path);
+    let mut tasks = load_tasks_from_path(&path)?;
     let mut found = None;
     for task in &mut tasks {
         if task.id == task_id {
@@ -283,7 +298,7 @@ pub fn remove_snapshot(task_id: &str) {
 pub fn remove_task(task_id: &str) -> Result<(), String> {
     let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = tasks_file_path()?;
-    let mut tasks = load_tasks_from_path(&path);
+    let mut tasks = load_tasks_from_path(&path)?;
     tasks.retain(|t| t.id != task_id);
     save_tasks_to_path(&path, &tasks)?;
     if let Ok(snap) = snapshot_file_path(task_id) {
@@ -295,7 +310,7 @@ pub fn remove_task(task_id: &str) -> Result<(), String> {
 pub fn remove_tasks_for_project(project_id: &str) -> Result<(), String> {
     let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = tasks_file_path()?;
-    let mut tasks = load_tasks_from_path(&path);
+    let mut tasks = load_tasks_from_path(&path)?;
     let removed_ids: Vec<String> = tasks
         .iter()
         .filter(|t| t.project_id == project_id)
@@ -389,7 +404,7 @@ mod tests {
         let raw_written = fs::read_to_string(&file).unwrap();
         assert!(raw_written.contains("\"schema_version\": 2"));
 
-        let loaded = load_tasks_from_path(&file);
+        let loaded = load_tasks_from_path(&file).unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].id, "task-1");
         assert_eq!(loaded[0].title, "Fix proxy timeout");
@@ -398,7 +413,7 @@ mod tests {
         // Legacy bare-array format still loads seamlessly
         let legacy_json = serde_json::to_string_pretty(&[task]).unwrap();
         fs::write(&file, legacy_json).unwrap();
-        let loaded_legacy = load_tasks_from_path(&file);
+        let loaded_legacy = load_tasks_from_path(&file).unwrap();
         assert_eq!(loaded_legacy.len(), 1);
         assert_eq!(loaded_legacy[0].id, "task-1");
 
@@ -419,7 +434,7 @@ mod tests {
             last_active_at: 1201,
         };
         save_tasks_to_path(&file, &[broken]).unwrap();
-        let repaired = load_tasks_from_path(&file);
+        let repaired = load_tasks_from_path(&file).unwrap();
         assert_eq!(repaired[0].title, "Antigravity (agy)");
         assert!(!repaired[0].custom_title);
 
@@ -462,7 +477,7 @@ mod tests {
             last_active_at: 1200,
         };
         save_tasks_to_path(&file, &[leaked]).unwrap();
-        let repaired = load_tasks_from_path(&file);
+        let repaired = load_tasks_from_path(&file).unwrap();
         assert_eq!(repaired[0].title, "Cline CLI");
         assert!(!repaired[0].custom_title);
         let raw = fs::read_to_string(&file).unwrap();

@@ -2189,14 +2189,32 @@ async fn write_input_to_session(
         return serde_json::json!({ "ok": false, "error": "Session is not running yet" });
     }
     if !text.is_empty() {
-        sess.write_bytes(text.as_bytes());
+        if let Err(err) =
+            sess.write_input(text.as_bytes(), crate::session_manager::InputOrigin::User)
+        {
+            let msg = match err {
+                crate::session_manager::WriteError::QueueFull => {
+                    "Input queue is full — retry shortly"
+                }
+                crate::session_manager::WriteError::Closed => "Session input is closed",
+            };
+            return serde_json::json!({ "ok": false, "error": msg });
+        }
     }
     if enter {
         if !text.is_empty() {
             // Brief gap so Claude Code / Codex / agy TUI finishes ingesting pasted text before Enter
             tokio::time::sleep(Duration::from_millis(45)).await;
         }
-        sess.write_bytes(b"\r");
+        if let Err(err) = sess.write_input(b"\r", crate::session_manager::InputOrigin::User) {
+            let msg = match err {
+                crate::session_manager::WriteError::QueueFull => {
+                    "Input queue is full — retry shortly"
+                }
+                crate::session_manager::WriteError::Closed => "Session input is closed",
+            };
+            return serde_json::json!({ "ok": false, "error": msg });
+        }
     }
     serde_json::json!({ "ok": true })
 }
@@ -2230,7 +2248,13 @@ fn write_key_to_session(shared: &ServerShared, sid: &str, key: &str) -> serde_js
     if !sess.is_live() {
         return serde_json::json!({ "ok": false, "error": "Session is stopped" });
     }
-    sess.write_bytes(seq);
+    if let Err(err) = sess.write_input(seq, crate::session_manager::InputOrigin::User) {
+        let msg = match err {
+            crate::session_manager::WriteError::QueueFull => "Input queue is full — retry shortly",
+            crate::session_manager::WriteError::Closed => "Session input is closed",
+        };
+        return serde_json::json!({ "ok": false, "error": msg });
+    }
     serde_json::json!({ "ok": true })
 }
 
@@ -2279,30 +2303,38 @@ async fn handle_websocket_upgrade(
         }
     };
 
-    // 2. CSWSH protection: if Origin header is present, its host must match Host header
+    // 2. CSWSH protection: if Origin header is present, it must parse and its host must match Host
     if let (Some(origin), Some(host)) = (req.headers.get("origin"), req.headers.get("host")) {
-        if let Ok(parsed) = url::Url::parse(origin) {
-            let origin_host = match (parsed.host_str(), parsed.port()) {
-                (Some(h), Some(p)) => format!("{h}:{p}"),
-                (Some(h), None) => h.to_string(),
-                _ => String::new(),
-            };
-            let host_only = host.split(':').next().unwrap_or(host);
-            let origin_only = parsed.host_str().unwrap_or("");
-            if !origin_host.eq_ignore_ascii_case(host)
-                && !origin_only.eq_ignore_ascii_case(host_only)
-            {
-                write_http_response(
-                    &mut stream,
-                    403,
-                    "Forbidden",
-                    "text/plain",
-                    &[],
-                    b"Origin mismatch",
-                )
-                .await;
-                return;
-            }
+        let Ok(parsed) = url::Url::parse(origin) else {
+            write_http_response(
+                &mut stream,
+                403,
+                "Forbidden",
+                "text/plain",
+                &[],
+                b"Invalid Origin",
+            )
+            .await;
+            return;
+        };
+        let origin_host = match (parsed.host_str(), parsed.port()) {
+            (Some(h), Some(p)) => format!("{h}:{p}"),
+            (Some(h), None) => h.to_string(),
+            _ => String::new(),
+        };
+        let host_only = host.split(':').next().unwrap_or(host);
+        let origin_only = parsed.host_str().unwrap_or("");
+        if !origin_host.eq_ignore_ascii_case(host) && !origin_only.eq_ignore_ascii_case(host_only) {
+            write_http_response(
+                &mut stream,
+                403,
+                "Forbidden",
+                "text/plain",
+                &[],
+                b"Origin mismatch",
+            )
+            .await;
+            return;
         }
     }
 
@@ -2413,6 +2445,7 @@ async fn run_ws_session(mut stream: TcpStream, device_id: String, shared: Arc<Se
     let mut output_rx: Option<tokio::sync::broadcast::Receiver<(u64, String)>> = None;
     let mut last_frame: Option<RemoteScreenFrame> = None;
     let mut frame_dirty = false;
+    let mut ws_buf: Vec<u8> = Vec::with_capacity(4096);
     let mut flush_tick = tokio::time::interval(Duration::from_millis(130));
     flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut sync_tick = tokio::time::interval(Duration::from_millis(1200));
@@ -2435,6 +2468,30 @@ async fn run_ws_session(mut stream: TcpStream, device_id: String, shared: Arc<Se
             let _ = ws_write_frame(&mut stream, 0x1, msg.as_bytes()).await;
             let _ = ws_write_frame(&mut stream, 0x8, &[]).await;
             break;
+        }
+
+        // Process any complete frame already buffered before awaiting the socket again.
+        let parsed = match try_parse_ws_frame(&mut ws_buf) {
+            WsParse::Frame(opcode, payload) => Some((opcode, payload)),
+            WsParse::Incomplete => None,
+            WsParse::Invalid => break,
+        };
+        if let Some((opcode, payload)) = parsed {
+            if !handle_ws_client_frame(
+                opcode,
+                payload,
+                &mut stream,
+                &shared,
+                &mut active_sid,
+                &mut output_rx,
+                &mut last_frame,
+                &mut frame_dirty,
+            )
+            .await
+            {
+                break;
+            }
+            continue;
         }
 
         tokio::select! {
@@ -2494,94 +2551,156 @@ async fn run_ws_session(mut stream: TcpStream, device_id: String, shared: Arc<Se
                     }
                 }
             }
-            frame_res = ws_read_frame(&mut stream) => {
-                let Some((opcode, payload)) = frame_res else {
-                    break;
-                };
-                match opcode {
-                    0x8 => {
-                        // Close
-                        let _ = ws_write_frame(&mut stream, 0x8, &[]).await;
-                        break;
-                    }
-                    0x9 => {
-                        // Ping -> Pong
-                        if ws_write_frame(&mut stream, 0xA, &payload).await.is_err() {
+            read_res = stream.read_buf(&mut ws_buf) => {
+                match read_res {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if ws_buf.len() > MAX_WS_BUFFER_BYTES {
                             break;
                         }
                     }
-                    0x1 => {
-                        let Ok(cmd) = serde_json::from_slice::<WsClientMsg>(&payload) else {
-                            continue;
-                        };
-                        match cmd {
-                            WsClientMsg::Ping => {
-                                let pong = serde_json::json!({ "type": "pong" }).to_string();
-                                if ws_write_frame(&mut stream, 0x1, pong.as_bytes()).await.is_err() {
-                                    break;
-                                }
-                            }
-                            WsClientMsg::Subscribe { session_id } => {
-                                active_sid = Some(session_id.clone());
-                                last_frame = None;
-                                frame_dirty = false;
-                                if let Some(sess) = shared.sessions.get(&session_id) {
-                                    output_rx = Some(sess.subscribe_output_notifier());
-                                    let frame = sess.serialize_remote_screen(220);
-                                    if let Some(msg) = build_screen_ws_message(&session_id, None, &frame) {
-                                        if ws_write_frame(&mut stream, 0x1, msg.as_bytes()).await.is_err() {
-                                            break;
-                                        }
-                                    }
-                                    last_frame = Some(frame);
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
                 }
             }
         }
     }
 }
 
-async fn ws_read_frame(stream: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
-    let mut hdr = [0u8; 2];
-    stream.read_exact(&mut hdr).await.ok()?;
-    let opcode = hdr[0] & 0x0F;
-    let masked = (hdr[1] & 0x80) != 0;
-    let len_byte = (hdr[1] & 0x7F) as u64;
+const MAX_WS_PAYLOAD_BYTES: usize = 256 * 1024;
+const MAX_WS_BUFFER_BYTES: usize = MAX_WS_PAYLOAD_BYTES + 64;
+
+enum WsParse {
+    Incomplete,
+    Frame(u8, Vec<u8>),
+    Invalid,
+}
+
+fn try_parse_ws_frame(buf: &mut Vec<u8>) -> WsParse {
+    if buf.len() < 2 {
+        return WsParse::Incomplete;
+    }
+    let opcode = buf[0] & 0x0F;
+    let masked = (buf[1] & 0x80) != 0;
+    let len_byte = (buf[1] & 0x7F) as u64;
+    let mut offset = 2usize;
     let payload_len = if len_byte <= 125 {
         len_byte as usize
     } else if len_byte == 126 {
-        let mut ext = [0u8; 2];
-        stream.read_exact(&mut ext).await.ok()?;
-        u16::from_be_bytes(ext) as usize
+        if buf.len() < offset + 2 {
+            return WsParse::Incomplete;
+        }
+        let len = u16::from_be_bytes([buf[offset], buf[offset + 1]]) as usize;
+        offset += 2;
+        len
     } else {
-        let mut ext = [0u8; 8];
-        stream.read_exact(&mut ext).await.ok()?;
-        u64::from_be_bytes(ext) as usize
+        if buf.len() < offset + 8 {
+            return WsParse::Incomplete;
+        }
+        let raw = u64::from_be_bytes([
+            buf[offset],
+            buf[offset + 1],
+            buf[offset + 2],
+            buf[offset + 3],
+            buf[offset + 4],
+            buf[offset + 5],
+            buf[offset + 6],
+            buf[offset + 7],
+        ]);
+        offset += 8;
+        if raw > MAX_WS_PAYLOAD_BYTES as u64 {
+            return WsParse::Invalid;
+        }
+        raw as usize
     };
-    if payload_len > 256 * 1024 {
-        return None;
+    if payload_len > MAX_WS_PAYLOAD_BYTES {
+        return WsParse::Invalid;
+    }
+    // Control frames must have payload <= 125 bytes (RFC 6455 section 5.5).
+    if opcode >= 0x8 && payload_len > 125 {
+        return WsParse::Invalid;
     }
     let mask_key = if masked {
-        let mut m = [0u8; 4];
-        stream.read_exact(&mut m).await.ok()?;
+        if buf.len() < offset + 4 {
+            return WsParse::Incomplete;
+        }
+        let m = [
+            buf[offset],
+            buf[offset + 1],
+            buf[offset + 2],
+            buf[offset + 3],
+        ];
+        offset += 4;
         Some(m)
     } else {
         None
     };
-    let mut payload = vec![0u8; payload_len];
-    if payload_len > 0 {
-        stream.read_exact(&mut payload).await.ok()?;
+    let total = match offset.checked_add(payload_len) {
+        Some(t) => t,
+        None => return WsParse::Invalid,
+    };
+    if buf.len() < total {
+        return WsParse::Incomplete;
     }
+    let mut payload = buf[offset..total].to_vec();
+    buf.drain(..total);
     if let Some(m) = mask_key {
         for (i, b) in payload.iter_mut().enumerate() {
             *b ^= m[i % 4];
         }
     }
-    Some((opcode, payload))
+    WsParse::Frame(opcode, payload)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_ws_client_frame(
+    opcode: u8,
+    payload: Vec<u8>,
+    stream: &mut TcpStream,
+    shared: &Arc<ServerShared>,
+    active_sid: &mut Option<String>,
+    output_rx: &mut Option<tokio::sync::broadcast::Receiver<(u64, String)>>,
+    last_frame: &mut Option<RemoteScreenFrame>,
+    frame_dirty: &mut bool,
+) -> bool {
+    match opcode {
+        0x8 => {
+            let _ = ws_write_frame(stream, 0x8, &[]).await;
+            return false;
+        }
+        0x9 => {
+            if ws_write_frame(stream, 0xA, &payload).await.is_err() {
+                return false;
+            }
+        }
+        0x1 => {
+            if let Ok(cmd) = serde_json::from_slice::<WsClientMsg>(&payload) {
+                match cmd {
+                    WsClientMsg::Ping => {
+                        let pong = serde_json::json!({ "type": "pong" }).to_string();
+                        if ws_write_frame(stream, 0x1, pong.as_bytes()).await.is_err() {
+                            return false;
+                        }
+                    }
+                    WsClientMsg::Subscribe { session_id } => {
+                        *active_sid = Some(session_id.clone());
+                        *last_frame = None;
+                        *frame_dirty = false;
+                        if let Some(sess) = shared.sessions.get(&session_id) {
+                            *output_rx = Some(sess.subscribe_output_notifier());
+                            let frame = sess.serialize_remote_screen(220);
+                            if let Some(msg) = build_screen_ws_message(&session_id, None, &frame) {
+                                if ws_write_frame(stream, 0x1, msg.as_bytes()).await.is_err() {
+                                    return false;
+                                }
+                            }
+                            *last_frame = Some(frame);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    true
 }
 
 async fn ws_write_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) -> std::io::Result<()> {
@@ -2849,6 +2968,27 @@ mod tests {
 
         // Second attempt with the same pairing code MUST fail (one-time consumption)
         assert!(auth.attempt_pair(&short, "Attacker", "9.9.9.9").is_err());
+    }
+
+    #[test]
+    fn ws_frame_parser_handles_fragmented_reads_masking_and_control_limits() {
+        // Masked text frame containing "hi" (mask [1, 2, 3, 4])
+        let full = [0x81u8, 0x82, 0x01, 0x02, 0x03, 0x04, b'h' ^ 1, b'i' ^ 2];
+        let mut buf = Vec::new();
+        for b in &full[..full.len() - 1] {
+            buf.push(*b);
+            assert!(matches!(try_parse_ws_frame(&mut buf), WsParse::Incomplete));
+        }
+        buf.push(*full.last().unwrap());
+        match try_parse_ws_frame(&mut buf) {
+            WsParse::Frame(0x1, payload) => assert_eq!(payload, b"hi"),
+            _ => panic!("expected complete text frame"),
+        }
+        assert!(buf.is_empty());
+
+        // Control frame (Ping) with extended length (>125 bytes) is invalid per RFC 6455.
+        let mut bad = vec![0x89u8, 126, 0x00, 0x7E];
+        assert!(matches!(try_parse_ws_frame(&mut bad), WsParse::Invalid));
     }
 
     #[test]

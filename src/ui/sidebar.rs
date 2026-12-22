@@ -23,18 +23,25 @@ impl BresoWorkspace {
         let chrome = self.chrome();
         let compact = self.config.sidebar_density == "compact";
         let all_sessions = self.all_session_infos();
-        let waiting_sessions: Vec<SessionInfo> = all_sessions
+        let filter_q = self.sidebar_filter.trim().to_lowercase();
+        let all_waiting_sessions: Vec<SessionInfo> = all_sessions
             .iter()
             .filter(|s| s.status == SessionStatus::Attention)
             .cloned()
             .collect();
-        let waiting_count = waiting_sessions.len();
+        let waiting_count = all_waiting_sessions.len();
+        let waiting_sessions: Vec<SessionInfo> = all_waiting_sessions
+            .into_iter()
+            .filter(|s| {
+                filter_q.is_empty()
+                    || s.title.to_lowercase().contains(&filter_q)
+                    || s.agent_name.to_lowercase().contains(&filter_q)
+            })
+            .collect();
         let running_count = all_sessions
             .iter()
             .filter(|s| s.status == SessionStatus::Running)
             .count();
-
-        let filter_q = self.sidebar_filter.trim().to_lowercase();
 
         // Group sessions by project_id preserving task order
         let mut sessions_by_project: HashMap<String, Vec<SessionInfo>> = HashMap::new();
@@ -290,8 +297,12 @@ impl BresoWorkspace {
                 }
             }));
 
-        // OpenBot-inspired `Needs You` auto-pinned section at the top whenever agents are waiting
-        if !waiting_sessions.is_empty() && cur_tab != SidebarFilterTab::Running {
+        // OpenBot-inspired `Needs You` auto-pinned section at the top whenever agents are waiting.
+        // Skip on the `Waiting` tab to avoid duplicating the filtered project tree below.
+        if !waiting_sessions.is_empty()
+            && cur_tab != SidebarFilterTab::Running
+            && cur_tab != SidebarFilterTab::Waiting
+        {
             let mut needs_col = div()
                 .mb_1p5()
                 .p_1p5()
@@ -1144,7 +1155,10 @@ impl BresoWorkspace {
                         )
                         .child(more_lbl),
                 );
-            } else if expanded && self.expanded_idle_projects.contains(&proj.id) {
+            } else if expanded
+                && self.expanded_idle_projects.contains(&proj.id)
+                && idle_shown > IDLE_FOLD_THRESHOLD
+            {
                 let lang = self.config.language;
                 let pid_col = proj.id.clone();
                 task_tree = task_tree.child(
@@ -1657,7 +1671,7 @@ impl BresoWorkspace {
             lang.t("Remove Project", "移除项目"),
             true,
             cx.listener(move |this, _, _w, cx| {
-                this.remove_project(&pid_rm, cx);
+                this.request_remove_project(&pid_rm, cx);
                 cx.stop_propagation();
             }),
         ))

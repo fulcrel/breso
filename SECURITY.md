@@ -23,7 +23,7 @@
   - Windows URL and file launching uses direct Win32 `ShellExecuteW` (`open` verb) rather than `cmd /C start`, preventing shell metacharacter command injection (`&`, `|`, `%VAR%`).
   - AppleScript handoff escapes backslashes, double quotes, and control characters (`\r`, `\n`, `\t`, NUL).
 - **Restricted Local Storage**:
-  - Config (`config.json`), task metadata (`tasks.json`), terminal snapshots (`snapshots/*.log`), and ephemeral per-session runtime files live inside user-private directories (`~/.config/breso/` on macOS/Linux, `%APPDATA%\Breso\` and `%LOCALAPPDATA%\Breso\` on Windows), created atomically with `0700`/`0600` permissions on Unix and never stored in world-accessible `/tmp`.
+  - Config (`config.json`), task metadata (`tasks.json`), terminal snapshots (`snapshots/*.log`), and ephemeral per-session runtime files live inside user-private directories (`~/.config/breso/` on macOS/Linux, `%APPDATA%\breso\` and `%LOCALAPPDATA%\breso\` on Windows), created atomically with `0700`/`0600` permissions on Unix and never stored in world-accessible `/tmp`.
 - **Pure Native GPU Rendering (Zero WebView)**: Breso renders directly via Rust GPUI (`Metal` on macOS, `DirectX 11` on Windows, `Vulkan` on Linux) with no embedded browser or WebView IPC bridge.
 
 ## Verify Zero Telemetry Yourself (10-Second Audit)

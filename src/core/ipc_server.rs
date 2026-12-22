@@ -248,18 +248,15 @@ impl IpcServer {
             pid: std::process::id(),
         };
         if let Some(parent) = endpoint_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            crate::platform::ensure_private_dir(parent)?;
         }
         let json = serde_json::to_string_pretty(&endpoint)
             .map_err(|e| format!("Failed serializing ipc.json: {e}"))?;
-        std::fs::write(&endpoint_path, json)
-            .map_err(|e| format!("Failed writing ipc.json: {e}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ =
-                std::fs::set_permissions(&endpoint_path, std::fs::Permissions::from_mode(0o600));
-        }
+        let tmp_path = endpoint_path.with_extension(format!("json.tmp.{}", uuid::Uuid::new_v4()));
+        crate::platform::write_private_file(&tmp_path, json.as_bytes())?;
+        crate::platform::atomic_rename_with_retry(&tmp_path, &endpoint_path).inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp_path);
+        })?;
 
         let (tx, rx) = mpsc::channel::<IpcEnvelope>();
         let stop = Arc::new(AtomicBool::new(false));
@@ -382,7 +379,9 @@ fn handle_ipc_conn(mut stream: TcpStream, expected_token: &str, tx: mpsc::Sender
             if k.eq_ignore_ascii_case("x-breso-token") {
                 token_ok = constant_time_eq(v.as_bytes(), expected_token.as_bytes());
             } else if k.eq_ignore_ascii_case("host") {
-                host_ok = v.starts_with("127.0.0.1") || v.starts_with("localhost");
+                let host_only = v.split(':').next().unwrap_or(v);
+                host_ok = host_only.eq_ignore_ascii_case("127.0.0.1")
+                    || host_only.eq_ignore_ascii_case("localhost");
             }
         }
     }

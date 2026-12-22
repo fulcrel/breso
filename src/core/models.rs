@@ -52,9 +52,6 @@ pub struct AgentPreset {
     /// Verified CLI arguments for resuming/continuing the most recent conversation in this cwd
     #[serde(default)]
     pub resume_args: Vec<String>,
-    /// Verified CLI arguments that open the CLI's native interactive session picker (e.g. `claude --resume`, `codex resume`)
-    #[serde(default)]
-    pub pick_args: Vec<String>,
     /// Short badge label displayed in sidebar rows (defaults to `id` / `command`)
     #[serde(default)]
     pub badge: Option<String>,
@@ -271,7 +268,7 @@ pub struct TerminalConfig {
     pub custom_command_template: Option<String>,
 }
 
-pub const CURRENT_CONFIG_SCHEMA_VERSION: u32 = 3;
+pub const CURRENT_CONFIG_SCHEMA_VERSION: u32 = 4;
 
 fn default_schema_version() -> u32 {
     CURRENT_CONFIG_SCHEMA_VERSION
@@ -483,6 +480,12 @@ pub struct AppConfig {
     /// Match on `(agent_id, model)`; `enabled: false` disables a built-in profile.
     #[serde(default)]
     pub auto_route_profiles: Vec<HarnessProfile>,
+    /// Saved default setup for new Workflow tasks.
+    #[serde(default)]
+    pub workflow_defaults: crate::team::WorkflowDefaults,
+    /// Saved default setup for new Swarm tasks.
+    #[serde(default)]
+    pub swarm_defaults: crate::team::SwarmDefaults,
 }
 
 pub fn default_terminal_theme() -> String {
@@ -525,10 +528,12 @@ impl Default for AppConfig {
             terminal_font_size: None,
             terminal_line_spacing: None,
             sidebar_density: default_sidebar_density(),
-            default_git_worktree: true,
+            default_git_worktree: false,
             desktop_notifications: true,
             remote_control: RemoteControlConfig::default(),
             auto_route_profiles: Vec::new(),
+            workflow_defaults: crate::team::WorkflowDefaults::default(),
+            swarm_defaults: crate::team::SwarmDefaults::default(),
         }
     }
 }
@@ -569,7 +574,6 @@ pub fn default_agent_presets() -> Vec<AgentPreset> {
             command: "claude".to_string(),
             args: Vec::new(),
             resume_args: vec!["--continue".to_string()],
-            pick_args: vec!["--resume".to_string()],
             badge: Some("claude".to_string()),
             accent_color: Some("#f59e0b".to_string()),
             hook_kind: AgentHookKind::ClaudeSettings,
@@ -587,7 +591,6 @@ pub fn default_agent_presets() -> Vec<AgentPreset> {
             command: "codex".to_string(),
             args: Vec::new(),
             resume_args: vec!["resume".to_string(), "--last".to_string()],
-            pick_args: vec!["resume".to_string()],
             badge: Some("codex".to_string()),
             accent_color: Some("#22c55e".to_string()),
             hook_kind: AgentHookKind::CodexNotify,
@@ -605,7 +608,6 @@ pub fn default_agent_presets() -> Vec<AgentPreset> {
             command: "gemini".to_string(),
             args: Vec::new(),
             resume_args: vec!["--resume".to_string(), "latest".to_string()],
-            pick_args: Vec::new(),
             badge: Some("gemini".to_string()),
             accent_color: Some("#38bdf8".to_string()),
             hook_kind: AgentHookKind::OscOnly,
@@ -623,7 +625,6 @@ pub fn default_agent_presets() -> Vec<AgentPreset> {
             command: "agy".to_string(),
             args: Vec::new(),
             resume_args: vec!["--continue".to_string()],
-            pick_args: Vec::new(),
             badge: Some("agy".to_string()),
             accent_color: Some("#60a5fa".to_string()),
             // Antigravity emits OSC 7501 working/blocked/done/error once Breso answers its query.
@@ -642,7 +643,6 @@ pub fn default_agent_presets() -> Vec<AgentPreset> {
             command: "opencode".to_string(),
             args: Vec::new(),
             resume_args: vec!["--continue".to_string()],
-            pick_args: Vec::new(),
             badge: Some("opencode".to_string()),
             accent_color: Some("#a78bfa".to_string()),
             // OpenCode reports OSC 7501 working/blocked and idle/done after the capability reply.
@@ -661,7 +661,6 @@ pub fn default_agent_presets() -> Vec<AgentPreset> {
             command: "pi".to_string(),
             args: Vec::new(),
             resume_args: vec!["--continue".to_string()],
-            pick_args: vec!["--resume".to_string()],
             badge: Some("pi".to_string()),
             accent_color: Some("#f09082".to_string()),
             // Pi reports OSC 7501 working/blocked/done/error/idle once Breso answers its query.
@@ -682,7 +681,6 @@ pub fn default_agent_presets() -> Vec<AgentPreset> {
             // `--continue` can fall back to the globally most recent session; exact folder
             // sessions are resolved from session-state and launched with `--resume=<id>`.
             resume_args: Vec::new(),
-            pick_args: vec!["--resume".to_string()],
             badge: Some("copilot".to_string()),
             accent_color: Some("#818cf8".to_string()),
             hook_kind: AgentHookKind::None,
@@ -702,7 +700,6 @@ pub fn default_agent_presets() -> Vec<AgentPreset> {
             // Local chats are resolved exactly per folder via `--resume <chatId>`; `--resume -1`
             // resumes the latest local chat for the cwd when the exact lookup is unavailable.
             resume_args: vec!["--resume".to_string(), "-1".to_string()],
-            pick_args: vec!["--resume".to_string()],
             badge: Some("cursor".to_string()),
             accent_color: Some("#94a3b8".to_string()),
             hook_kind: AgentHookKind::None,
@@ -721,7 +718,6 @@ pub fn default_agent_presets() -> Vec<AgentPreset> {
             args: Vec::new(),
             // Exact folder sessions are resolved from JSONL headers (`--resume <id>`).
             resume_args: vec!["--continue".to_string()],
-            pick_args: vec!["--resume".to_string()],
             badge: Some("qwen".to_string()),
             accent_color: Some("#6d6afc".to_string()),
             hook_kind: AgentHookKind::None,
@@ -742,7 +738,6 @@ pub fn default_agent_presets() -> Vec<AgentPreset> {
             // thread picker. `amp last` errors when this checkout has no previous thread, so
             // Breso does not force it for automatic resume and never cross-resumes folders.
             resume_args: Vec::new(),
-            pick_args: vec!["threads".to_string(), "continue".to_string()],
             badge: Some("amp".to_string()),
             accent_color: Some("#ff6b35".to_string()),
             hook_kind: AgentHookKind::None,
@@ -762,7 +757,6 @@ pub fn default_agent_presets() -> Vec<AgentPreset> {
             // Cline has no `--continue`; exact folder sessions are resolved via SQLite and
             // launched with `--id <session-id>` (empty preset args -> fresh when none matches).
             resume_args: Vec::new(),
-            pick_args: Vec::new(),
             badge: Some("cline".to_string()),
             accent_color: Some("#14b8a6".to_string()),
             hook_kind: AgentHookKind::None,
@@ -782,7 +776,6 @@ pub fn default_agent_presets() -> Vec<AgentPreset> {
             // Exact folder sessions are resolved from `kilo.db` (`--session <id>`); `--continue`
             // is the remote/fallback path documented to resume the current workspace session.
             resume_args: vec!["--continue".to_string()],
-            pick_args: Vec::new(),
             badge: Some("kilo".to_string()),
             accent_color: Some("#eab308".to_string()),
             hook_kind: AgentHookKind::None,
@@ -800,7 +793,6 @@ pub fn default_agent_presets() -> Vec<AgentPreset> {
             command: String::new(),
             args: Vec::new(),
             resume_args: Vec::new(),
-            pick_args: Vec::new(),
             badge: None,
             accent_color: Some("#4ade80".to_string()),
             hook_kind: AgentHookKind::None,
@@ -894,8 +886,6 @@ pub enum LaunchMode {
     Fresh,
     /// Continue the most recent conversation in this directory (auto-falls back to fresh if none exists)
     ContinueLast,
-    /// Open the agent CLI's native interactive history picker
-    PickHistory,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

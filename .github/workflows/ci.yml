@@ -44,10 +44,13 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rustfmt
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+
+      - name: Check Rust formatting (Windows)
+        run: cargo fmt -- --check
 
       - name: Run Rust clippy (Windows)
         run: cargo clippy --all-targets -- -D warnings

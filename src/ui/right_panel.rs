@@ -1648,7 +1648,8 @@ impl BresoWorkspace {
                                 } else {
                                     palette::surface_hover()
                                 })
-                                .cursor_pointer()
+                                .when(can_commit, |d| d.cursor_pointer())
+                                .when(!can_commit, |d| d.opacity(0.65))
                                 .flex()
                                 .justify_center()
                                 .text_size(px(11.0))
@@ -2927,7 +2928,17 @@ impl BresoWorkspace {
             let path_clone = entry.path.clone();
             let file_col = file_type_color(&entry.name);
 
-            if name_matches || is_dir {
+            let mut child_rows = Vec::new();
+            if expanded {
+                self.collect_file_tree_rows(&entry.path, depth + 1, filter_q, &mut child_rows, cx);
+            }
+            let show_row = if filter_q.is_empty() {
+                name_matches || is_dir
+            } else {
+                name_matches || !child_rows.is_empty()
+            };
+
+            if show_row {
                 let row = div()
                     .h(px(24.0))
                     .flex()
@@ -2997,9 +3008,7 @@ impl BresoWorkspace {
                 out.push(row);
             }
 
-            if expanded {
-                self.collect_file_tree_rows(&entry.path, depth + 1, filter_q, out, cx);
-            }
+            out.extend(child_rows);
         }
     }
 }

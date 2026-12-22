@@ -441,18 +441,12 @@ pub fn resolve_workflow_auto(
         .collect()
 }
 
-/// Resolve automatic routes for the Swarm Coordinator and all canonical roles.
-pub fn resolve_swarm_auto(
+/// Resolve automatic routes for the Swarm member roles only.
+pub fn resolve_swarm_auto_roles(
     available_agents: &[String],
     overrides: &[HarnessProfile],
-) -> SwarmAutoPlan {
+) -> Vec<(SwarmRole, AutoRouteOutcome)> {
     let profiles = merged_profiles(overrides);
-    let coordinator = select_best_filtered(
-        &coordinator_requirement(),
-        available_agents,
-        &profiles,
-        None,
-    );
     let mut roles = Vec::with_capacity(SWARM_ROLES.len());
     let mut implementer_agent: Option<String> = None;
     for role in SWARM_ROLES {
@@ -478,6 +472,22 @@ pub fn resolve_swarm_auto(
         };
         roles.push((role, outcome));
     }
+    roles
+}
+
+/// Resolve automatic routes for the Swarm Coordinator and all canonical roles.
+pub fn resolve_swarm_auto(
+    available_agents: &[String],
+    overrides: &[HarnessProfile],
+) -> SwarmAutoPlan {
+    let profiles = merged_profiles(overrides);
+    let coordinator = select_best_filtered(
+        &coordinator_requirement(),
+        available_agents,
+        &profiles,
+        None,
+    );
+    let roles = resolve_swarm_auto_roles(available_agents, overrides);
     SwarmAutoPlan { coordinator, roles }
 }
 
@@ -547,6 +557,15 @@ mod tests {
             (review.agent_id.as_str(), review.model.as_str()),
             ("claude", "")
         );
+    }
+
+    #[test]
+    fn role_only_resolution_matches_the_roles_inside_full_swarm_plan() {
+        let available = installed(&["claude", "codex", "gemini"]);
+        let full = resolve_swarm_auto(&available, &[]);
+        let roles = resolve_swarm_auto_roles(&available, &[]);
+        assert_eq!(roles, full.roles);
+        assert_eq!(roles.len(), SWARM_ROLES.len());
     }
 
     #[test]

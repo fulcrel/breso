@@ -2116,6 +2116,7 @@ impl Render for TerminalView {
                     .border_1()
                     .border_color(palette::border_strong())
                     .shadow_md()
+                    .on_mouse_down(MouseButton::Left, |_, _w, cx| cx.stop_propagation())
                     .child(div().flex_1().child(self.search_input.clone()))
                     .child(
                         div()

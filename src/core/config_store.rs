@@ -9,6 +9,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 static LAST_RECOVERY_NOTICE: Mutex<Option<String>> = Mutex::new(None);
+static CONFIG_LOCK: Mutex<()> = Mutex::new(());
+/// Guards against clobbering an unreadable config.json (permission/lock error) with defaults.
+static CONFIG_LOAD_FAILED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 pub fn take_last_recovery_notice() -> Option<String> {
     LAST_RECOVERY_NOTICE
@@ -22,13 +26,34 @@ pub fn config_file_path() -> Result<PathBuf, String> {
 }
 
 pub fn load_config() -> AppConfig {
+    let _guard = CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = match config_file_path() {
         Ok(p) => p,
         Err(_) => return AppConfig::default(),
     };
 
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return AppConfig::default();
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => {
+            CONFIG_LOAD_FAILED.store(false, std::sync::atomic::Ordering::Release);
+            raw
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            CONFIG_LOAD_FAILED.store(false, std::sync::atomic::Ordering::Release);
+            return AppConfig::default();
+        }
+        Err(err) => {
+            CONFIG_LOAD_FAILED.store(true, std::sync::atomic::Ordering::Release);
+            *LAST_RECOVERY_NOTICE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(format!(
+                "Could not read {} ({err}); saves are paused to prevent overwriting it",
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("config.json")
+            ));
+            eprintln!("[Breso] Failed reading {}: {err}", path.display());
+            return AppConfig::default();
+        }
     };
 
     let mut cfg: AppConfig = match serde_json::from_str(&raw) {
@@ -43,9 +68,9 @@ pub fn load_config() -> AppConfig {
 }
 
 fn migrate_config(cfg: &mut AppConfig) {
-    if cfg.schema_version < 3 {
-        // Schema v3: Git worktree isolation is now the recommended default for new tasks.
-        cfg.default_git_worktree = true;
+    if cfg.schema_version < 4 {
+        // Schema v4: Worktree isolation is opt-in; new local Git tasks run in the project folder by default.
+        cfg.default_git_worktree = false;
     }
     ensure_defaults(cfg);
 }
@@ -55,8 +80,17 @@ pub fn backup_corrupt_file(path: &Path, reason: &str) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let backup = path.with_extension(format!("json.corrupt.{ts}"));
-    let _ = fs::copy(path, &backup);
+    let mut backup = path.with_extension(format!("json.corrupt.{ts}"));
+    if backup.exists() {
+        backup = path.with_extension(format!("json.corrupt.{ts}.{}", uuid::Uuid::new_v4()));
+    }
+    if let Err(err) = fs::copy(path, &backup) {
+        eprintln!(
+            "[Breso] Failed backing up {} to {}: {err}",
+            path.display(),
+            backup.display()
+        );
+    }
     let notice = format!(
         "Recovered {} (backup saved to {})",
         path.file_name()
@@ -78,6 +112,13 @@ pub fn backup_corrupt_file(path: &Path, reason: &str) {
 }
 
 pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
+    let _guard = CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if CONFIG_LOAD_FAILED.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(
+            "Refusing to overwrite config.json because the previous load failed due to an I/O error"
+                .to_string(),
+        );
+    }
     let path = config_file_path()?;
     if let Some(parent) = path.parent() {
         platform::ensure_private_dir(parent)?;
@@ -117,9 +158,6 @@ pub fn ensure_defaults(cfg: &mut AppConfig) {
                     }
                     if existing.resume_args.is_empty() && !preset.resume_args.is_empty() {
                         existing.resume_args = preset.resume_args;
-                    }
-                    if existing.pick_args.is_empty() && !preset.pick_args.is_empty() {
-                        existing.pick_args = preset.pick_args;
                     }
                     if existing.install_command.is_none() {
                         existing.install_command = preset.install_command;
@@ -168,7 +206,6 @@ fn is_untouched_legacy_aider(a: &AgentPreset) -> bool {
         && a.command == "aider"
         && a.args.is_empty()
         && a.resume_args.is_empty()
-        && a.pick_args.is_empty()
         && a.badge.as_deref() == Some("aider")
         && a.hook_kind == AgentHookKind::None
         && !a.hidden
@@ -229,25 +266,67 @@ mod tests {
         let goose: &AgentPreset = cfg.agents.iter().find(|a| a.id == "goose").unwrap();
         assert_eq!(goose.display_badge(), "goose");
         assert!(!goose.builtin);
+        assert!(!cfg.workflow_defaults.manual);
+        assert!(cfg.workflow_defaults.stages.is_empty());
+        assert_eq!(cfg.swarm_defaults.mode, crate::team::SwarmSetupMode::Auto);
+        assert!(cfg.swarm_defaults.coordinator_agent.is_empty());
     }
+
     #[test]
-    fn schema_v2_migrates_worktree_default_on_but_v3_choice_is_preserved() {
-        let mut old = AppConfig {
-            schema_version: 2,
-            default_git_worktree: false,
+    fn team_defaults_roundtrip_without_changing_existing_config_fields() {
+        let cfg = AppConfig {
+            workflow_defaults: crate::team::WorkflowDefaults {
+                manual: true,
+                stages: vec![
+                    crate::team::StageConfig {
+                        agent_id: "claude".into(),
+                        model: "opus".into(),
+                    },
+                    crate::team::StageConfig {
+                        agent_id: "codex".into(),
+                        model: String::new(),
+                    },
+                    crate::team::StageConfig {
+                        agent_id: "claude".into(),
+                        model: String::new(),
+                    },
+                ],
+            },
+            swarm_defaults: crate::team::SwarmDefaults {
+                mode: crate::team::SwarmSetupMode::CoordinatorOnly,
+                coordinator_agent: "claude".into(),
+                coordinator_model: "sonnet".into(),
+                role_configs: Vec::new(),
+            },
             ..Default::default()
         };
-        migrate_config(&mut old);
-        assert_eq!(old.schema_version, CURRENT_CONFIG_SCHEMA_VERSION);
-        assert!(old.default_git_worktree);
+        let raw = serde_json::to_string_pretty(&cfg).expect("serialize");
+        let loaded: AppConfig = serde_json::from_str(&raw).expect("deserialize");
+        assert_eq!(loaded.workflow_defaults, cfg.workflow_defaults);
+        assert_eq!(loaded.swarm_defaults, cfg.swarm_defaults);
+        assert_eq!(loaded.default_git_worktree, cfg.default_git_worktree);
+    }
+    #[test]
+    fn schema_v4_migrates_worktree_default_off_and_preserves_explicit_choice() {
+        for old_schema in [2, 3] {
+            let mut old = AppConfig {
+                schema_version: old_schema,
+                default_git_worktree: true,
+                ..Default::default()
+            };
+            migrate_config(&mut old);
+            assert_eq!(old.schema_version, CURRENT_CONFIG_SCHEMA_VERSION);
+            assert!(!old.default_git_worktree);
+        }
 
         let mut current = AppConfig {
-            schema_version: 3,
-            default_git_worktree: false,
+            schema_version: CURRENT_CONFIG_SCHEMA_VERSION,
+            default_git_worktree: true,
             ..Default::default()
         };
         migrate_config(&mut current);
-        assert!(!current.default_git_worktree);
+        assert!(current.default_git_worktree);
+        assert!(!AppConfig::default().default_git_worktree);
     }
 
     #[test]
@@ -262,7 +341,6 @@ mod tests {
             command: "aider".to_string(),
             args: Vec::new(),
             resume_args: Vec::new(),
-            pick_args: Vec::new(),
             badge: Some("aider".to_string()),
             accent_color: Some("#f472b6".to_string()),
             hook_kind: AgentHookKind::None,
@@ -284,7 +362,6 @@ mod tests {
             command: "aider".to_string(),
             args: vec!["--model".to_string(), "x".to_string()],
             resume_args: Vec::new(),
-            pick_args: Vec::new(),
             badge: Some("aider".to_string()),
             accent_color: None,
             hook_kind: AgentHookKind::None,
@@ -331,15 +408,10 @@ mod tests {
         }
         let copilot = cfg.agents.iter().find(|a| a.id == "copilot").unwrap();
         assert!(copilot.resume_args.is_empty());
-        assert_eq!(copilot.pick_args, vec!["--resume".to_string()]);
         let cline = cfg.agents.iter().find(|a| a.id == "cline").unwrap();
         assert!(cline.resume_args.is_empty());
         let amp = cfg.agents.iter().find(|a| a.id == "amp").unwrap();
         assert!(amp.resume_args.is_empty());
-        assert_eq!(
-            amp.pick_args,
-            vec!["threads".to_string(), "continue".to_string()]
-        );
         assert_eq!(cfg.agents.last().map(|a| a.id.as_str()), Some("shell"));
     }
 }

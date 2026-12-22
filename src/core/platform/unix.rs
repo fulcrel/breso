@@ -17,7 +17,14 @@ pub fn default_shell() -> String {
     std::env::var("SHELL")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "/bin/zsh".to_string())
+        .unwrap_or_else(|| {
+            for candidate in ["/bin/zsh", "/bin/bash", "/bin/sh"] {
+                if Path::new(candidate).exists() {
+                    return candidate.to_string();
+                }
+            }
+            "/bin/sh".to_string()
+        })
 }
 
 pub fn detect_available_shells() -> Vec<(String, String)> {
@@ -457,5 +464,11 @@ impl ProcessGuardInner {
                 }
             }
         }
+    }
+}
+
+impl Drop for ProcessGuardInner {
+    fn drop(&mut self) {
+        self.terminate();
     }
 }

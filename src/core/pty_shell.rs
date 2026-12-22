@@ -1784,6 +1784,13 @@ fn build_powershell_command(
     Ok(cmd)
 }
 
+/// Escape a value placed inside `set "KEY=VALUE"` in a Windows `cmd.exe` bootstrap script.
+/// Strips line breaks / double quotes (which can break out of quotes) and doubles `%` so
+/// environment variables are not unexpectedly expanded.
+fn cmd_escape_set_value(value: &str) -> String {
+    value.replace(['\r', '\n', '"'], "").replace('%', "%%")
+}
+
 pub fn build_cmd_bootstrap_script(
     p: &ShellLaunchParams<'_>,
     hook_extra_args: &[String],
@@ -1793,7 +1800,7 @@ pub fn build_cmd_bootstrap_script(
     if router_wired {
         if let Some(port) = p.local_proxy_port {
             let local_url = format!("http://127.0.0.1:{port}");
-            let no_proxy = p.no_proxy_rules.join(",");
+            let no_proxy = cmd_escape_set_value(&p.no_proxy_rules.join(","));
             for key in [
                 "HTTP_PROXY",
                 "HTTPS_PROXY",
@@ -1821,7 +1828,7 @@ pub fn build_cmd_bootstrap_script(
         }
     }
     if let Some(ca) = p.ca_cert_path {
-        let trimmed = ca.trim();
+        let trimmed = cmd_escape_set_value(ca.trim());
         if !trimmed.is_empty() {
             bat.push_str(&format!(
                 "set \"NODE_EXTRA_CA_CERTS={trimmed}\"\r\nset \"SSL_CERT_FILE={trimmed}\"\r\nset \"REQUESTS_CA_BUNDLE={trimmed}\"\r\n"
@@ -1830,7 +1837,8 @@ pub fn build_cmd_bootstrap_script(
     }
     for (k, v) in &p.agent.custom_env {
         if is_valid_env_key(k) {
-            bat.push_str(&format!("set \"{k}={v}\"\r\n"));
+            let safe_v = cmd_escape_set_value(v);
+            bat.push_str(&format!("set \"{k}={safe_v}\"\r\n"));
         }
     }
     if !p.cwd.trim().is_empty() {
@@ -2216,8 +2224,14 @@ pub(crate) fn build_ssh_remote_script(
         format!("{init}; exec \"${{SHELL:-/bin/sh}}\" -l")
     } else if !p.agent.command.trim().is_empty() {
         let mut parts = vec![remote_ssh::posix_single_quote(p.agent.command.trim())];
-        let args = p.override_args.unwrap_or(&p.agent.args);
-        for a in args {
+        let args = if let Some(resume) = p.override_args.filter(|a| !a.is_empty()) {
+            let mut merged = p.agent.args.clone();
+            merged.extend_from_slice(resume);
+            merged
+        } else {
+            p.agent.args.clone()
+        };
+        for a in &args {
             parts.push(remote_ssh::posix_single_quote(a));
         }
         let mut cmd_str = parts.join(" ");
@@ -2255,10 +2269,16 @@ pub(crate) fn build_ssh_remote_script(
         let tmux_proxy_sync = if let Some(rp) = remote_proxy_port {
             let url = format!("http://127.0.0.1:{rp}");
             let q = remote_ssh::posix_single_quote(&url);
+            let no_proxy = remote_ssh::posix_single_quote(&p.no_proxy_rules.join(","));
             format!(
                 "tmux set-environment -t {tmux_name} HTTP_PROXY {q} 2>/dev/null; \
                  tmux set-environment -t {tmux_name} HTTPS_PROXY {q} 2>/dev/null; \
-                 tmux set-environment -t {tmux_name} ALL_PROXY {q} 2>/dev/null; "
+                 tmux set-environment -t {tmux_name} ALL_PROXY {q} 2>/dev/null; \
+                 tmux set-environment -t {tmux_name} http_proxy {q} 2>/dev/null; \
+                 tmux set-environment -t {tmux_name} https_proxy {q} 2>/dev/null; \
+                 tmux set-environment -t {tmux_name} all_proxy {q} 2>/dev/null; \
+                 tmux set-environment -t {tmux_name} NO_PROXY {no_proxy} 2>/dev/null; \
+                 tmux set-environment -t {tmux_name} no_proxy {no_proxy} 2>/dev/null; "
             )
         } else {
             String::new()
@@ -3084,5 +3104,13 @@ mod tests {
             SessionLookup::NotFound
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn escapes_cmd_set_values_safely() {
+        assert_eq!(
+            cmd_escape_set_value("foo\" & echo pwn\r\n%PATH%"),
+            "foo & echo pwn%%PATH%%"
+        );
     }
 }

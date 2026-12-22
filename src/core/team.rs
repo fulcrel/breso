@@ -165,6 +165,41 @@ pub struct SwarmRoleConfig {
     pub model: String,
 }
 
+/// How the Swarm setup form chooses the Coordinator and member roles.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SwarmSetupMode {
+    /// Breso auto-routes the Coordinator and every canonical role.
+    #[default]
+    Auto,
+    /// User picks the Coordinator; Breso auto-routes every member role.
+    CoordinatorOnly,
+    /// User explicitly assigns the Coordinator and every canonical role.
+    Manual,
+}
+
+/// Saved default setup for new Workflow tasks (applied only at creation time).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkflowDefaults {
+    #[serde(default)]
+    pub manual: bool,
+    #[serde(default)]
+    pub stages: Vec<StageConfig>,
+}
+
+/// Saved default setup for new Swarm tasks (applied only at creation time).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SwarmDefaults {
+    #[serde(default)]
+    pub mode: SwarmSetupMode,
+    #[serde(default)]
+    pub coordinator_agent: String,
+    #[serde(default)]
+    pub coordinator_model: String,
+    #[serde(default)]
+    pub role_configs: Vec<SwarmRoleConfig>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TeamRun {
     pub id: String,
@@ -567,7 +602,15 @@ pub fn normalize_swarm_role(raw: &str) -> SwarmRole {
         || lower.contains("explore")
     {
         SwarmRole::Researcher
-    } else if lower.contains("doc") || lower.contains("writer") || lower.contains("readme") {
+    } else if lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| {
+            matches!(
+                tok,
+                "doc" | "docs" | "documentation" | "document" | "writer" | "readme"
+            )
+        })
+    {
         SwarmRole::Docs
     } else {
         SwarmRole::Implementer
@@ -1101,16 +1144,39 @@ fn now_secs() -> u64 {
     crate::session_manager::now_epoch_ms() / 1000
 }
 
+static TEAM_STORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static TEAMS_LOAD_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn load_runs() -> Vec<TeamRun> {
+    let _guard = TEAM_STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(path) = runs_file_path() else {
         return Vec::new();
     };
-    load_runs_from(&path)
+    match load_runs_from(&path) {
+        Ok(runs) => {
+            TEAMS_LOAD_FAILED.store(false, std::sync::atomic::Ordering::Release);
+            runs
+        }
+        Err(err) => {
+            TEAMS_LOAD_FAILED.store(true, std::sync::atomic::Ordering::Release);
+            eprintln!("[Breso] Failed loading {}: {err}", path.display());
+            Vec::new()
+        }
+    }
 }
 
 pub fn save_runs(runs: &[TeamRun]) {
+    let _guard = TEAM_STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if TEAMS_LOAD_FAILED.load(std::sync::atomic::Ordering::Acquire) {
+        eprintln!(
+            "[Breso] Refusing to overwrite teams.json because the previous load failed due to an I/O error"
+        );
+        return;
+    }
     if let Ok(path) = runs_file_path() {
-        let _ = save_runs_to(&path, runs);
+        if let Err(err) = save_runs_to(&path, runs) {
+            eprintln!("[Breso] Failed saving {}: {err}", path.display());
+        }
     }
 }
 
@@ -1118,24 +1184,31 @@ fn runs_file_path() -> Result<PathBuf, String> {
     Ok(crate::platform::config_root_dir().join("teams.json"))
 }
 
-fn load_runs_from(path: &Path) -> Vec<TeamRun> {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return Vec::new();
+fn load_runs_from(path: &Path) -> Result<Vec<TeamRun>, String> {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(format!("read error: {err}")),
     };
-    serde_json::from_str::<Vec<TeamRun>>(&raw).unwrap_or_else(|_| {
-        let _ = fs::rename(path, path.with_extension("json.corrupt"));
-        Vec::new()
-    })
+    match serde_json::from_str::<Vec<TeamRun>>(&raw) {
+        Ok(runs) => Ok(runs),
+        Err(err) => {
+            crate::config_store::backup_corrupt_file(path, &err.to_string());
+            Ok(Vec::new())
+        }
+    }
 }
 
 fn save_runs_to(path: &Path, runs: &[TeamRun]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        crate::platform::ensure_private_dir(parent)?;
     }
     let raw = serde_json::to_string_pretty(runs).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, raw).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension(format!("json.tmp.{}", uuid::Uuid::new_v4()));
+    crate::platform::write_private_file(&tmp, raw.as_bytes())?;
+    crate::platform::atomic_rename_with_retry(&tmp, path).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })?;
     Ok(())
 }
 
@@ -1150,6 +1223,32 @@ mod tests {
         assert_eq!(model_args("codex", "gpt-5.4"), vec!["--model", "gpt-5.4"]);
         assert!(model_args("claude", "bad model").is_empty());
         assert!(model_args("claude", "--flag").is_empty());
+    }
+
+    #[test]
+    fn swarm_setup_mode_defaults_to_auto_and_roundtrips_snake_case() {
+        assert_eq!(SwarmSetupMode::default(), SwarmSetupMode::Auto);
+        for (mode, wire) in [
+            (SwarmSetupMode::Auto, "\"auto\""),
+            (SwarmSetupMode::CoordinatorOnly, "\"coordinator_only\""),
+            (SwarmSetupMode::Manual, "\"manual\""),
+        ] {
+            assert_eq!(serde_json::to_string(&mode).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<SwarmSetupMode>(wire).unwrap(), mode);
+        }
+        let defaults = SwarmDefaults::default();
+        assert_eq!(defaults.mode, SwarmSetupMode::Auto);
+        assert!(defaults.coordinator_agent.is_empty());
+        assert!(defaults.role_configs.is_empty());
+    }
+
+    #[test]
+    fn normalize_swarm_role_does_not_map_docker_to_docs() {
+        assert_eq!(normalize_swarm_role("docker"), SwarmRole::Implementer);
+        assert_eq!(normalize_swarm_role("Dockerfile"), SwarmRole::Implementer);
+        assert_eq!(normalize_swarm_role("docs"), SwarmRole::Docs);
+        assert_eq!(normalize_swarm_role("documentation"), SwarmRole::Docs);
+        assert_eq!(normalize_swarm_role("README"), SwarmRole::Docs);
     }
 
     #[test]
@@ -1367,7 +1466,7 @@ mod tests {
         run.record_board("Coordinator", "brief", "hello", None, 50);
         let runs = vec![run];
         save_runs_to(&path, &runs).unwrap();
-        let mut loaded = load_runs_from(&path);
+        let mut loaded = load_runs_from(&path).unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].goal, "ship feature");
         assert_eq!(loaded[0].board.len(), 1);
@@ -1431,7 +1530,7 @@ mod tests {
         run.record_board("@impl", "question", "Merge now?", Some("s1".into()), 45);
         let runs = vec![run];
         save_runs_to(&path, &runs).unwrap();
-        let mut loaded = load_runs_from(&path);
+        let mut loaded = load_runs_from(&path).unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(
             loaded[0].pending_question.as_ref().map(|q| q.id.as_str()),

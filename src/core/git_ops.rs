@@ -61,7 +61,16 @@ pub fn read_git_repo_status(cwd: &str) -> GitRepoStatus {
 
     // 1) Branch + ahead/behind + staged files in a single `git status --porcelain=v1 -b` call
     if let Ok(out) = bg_cmd("git")
-        .args(["-C", cwd, "status", "--porcelain=v1", "-b", "-uall"])
+        .args([
+            "-C",
+            cwd,
+            "-c",
+            "core.quotepath=false",
+            "status",
+            "--porcelain=v1",
+            "-b",
+            "-uall",
+        ])
         .output()
     {
         if out.status.success() {
@@ -245,6 +254,9 @@ pub fn git_commit_selected(
 
     let mut commit = bg_cmd("git");
     commit.args(["-C", cwd, "commit"]);
+    if !rel_paths.is_empty() {
+        commit.arg("--only");
+    }
     if amend {
         commit.arg("--amend");
         if trimmed_msg.is_empty() {
@@ -254,6 +266,12 @@ pub fn git_commit_selected(
         }
     } else {
         commit.args(["-m", trimmed_msg]);
+    }
+    if !rel_paths.is_empty() {
+        commit.arg("--");
+        for p in rel_paths {
+            commit.arg(p);
+        }
     }
 
     let commit_out = match commit.output() {
@@ -370,14 +388,42 @@ pub fn git_discard_paths(cwd: &str, items: &[(String, ChangeKind)]) -> GitCmdOut
                 format!("Refusing unsafe path outside repository: {rel}"),
             );
         }
-        // Check whether this path exists in HEAD
-        let in_head = bg_cmd("git")
+        // Distinguish "not in HEAD" (exit 128 on missing path, or unborn HEAD) from git invocation/lock errors
+        // so we never delete a tracked file when git itself fails.
+        let cat_out = match bg_cmd("git")
             .args(["-C", cwd, "cat-file", "-e", &format!("HEAD:{rel}")])
             .output()
-            .is_ok_and(|o| o.status.success());
-        if in_head {
+        {
+            Ok(o) => o,
+            Err(e) => {
+                return cmd_err(
+                    command_display,
+                    format!("Failed to inspect HEAD for {rel}: {e}"),
+                );
+            }
+        };
+        if cat_out.status.success() {
             tracked_paths.push(rel.clone());
         } else {
+            let cat_err = String::from_utf8_lossy(&cat_out.stderr);
+            let missing_from_head = cat_err.contains("not in 'HEAD'")
+                || cat_err.contains("does not exist in 'HEAD'")
+                || cat_err.contains("invalid object name 'HEAD'")
+                || cat_err.contains("Not a valid object name HEAD");
+            if !missing_from_head {
+                let ls_out = bg_cmd("git")
+                    .args(["-C", cwd, "ls-files", "--error-unmatch", "--", rel])
+                    .output();
+                let is_tracked_in_index = ls_out.as_ref().is_ok_and(|o| o.status.success());
+                if is_tracked_in_index {
+                    let detail = if cat_err.trim().is_empty() {
+                        format!("Refusing to delete tracked file {rel} because HEAD lookup failed")
+                    } else {
+                        format!("Refusing to delete tracked file {rel}: {}", cat_err.trim())
+                    };
+                    return cmd_err(command_display, detail);
+                }
+            }
             remove_paths.push(rel.clone());
         }
     }

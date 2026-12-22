@@ -10,8 +10,33 @@ permissions:
   contents: write
 
 jobs:
+  verify:
+    name: Format, Clippy & Test Gate (macOS)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt -- --check
+
+      - name: Run clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test
+
   build-macos:
     name: Build macOS Bundle (${{ matrix.target }})
+    needs: [verify]
     runs-on: macos-latest
     strategy:
       fail-fast: false
@@ -43,6 +68,7 @@ jobs:
 
   build-windows:
     name: Build Windows Bundle (${{ matrix.target }})
+    needs: [verify]
     runs-on: windows-latest
     strategy:
       fail-fast: false
@@ -74,7 +100,7 @@ jobs:
 
   publish-draft:
     name: Publish Draft Release
-    needs: [build-macos, build-windows]
+    needs: [verify, build-macos, build-windows]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
     steps:
@@ -107,11 +133,11 @@ jobs:
 
             ### Highlights
             - **Native GPU Multi-Agent Workspace**: Metal (macOS) / DirectX 11 (Windows) / Vulkan (Linux), 0 Hz idle CPU, native CJK IME, project-grouped Mission Control & Waiting Inbox, broadcast, and strict per-folder session resume across 12 CLI agents.
-            - **Isolated Demo Mode**: `Breso --demo` launches a zero-config synthetic fleet showcase without touching real config, tasks, or projects.
-            - **Credential-Safe Auto Titles**: Passwords and API keys entered at CLI auth prompts are never used or persisted as task titles; leaked legacy auto-titles are repaired on load.
-            - **Zero-Server Mobile Remote Control**: 1-click QR scan PWA with `/api/health` reachability verification (`localhost.run` + `cloudflared` fallback), plus `Settings → Mobile Remote` stable channels (**Tailscale**, **Cloudflare Fixed Domain**, and **Custom Fixed Port** for `frp` / `ngrok` / `Caddy` / `Nginx`).
-            - **Zero-Server Remote SSH & Git Worktree**: Connect to SSH hosts via `~/.ssh/config` + OS Keychain/Credential Manager (`SSH_ASKPASS`), optional Git Worktree isolation, per-task companion shell, and local CLI IPC (`Breso list|new|send|tail|focus`).
-            - **Orthogonal `Changes` / `Links` / `Files` Drawer**: Unified Diff, Quick Commit/Push/PR, syntax highlighting, Markdown/JSON preview, local HTML preview server, and per-session hot-switchable HTTP/SOCKS5 proxy router.
+            - **Lightweight Team Orchestration (Workflow + Swarm)**: Create fixed `Plan → Run → Review` Workflows or Coordinator-driven Swarms from the unified New Task dialog, with deterministic Auto / Coordinator-only / Manual routing, reusable defaults (`config.json`), blocking decision gates (`team ask`/`answer`), safe conflict-aborting branch merges, and durable Swarm `summary.md` closeouts.
+            - **Default Local Folder Execution (Schema v4)**: New local Git tasks run directly in the project folder by default (`default_git_worktree = false`), keeping Worktree isolation available per task or as a global setting.
+            - **Isolated Demo Mode & Credential-Safe Titles**: `Breso --demo` launches a zero-config synthetic fleet showcase; auto-title detection blocks passwords/API keys/tokens and repairs leaked legacy titles.
+            - **Zero-Server Mobile Remote Control**: 1-click QR scan PWA with `/api/health` verification, cancel-safe WebSocket framing, workspace-scoped diff/file reads (local and SSH), `localhost.run` + `cloudflared` fallback, and stable channels (**Tailscale**, **Cloudflare Fixed Domain**, **Custom Fixed Port**).
+            - **Zero-Server Remote SSH, Companion Shell & IPC**: OpenSSH + OS Keychain/Credential Manager (`SSH_ASKPASS`), per-task companion shell, orthogonal `Changes` / `Links` / `Files` drawer, hot-switchable HTTP/SOCKS5 proxy router, and local CLI IPC (`Breso list|new|send|broadcast|ack|events|wait|tail|focus|team post|ask|answer`, `--skill`).
 
             ### Downloads
             - **macOS (Apple Silicon)**: `Breso_*_aarch64.dmg`

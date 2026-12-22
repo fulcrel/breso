@@ -1105,9 +1105,22 @@ pub fn read_git_file_diff(
         });
     }
 
-    // Untracked / brand new file: synthesize an all-green added diff from file content
+    // Untracked / brand new file: synthesize an all-green added diff from file content.
+    // Enforce workspace boundary so callers (including mobile remote control) cannot read outside `cwd`.
     if kind != ChangeKind::Deleted {
-        let preview = read_file_preview(Path::new(abs_path))?;
+        let canon_cwd = platform::canonicalize_clean(Path::new(cwd))
+            .map_err(|_| "Invalid workspace path".to_string())?;
+        let candidate = if !abs_path.is_empty() {
+            Path::new(abs_path).to_path_buf()
+        } else {
+            Path::new(cwd).join(rel_path)
+        };
+        let canon_target = platform::canonicalize_clean(&candidate)
+            .map_err(|_| "Access restricted to workspace files".to_string())?;
+        if !canon_target.starts_with(&canon_cwd) {
+            return Err("Access restricted to workspace files".to_string());
+        }
+        let preview = read_file_preview(&canon_target)?;
         let mut lines = vec![
             DiffLine {
                 kind: DiffLineKind::Header,
@@ -1515,5 +1528,24 @@ mod tests {
             classify_link("http://127.0.0.1:5173", "127.0.0.1:5173"),
             LinkCategory::Output
         );
+    }
+
+    #[test]
+    fn read_git_file_diff_blocks_untracked_abs_path_outside_workspace() {
+        let base = std::env::temp_dir().join(format!("breso-diff-scope-{}", uuid::Uuid::new_v4()));
+        let repo = base.join("repo");
+        let outside = base.join("secret.txt");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(&outside, "SECRET").unwrap();
+
+        let err = read_git_file_diff(
+            repo.to_str().unwrap(),
+            "secret.txt",
+            outside.to_str().unwrap(),
+            ChangeKind::Added,
+        )
+        .unwrap_err();
+        assert!(err.contains("workspace"), "unexpected error: {err}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

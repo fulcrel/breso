@@ -479,7 +479,6 @@ mod tests {
             command: "agy".into(),
             args: vec![],
             resume_args: vec!["--continue".into()],
-            pick_args: vec![],
             badge: Some("agy".into()),
             accent_color: None,
             hook_kind: AgentHookKind::OscOnly,

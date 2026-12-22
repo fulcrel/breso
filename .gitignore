@@ -13,3 +13,6 @@
 .idea/
 *.swp
 *.swo
+
+# Local harness telemetry runtime
+.evoharness/

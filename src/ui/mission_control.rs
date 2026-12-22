@@ -816,7 +816,7 @@ impl BresoWorkspace {
         if !waiting_only {
             controls_row = controls_row
                 .child(mission_filter_pill(
-                    lang.t("Active", "运行中"),
+                    lang.t("Active", "活跃"),
                     self.mission_filter == MissionFilter::Active,
                     mono,
                     chrome,
@@ -851,29 +851,31 @@ impl BresoWorkspace {
                         cx.stop_propagation();
                     }),
                 ))
-                .child(div().w(px(1.0)).h(px(13.0)).bg(chrome.border).mx(px(2.0)))
-                .child(mission_filter_pill(
-                    lang.t("By project", "按项目"),
-                    self.mission_sort == MissionSort::Project,
-                    mono,
-                    chrome,
-                    cx.listener(|this, _, _w, cx| {
-                        this.mission_sort = MissionSort::Project;
-                        cx.notify();
-                        cx.stop_propagation();
-                    }),
-                ))
-                .child(mission_filter_pill(
-                    lang.t("By status", "按状态"),
-                    self.mission_sort == MissionSort::Status,
-                    mono,
-                    chrome,
-                    cx.listener(|this, _, _w, cx| {
-                        this.mission_sort = MissionSort::Status;
-                        cx.notify();
-                        cx.stop_propagation();
-                    }),
-                ));
+                .when(self.mission_filter != MissionFilter::Waiting, |d| {
+                    d.child(div().w(px(1.0)).h(px(13.0)).bg(chrome.border).mx(px(2.0)))
+                        .child(mission_filter_pill(
+                            lang.t("By project", "按项目"),
+                            self.mission_sort == MissionSort::Project,
+                            mono,
+                            chrome,
+                            cx.listener(|this, _, _w, cx| {
+                                this.mission_sort = MissionSort::Project;
+                                cx.notify();
+                                cx.stop_propagation();
+                            }),
+                        ))
+                        .child(mission_filter_pill(
+                            lang.t("By status", "按状态"),
+                            self.mission_sort == MissionSort::Status,
+                            mono,
+                            chrome,
+                            cx.listener(|this, _, _w, cx| {
+                                this.mission_sort = MissionSort::Status;
+                                cx.notify();
+                                cx.stop_propagation();
+                            }),
+                        ))
+                });
         }
 
         let selected_count = self.mission_selected_ids.len();
@@ -1567,33 +1569,37 @@ impl BresoWorkspace {
                                     .flex_wrap()
                                     .items_center()
                                     .gap_2()
-                                    .when(s.status == SessionStatus::Attention, |d| {
-                                        d.child(
-                                            div()
-                                                .px_2p5()
-                                                .py(px(4.0))
-                                                .rounded(px(5.0))
-                                                .border_1()
-                                                .border_color(tokens.attention.alpha(0.5))
-                                                .cursor_pointer()
-                                                .font_family(mono.to_string())
-                                                .text_size(px(10.0))
-                                                .text_color(tokens.attention)
-                                                .hover(|st| st.bg(tokens.attention_soft))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        this.peek_session_id = None;
-                                                        this.dismiss_session_attention(
-                                                            &sid_dismiss,
-                                                            cx,
-                                                        );
-                                                        cx.stop_propagation();
-                                                    }),
-                                                )
-                                                .child(lang.t("Dismiss (d)", "已处理 (d)")),
-                                        )
-                                    })
+                                    .when(
+                                        s.status == SessionStatus::Attention
+                                            && self.can_dismiss_session_attention(&s.id),
+                                        |d| {
+                                            d.child(
+                                                div()
+                                                    .px_2p5()
+                                                    .py(px(4.0))
+                                                    .rounded(px(5.0))
+                                                    .border_1()
+                                                    .border_color(tokens.attention.alpha(0.5))
+                                                    .cursor_pointer()
+                                                    .font_family(mono.to_string())
+                                                    .text_size(px(10.0))
+                                                    .text_color(tokens.attention)
+                                                    .hover(|st| st.bg(tokens.attention_soft))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.peek_session_id = None;
+                                                            this.dismiss_session_attention(
+                                                                &sid_dismiss,
+                                                                cx,
+                                                            );
+                                                            cx.stop_propagation();
+                                                        }),
+                                                    )
+                                                    .child(lang.t("Dismiss (d)", "已处理 (d)")),
+                                            )
+                                        },
+                                    )
                                     .child(
                                         div()
                                             .px_2p5()
@@ -2113,11 +2119,7 @@ impl BresoWorkspace {
                     .child(lang.t("Shell", "副终端")),
             );
         }
-        let team_done_allowed = self
-            .team_runs
-            .iter()
-            .find(|r| r.id == s.id)
-            .is_none_or(|r| r.status == crate::team::TeamStatus::Completed);
+        let team_done_allowed = self.can_dismiss_session_attention(&s.id);
         if is_attention && team_done_allowed {
             actions = actions.child(
                 div()
@@ -2482,27 +2484,86 @@ impl BresoWorkspace {
             );
         }
         if detected_agents.is_empty() {
-            agents_card = agents_card.child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(chrome.text_muted)
-                    .child(lang.t("Probing…", "探测中…")),
-            );
+            if !self.env_probe_done {
+                agents_card = agents_card.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(chrome.text_muted)
+                        .child(lang.t("Probing…", "探测中…")),
+                );
+            } else {
+                agents_card = agents_card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(chrome.text_muted)
+                                .child(lang.t(
+                                    "No CLI agents detected in PATH yet — install one or start with Shell.",
+                                    "暂未在 PATH 中检测到 CLI Agent，可先安装或直接打开 Shell。",
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px_2()
+                                .py(px(3.0))
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(chrome.border)
+                                .cursor_pointer()
+                                .text_size(px(10.5))
+                                .text_color(chrome.text_primary)
+                                .hover(|s| s.bg(chrome.surface_hover))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _w, cx| {
+                                        this.add_project_via_picker(cx);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child(lang.t("Open Folder", "打开项目")),
+                        ),
+                );
+            }
         } else {
             agents_card = agents_card.child(agent_chips);
         }
 
-        // Card 3: Precision Shortcuts
-        let shortcuts = [
-            ("⌘K", lang.t("Quick Switcher", "快速切换项目与任务")),
-            ("⌘N", lang.t("New Agent Task", "新建 Agent 任务")),
-            ("⌘⇧M", lang.t("Mission Control Grid", "并行总览 Bento 墙")),
-            (
-                "⌘⇧\\",
-                lang.t("Per-Task Companion Shell", "当前任务伴随终端"),
-            ),
-            ("⌘[ / ⌘]", lang.t("Cycle Tasks", "切换上下任务")),
-        ];
+        // Card 3: Precision Shortcuts (OS-aware and synced with actual workspace bindings)
+        let shortcuts: [(&str, &str); 5] = if cfg!(target_os = "macos") {
+            [
+                ("⌘P", lang.t("Quick Switcher", "快速切换项目与任务")),
+                ("⌘T", lang.t("New Agent Task", "新建 Agent 任务")),
+                ("⌘⇧M", lang.t("Mission Control Grid", "并行总览 Bento 墙")),
+                (
+                    "⌘⇧\\",
+                    lang.t("Per-Task Companion Shell", "当前任务伴随终端"),
+                ),
+                ("⌘[ / ⌘]", lang.t("Cycle Tasks", "切换上下任务")),
+            ]
+        } else {
+            [
+                (
+                    "Ctrl+Shift+P",
+                    lang.t("Quick Switcher", "快速切换项目与任务"),
+                ),
+                ("Ctrl+Shift+T", lang.t("New Agent Task", "新建 Agent 任务")),
+                (
+                    "Ctrl+Shift+M",
+                    lang.t("Mission Control Grid", "并行总览 Bento 墙"),
+                ),
+                (
+                    "Ctrl+Shift+J",
+                    lang.t("Per-Task Companion Shell", "当前任务伴随终端"),
+                ),
+                ("Ctrl+Shift+[ / ]", lang.t("Cycle Tasks", "切换上下任务")),
+            ]
+        };
         let mut sc_card = div()
             .w_full()
             .p_3p5()

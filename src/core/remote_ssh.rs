@@ -723,6 +723,22 @@ fn parse_remote_activity_output(
     )
 }
 
+/// Reject absolute paths, backslashes, NUL/control characters, and `..` traversal segments.
+pub fn is_safe_remote_rel_path(rel_path: &str) -> bool {
+    if rel_path.is_empty()
+        || rel_path.starts_with('/')
+        || rel_path.contains('\0')
+        || rel_path.contains('\n')
+        || rel_path.contains('\r')
+        || rel_path.contains('\\')
+    {
+        return false;
+    }
+    !rel_path
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+}
+
 /// On-demand remote unified Git diff for a single file (reuses built-in FileDiffPreview modal).
 pub fn read_remote_git_file_diff(
     target: &WorkspaceTarget,
@@ -733,15 +749,19 @@ pub fn read_remote_git_file_diff(
     let WorkspaceTarget::Ssh { remote_path, .. } = target else {
         return Err("Not an SSH project".to_string());
     };
+    if !is_safe_remote_rel_path(rel_path) {
+        return Err("Access restricted to workspace files".to_string());
+    }
 
     let quoted_rel = posix_single_quote(rel_path);
     let script = if kind == ChangeKind::Added {
         format!(
             "cd {} 2>/dev/null && (git diff --no-color -- {} 2>/dev/null; \
-             if [ -z \"$(git diff -- {} 2>/dev/null)\" ] && [ -f {} ]; then \
+             if [ -z \"$(git diff -- {} 2>/dev/null)\" ] && [ -f {} ] && [ ! -L {} ]; then \
                printf '__BRESO_UNTRACKED__\\n'; head -c 65536 {}; \
              fi)",
             posix_cd_arg(remote_path),
+            quoted_rel,
             quoted_rel,
             quoted_rel,
             quoted_rel,
@@ -888,6 +908,72 @@ pub fn list_remote_directory(
     files.sort_by_key(|a| a.name.to_lowercase());
     dirs.extend(files);
     Ok(dirs)
+}
+
+/// On-demand remote file preview scoped strictly to the project's `remote_path`
+/// (resolves symlinks and rejects paths escaping the workspace root).
+pub fn read_remote_file_preview_scoped(
+    target: &WorkspaceTarget,
+    file_path: &str,
+) -> Result<FilePreview, String> {
+    let WorkspaceTarget::Ssh {
+        host, remote_path, ..
+    } = target
+    else {
+        return Err("Not an SSH project".to_string());
+    };
+    if file_path.is_empty()
+        || file_path.contains('\0')
+        || file_path.contains('\n')
+        || file_path.contains('\r')
+    {
+        return Err("Access restricted to workspace files".to_string());
+    }
+    let quoted_root = posix_cd_arg(remote_path);
+    let quoted_file = posix_cd_arg(file_path);
+    let script = format!(
+        "root=$(cd {quoted_root} 2>/dev/null && pwd -P) || exit 3; \
+         f={quoted_file}; \
+         case \"$f\" in /*) cand=\"$f\" ;; *) cand=\"$root/$f\" ;; esac; \
+         if [ ! -f \"$cand\" ]; then exit 2; fi; \
+         fdir=$(cd \"$(dirname \"$cand\")\" 2>/dev/null && pwd -P) || exit 3; \
+         case \"$fdir\" in \"$root\"|\"$root\"/*) ;; *) exit 3 ;; esac; \
+         if [ -L \"$cand\" ]; then exit 3; fi; \
+         sz=$(wc -c < \"$cand\" 2>/dev/null | tr -d ' '); \
+         printf '__BRESO_SIZE__=%s\\n' \"$sz\"; \
+         head -c {} \"$cand\"",
+        MAX_REMOTE_PREVIEW_BYTES + 1
+    );
+    let stdout = run_ssh_batch(target, &script)?;
+    let (size_line, body) = stdout
+        .split_once('\n')
+        .unwrap_or(("__BRESO_SIZE__=0", stdout.as_str()));
+    let total_bytes = size_line
+        .strip_prefix("__BRESO_SIZE__=")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(body.len() as u64);
+    let truncated = body.len() > MAX_REMOTE_PREVIEW_BYTES;
+    let content = if truncated {
+        let mut end = MAX_REMOTE_PREVIEW_BYTES;
+        while end > 0 && !body.is_char_boundary(end) {
+            end -= 1;
+        }
+        body[..end].to_string()
+    } else {
+        body.to_string()
+    };
+    let name = file_path
+        .rsplit('/')
+        .next()
+        .unwrap_or(file_path)
+        .to_string();
+    Ok(FilePreview {
+        name,
+        path: format!("{host}:{file_path}"),
+        content,
+        total_bytes,
+        truncated,
+    })
 }
 
 /// On-demand remote file preview (strictly capped at 64 KiB).
@@ -1066,5 +1152,18 @@ __BRESO_AGENT__=codex\t/usr/local/bin/codex
         assert!(batch_args.contains(&"IdentitiesOnly=yes".to_string()));
         assert!(batch_args.contains(&"BatchMode=no".to_string()));
         assert!(batch_args.contains(&"NumberOfPasswordPrompts=1".to_string()));
+    }
+
+    #[test]
+    fn rejects_remote_diff_path_traversal_and_absolute_paths() {
+        assert!(is_safe_remote_rel_path("src/main.rs"));
+        assert!(is_safe_remote_rel_path("README.md"));
+        assert!(!is_safe_remote_rel_path(""));
+        assert!(!is_safe_remote_rel_path("/etc/passwd"));
+        assert!(!is_safe_remote_rel_path("../secret"));
+        assert!(!is_safe_remote_rel_path("src/../../secret"));
+        assert!(!is_safe_remote_rel_path("src\\main.rs"));
+        assert!(!is_safe_remote_rel_path("a\nb"));
+        assert!(!is_safe_remote_rel_path("a\0b"));
     }
 }

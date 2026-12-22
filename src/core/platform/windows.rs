@@ -146,20 +146,47 @@ pub fn write_private_file(path: &Path, content: &[u8]) -> Result<(), String> {
 }
 
 pub fn atomic_rename_with_retry(tmp: &Path, target: &Path) -> Result<(), String> {
+    let mut last_err = None;
     for attempt in 0..6 {
         match fs::rename(tmp, target) {
             Ok(()) => return Ok(()),
-            Err(_) if attempt < 5 => {
-                // Handle transient Windows Defender or concurrent reader sharing violations
-                if target.exists() {
-                    let _ = fs::remove_file(target);
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 5 && target.exists() {
+                    // On Windows, `fs::rename` fails when `target` already exists or is briefly locked.
+                    // Move `target` aside to a backup rather than deleting it, and restore on failure
+                    // so the original file is never permanently lost.
+                    let bak = target.with_extension(format!(
+                        "breso-bak.{}.{}",
+                        std::process::id(),
+                        attempt
+                    ));
+                    if fs::rename(target, &bak).is_ok() {
+                        match fs::rename(tmp, target) {
+                            Ok(()) => {
+                                let _ = fs::remove_file(&bak);
+                                return Ok(());
+                            }
+                            Err(e2) => {
+                                last_err = Some(e2);
+                                let _ = fs::rename(&bak, target);
+                            }
+                        }
+                    }
                 }
-                std::thread::sleep(Duration::from_millis(15 * (attempt as u64 + 1)));
+                if attempt < 5 {
+                    std::thread::sleep(Duration::from_millis(15 * (attempt as u64 + 1)));
+                }
             }
-            Err(e) => return Err(format!("Failed finalizing {}: {e}", target.display())),
         }
     }
-    Ok(())
+    Err(format!(
+        "Failed finalizing {}: {}",
+        target.display(),
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "unknown error".to_string())
+    ))
 }
 
 pub fn probe_system_proxy() -> SystemProxyInfo {
