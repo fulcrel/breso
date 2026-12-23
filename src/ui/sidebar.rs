@@ -43,9 +43,20 @@ impl BresoWorkspace {
             .filter(|s| s.status == SessionStatus::Running)
             .count();
 
+        // Hide bound post-turn subagent sessions from top-level rows; they render nested
+        // beneath their parent main task directly in the project tree.
+        let bound_subagent_sids: std::collections::HashSet<String> = self
+            .subagent_sets
+            .iter()
+            .flat_map(|set| set.bound_sessions.values().cloned())
+            .collect();
+
         // Group sessions by project_id preserving task order
         let mut sessions_by_project: HashMap<String, Vec<SessionInfo>> = HashMap::new();
         for s in all_sessions {
+            if bound_subagent_sids.contains(&s.id) {
+                continue;
+            }
             sessions_by_project
                 .entry(s.project_id.clone())
                 .or_default()
@@ -1122,6 +1133,10 @@ impl BresoWorkspace {
                         task_tree = task_tree
                             .child(self.render_team_member_nested_row(&run, member, chrome, cx));
                     }
+                } else {
+                    for sa_row in self.render_subagent_nested_rows(&s.id, chrome, cx) {
+                        task_tree = task_tree.child(sa_row);
+                    }
                 }
             }
 
@@ -1310,7 +1325,64 @@ impl BresoWorkspace {
         }
 
         if is_renaming {
-            row = row.child(div().flex_1().child(self.rename_input.clone()));
+            let lang = self.config.language;
+            row = row.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_1p5()
+                    .py(px(1.5))
+                    .rounded(px(5.0))
+                    .bg(chrome.surface)
+                    .border_1()
+                    .border_color(chrome.accent_border)
+                    .on_mouse_down(MouseButton::Left, |_, _w, cx| cx.stop_propagation())
+                    .child(div().flex_1().min_w_0().child(self.rename_input.clone()))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px_1()
+                            .rounded(px(3.5))
+                            .cursor_pointer()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(chrome.accent)
+                            .hover(|s| s.bg(chrome.surface_hover))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    let val = this.rename_input.read(cx).text().to_string();
+                                    this.commit_rename(&val, window, cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child("✓"),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px_1()
+                            .rounded(px(3.5))
+                            .cursor_pointer()
+                            .text_size(px(10.0))
+                            .text_color(chrome.text_muted)
+                            .hover(|s| s.bg(chrome.surface_hover))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.renaming_session_id = None;
+                                    let fh = this.terminal_view.read(cx).focus_handle(cx);
+                                    fh.focus(window, cx);
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(lang.t("×", "×")),
+                    ),
+            );
         } else {
             row = row
                 .child(
@@ -1369,6 +1441,57 @@ impl BresoWorkspace {
                                     .child("⑂"),
                             )
                         })
+                        .when_some(
+                            team_kind
+                                .is_none()
+                                .then(|| self.subagent_pill_summary(&s.id))
+                                .flatten(),
+                            |d, (total, running, has_issue)| {
+                                let expanded = self.expanded_subagent_tasks.contains(&s.id);
+                                let tid_toggle = s.id.clone();
+                                let arrow = if expanded { "▾" } else { "▸" };
+                                let label = if running > 0 {
+                                    format!("{arrow} {running}/{total}")
+                                } else if has_issue {
+                                    format!("{arrow} {total}!")
+                                } else {
+                                    format!("{arrow} {total}")
+                                };
+                                let tokens = chrome.status_tokens();
+                                let (bg, fg) = if running > 0 || has_issue {
+                                    (tokens.attention_soft, tokens.attention)
+                                } else if expanded {
+                                    (chrome.accent_soft, chrome.accent)
+                                } else {
+                                    (chrome.surface_hover, chrome.text_muted)
+                                };
+                                d.child(
+                                    div()
+                                        .px_1()
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(bg)
+                                        .cursor_pointer()
+                                        .text_size(px(9.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(fg)
+                                        .hover(|st| st.opacity(0.85))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _w, cx| {
+                                                if !this.expanded_subagent_tasks.remove(&tid_toggle)
+                                                {
+                                                    this.expanded_subagent_tasks
+                                                        .insert(tid_toggle.clone());
+                                                }
+                                                cx.notify();
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child(label),
+                                )
+                            },
+                        )
                         .child(
                             div()
                                 .px_1()
@@ -1691,8 +1814,10 @@ impl BresoWorkspace {
         let sid_res = s.id.clone();
         let sid_cls = s.id.clone();
 
-        let menu_w = 158.0;
-        let menu_h = 104.0;
+        let is_team = self.team_runs.iter().any(|r| r.id == s.id);
+        let sid_sa = s.id.clone();
+        let menu_w = 176.0;
+        let menu_h = if is_team { 104.0 } else { 132.0 };
         let (left, top) = compute_clamped_menu_origin(
             f32::from(pos.x),
             f32::from(pos.y),
@@ -1702,7 +1827,7 @@ impl BresoWorkspace {
             vp_h,
         );
 
-        div()
+        let mut menu = div()
             .absolute()
             .left(px(left))
             .top(px(top))
@@ -1725,31 +1850,41 @@ impl BresoWorkspace {
                     this.begin_rename_session(&sid_ren, &title_ren, window, cx);
                     cx.stop_propagation();
                 }),
-            ))
-            .child(context_menu_item(
-                lang.t("Restart Fresh", "重新启动会话"),
+            ));
+        if !is_team {
+            menu = menu.child(context_menu_item(
+                lang.t("Subagents…", "后置 Subagents…"),
                 false,
-                cx.listener(move |this, _, window, cx| {
-                    this.resume_session(&sid_res, true, window, cx);
+                cx.listener(move |this, _, _w, cx| {
+                    this.open_subagents_modal(&sid_sa, cx);
                     cx.stop_propagation();
                 }),
-            ))
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .my_1()
-                    .h(px(1.0))
-                    .w_full()
-                    .bg(palette::border()),
-            )
-            .child(context_menu_item(
-                lang.t("Close Task", "关闭任务"),
-                true,
-                cx.listener(move |this, _, window, cx| {
-                    this.request_close_session(&sid_cls, window, cx);
-                    cx.stop_propagation();
-                }),
-            ))
+            ));
+        }
+        menu.child(context_menu_item(
+            lang.t("Restart Fresh", "重新启动会话"),
+            false,
+            cx.listener(move |this, _, window, cx| {
+                this.resume_session(&sid_res, true, window, cx);
+                cx.stop_propagation();
+            }),
+        ))
+        .child(
+            div()
+                .flex_shrink_0()
+                .my_1()
+                .h(px(1.0))
+                .w_full()
+                .bg(palette::border()),
+        )
+        .child(context_menu_item(
+            lang.t("Close Task", "关闭任务"),
+            true,
+            cx.listener(move |this, _, window, cx| {
+                this.request_close_session(&sid_cls, window, cx);
+                cx.stop_propagation();
+            }),
+        ))
     }
 }
 

@@ -180,6 +180,9 @@ pub enum ActiveModal {
     Broadcast {
         targets: Vec<String>,
     },
+    Subagents {
+        main_task_id: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -292,6 +295,15 @@ pub struct BresoWorkspace {
     pub team_board_input: Entity<TextInput>,
     /// Fingerprint of Team/member states to refresh Sidebar/Mission Control previews on changes.
     pub team_ui_fingerprint: String,
+
+    // Cross-harness Post-Turn Subagents (Fan-Out -> Gather -> Return-Once)
+    pub subagent_sets: Vec<crate::core::post_turn::TaskSubagentSet>,
+    pub subagent_name_input: Entity<TextInput>,
+    pub subagent_model_input: Entity<TextInput>,
+    pub subagent_prompt_input: Entity<TextInput>,
+    pub subagent_draft_agent: String,
+    pub subagent_agent_picker: bool,
+    pub expanded_subagent_tasks: HashSet<String>,
 
     // Sidebar state
     pub sidebar_open: bool,
@@ -1143,7 +1155,10 @@ impl BresoWorkspace {
                     .await;
                 let alive = cx.update(|window, app| {
                     weak_team_tick
-                        .update(app, |this, cx| this.tick_team_runs(window, cx))
+                        .update(app, |this, cx| {
+                            this.tick_team_runs(window, cx);
+                            this.tick_post_turn_subagents(window, cx);
+                        })
                         .is_ok()
                 });
                 if !alive.unwrap_or(false) {
@@ -1287,6 +1302,19 @@ impl BresoWorkspace {
             ti
         });
         let first_session_id = tasks.first().map(|t| t.id.clone());
+        let mut subagent_sets = crate::core::post_turn::load_sets();
+        crate::core::post_turn::normalize_loaded_sets(&mut subagent_sets);
+        let subagent_name_input =
+            cx.new(|cx| TextInput::new("Name (e.g. Plan Check)", cx).with_font_size(11.5));
+        let subagent_model_input =
+            cx.new(|cx| TextInput::new("Model (optional)", cx).with_font_size(11.5));
+        let subagent_prompt_input = cx.new(|cx| {
+            TextInput::new(
+                "Instructions (blank = read-only check of assumptions, risks & edge cases)",
+                cx,
+            )
+            .with_font_size(11.5)
+        });
         let initial_available: Vec<String> = config
             .agents
             .iter()
@@ -1343,6 +1371,13 @@ impl BresoWorkspace {
             swarm_model_picker: false,
             team_board_input,
             team_ui_fingerprint: String::new(),
+            subagent_sets,
+            subagent_name_input,
+            subagent_model_input,
+            subagent_prompt_input,
+            subagent_draft_agent: String::new(),
+            subagent_agent_picker: false,
+            expanded_subagent_tasks: HashSet::new(),
             sidebar_open: true,
             sidebar_filter_input,
             sidebar_filter: String::new(),
@@ -4014,6 +4049,7 @@ impl BresoWorkspace {
             .any(|p| !p.pinned && !active_pids.contains(&p.id) && !p.collapsed);
 
         if idle_projects_open {
+            self.expanded_subagent_tasks.clear();
             for p in &mut self.config.projects {
                 if !p.pinned && !active_pids.contains(&p.id) {
                     p.collapsed = true;
@@ -7398,18 +7434,24 @@ impl Render for BresoWorkspace {
             .on_key_down(cx.listener(Self::handle_global_key_down))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _w, cx| {
+                cx.listener(|this, _, window, cx| {
+                    if this.renaming_session_id.is_some() {
+                        let val = this.rename_input.read(cx).text().to_string();
+                        this.commit_rename(&val, window, cx);
+                    }
                     if this.open_context_menu.is_some()
                         || this.proxy_menu_open
                         || this.external_menu_open
                         || this.git_branch_menu_open
                         || this.git_more_menu_open
+                        || this.adding_group
                     {
                         this.open_context_menu = None;
                         this.proxy_menu_open = false;
                         this.external_menu_open = false;
                         this.git_branch_menu_open = false;
                         this.git_more_menu_open = false;
+                        this.adding_group = false;
                         cx.notify();
                     }
                 }),

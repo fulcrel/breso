@@ -80,7 +80,7 @@ impl BresoWorkspace {
         team::available_agent_ids(&self.config.agents, &detected)
     }
 
-    fn team_agent_name(&self, agent_id: &str) -> String {
+    pub(crate) fn team_agent_name(&self, agent_id: &str) -> String {
         self.config
             .agents
             .iter()

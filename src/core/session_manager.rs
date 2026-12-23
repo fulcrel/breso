@@ -256,6 +256,7 @@ pub struct LiveTerminalSession {
     last_saved_snapshot_gen: AtomicU64,
     artifacts: Mutex<SessionArtifactTracker>,
     output_seq: AtomicU64,
+    user_input_seq: AtomicU64,
     output_ring: Mutex<OutputRingBuffer>,
     output_tx: broadcast::Sender<(u64, String)>,
     last_output_at_ms: AtomicU64,
@@ -289,6 +290,12 @@ impl LiveTerminalSession {
 
     /// Transition the session status, maintaining digest timestamps and notifying fleet watchers.
     /// Returns `true` when the visible status or Attention kind actually changed.
+    /// Monotonic counter incremented when the user sends real input (`InputOrigin::User`).
+    /// Used by post-turn subagent hooks to enforce at most 1 automatic fan-out per user turn.
+    pub fn user_input_seq(&self) -> u64 {
+        self.user_input_seq.load(Ordering::Acquire)
+    }
+
     pub fn transition_status(&self, next: SessionStatus, kind: Option<AttentionKind>) -> bool {
         let mut info = self.info.lock().unwrap_or_else(|e| e.into_inner());
         self.apply_status_transition(&mut info, next, kind)
@@ -535,6 +542,9 @@ impl LiveTerminalSession {
                 t.selection = None;
             }
             if let Ok(s) = std::str::from_utf8(bytes) {
+                if s.contains('\r') || s.contains('\n') {
+                    self.user_input_seq.fetch_add(1, Ordering::Release);
+                }
                 self.activity
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1352,6 +1362,7 @@ impl SessionManager {
             last_saved_snapshot_gen: AtomicU64::new(1),
             artifacts: Mutex::new(artifacts),
             output_seq: AtomicU64::new(0),
+            user_input_seq: AtomicU64::new(0),
             output_ring: Mutex::new(OutputRingBuffer::new()),
             output_tx: broadcast::channel(256).0,
             last_output_at_ms: AtomicU64::new(0),
@@ -1643,6 +1654,7 @@ impl SessionManager {
                     last_saved_snapshot_gen: AtomicU64::new(0),
                     artifacts: Mutex::new(SessionArtifactTracker::default()),
                     output_seq: AtomicU64::new(0),
+                    user_input_seq: AtomicU64::new(0),
                     output_ring: Mutex::new(OutputRingBuffer::new()),
                     output_tx: broadcast::channel(256).0,
                     last_output_at_ms: AtomicU64::new(0),
@@ -2444,6 +2456,7 @@ mod tests {
             last_saved_snapshot_gen: AtomicU64::new(0),
             artifacts: Mutex::new(SessionArtifactTracker::default()),
             output_seq: AtomicU64::new(0),
+            user_input_seq: AtomicU64::new(0),
             output_ring: Mutex::new(OutputRingBuffer::new()),
             output_tx: broadcast::channel(256).0,
             last_output_at_ms: AtomicU64::new(0),
@@ -2536,6 +2549,7 @@ mod tests {
             last_saved_snapshot_gen: AtomicU64::new(0),
             artifacts: Mutex::new(SessionArtifactTracker::default()),
             output_seq: AtomicU64::new(0),
+            user_input_seq: AtomicU64::new(0),
             output_ring: Mutex::new(OutputRingBuffer::new()),
             output_tx: broadcast::channel(256).0,
             last_output_at_ms: AtomicU64::new(0),

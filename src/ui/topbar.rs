@@ -628,6 +628,70 @@ impl BresoWorkspace {
             },
             None => (false, false, false, 0),
         };
+        if let Some(ref info) = active {
+            if !self.team_runs.iter().any(|r| r.id == info.id) {
+                let (sa_count, sa_running) = self.subagent_count_for(&info.id);
+                let sa_sid = info.id.clone();
+                stage_tools = stage_tools.child(
+                    div()
+                        .h(px(22.0))
+                        .px_1p5()
+                        .rounded(px(6.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap_1()
+                        .cursor_pointer()
+                        .bg(if sa_running {
+                            gpui::rgba(0xf59e0b22)
+                        } else if sa_count > 0 {
+                            chrome.accent_soft
+                        } else {
+                            gpui::rgba(0x00000000)
+                        })
+                        .hover(|s| s.bg(chrome.surface_hover))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _w, cx| {
+                                this.open_subagents_modal(&sa_sid, cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(icon(
+                            IconKind::Users,
+                            13.0,
+                            if sa_running {
+                                palette::diff_amber()
+                            } else if sa_count > 0 {
+                                chrome.accent
+                            } else {
+                                chrome.text_secondary
+                            },
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if sa_running {
+                                    palette::diff_amber()
+                                } else if sa_count > 0 {
+                                    chrome.accent
+                                } else {
+                                    chrome.text_secondary
+                                })
+                                .child(if sa_count > 0 {
+                                    if lang.is_zh() {
+                                        format!("子 Agent {sa_count}")
+                                    } else {
+                                        format!("Subagents {sa_count}")
+                                    }
+                                } else {
+                                    lang.t("Subagents", "子 Agent").to_string()
+                                }),
+                        ),
+                );
+            }
+        }
         stage_tools = stage_tools.child(
             div()
                 .h(px(22.0))

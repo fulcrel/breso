@@ -130,6 +130,9 @@ impl BresoWorkspace {
             ActiveModal::Broadcast { targets } => self
                 .render_broadcast_modal(&targets, max_w, max_h, cx)
                 .into_any_element(),
+            ActiveModal::Subagents { main_task_id } => self
+                .render_subagents_modal(&main_task_id, max_w, max_h, cx)
+                .into_any_element(),
         };
 
         Some(
