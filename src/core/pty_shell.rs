@@ -59,6 +59,9 @@ pub struct ShellLaunchParams<'a> {
     pub override_args: Option<&'a [String]>,
     pub initial_command: Option<&'a str>,
     pub hook_endpoint: Option<(u16, &'a str)>,
+    /// When true on SSH tmux sessions, kills the existing tmux session before starting a fresh one
+    /// so updated proxy/environment variables actually apply to the agent process.
+    pub recreate_tmux: bool,
 }
 
 pub struct PreparedShellLaunch {
@@ -2196,7 +2199,9 @@ pub(crate) fn build_ssh_remote_script(
                 let json_q = remote_ssh::posix_single_quote(&settings_json.to_string());
                 hook_setup.push_str(&format!(
                     "_bh=\"$(mktemp /tmp/breso-h-XXXXXX.json 2>/dev/null)\"; \
-                     if [ -n \"$_bh\" ]; then chmod 600 \"$_bh\" 2>/dev/null; printf '%s' {json_q} > \"$_bh\"; fi; "
+                     if [ -n \"$_bh\" ]; then chmod 600 \"$_bh\" 2>/dev/null; \
+                     trap '[ -n \"${{_bh:-}}\" ] && rm -f \"$_bh\" 2>/dev/null' EXIT HUP INT TERM; \
+                     printf '%s' {json_q} > \"$_bh\"; fi; "
                 ));
                 hook_extra_cli = " \"${_bh:+--settings}\" \"${_bh}\"".to_string();
             }
@@ -2266,6 +2271,16 @@ pub(crate) fn build_ssh_remote_script(
             }
         );
         let body_q = remote_ssh::posix_single_quote(&full_body);
+        if p.recreate_tmux {
+            return format!(
+                "if command -v tmux >/dev/null 2>&1; then \
+                   tmux kill-session -t {tmux_name} 2>/dev/null || true; \
+                   exec tmux new-session -s {tmux_name} -- sh -lc {body_q}; \
+                 else \
+                   exec sh -lc {body_q}; \
+                 fi"
+            );
+        }
         let tmux_proxy_sync = if let Some(rp) = remote_proxy_port {
             let url = format!("http://127.0.0.1:{rp}");
             let q = remote_ssh::posix_single_quote(&url);
@@ -2423,6 +2438,7 @@ mod tests {
             override_args: None,
             initial_command: Some("echo BRESO_REAL_PTY_OK; exit"),
             hook_endpoint: None,
+            recreate_tmux: false,
         })
         .expect("prepare_shell_launch succeeded");
 
@@ -2530,6 +2546,7 @@ mod tests {
             override_args: Some(&["--continue".to_string()]),
             initial_command: None,
             hook_endpoint: None,
+            recreate_tmux: false,
         };
         assert_eq!(ShellKind::from_spec(p.shell), ShellKind::PowerShell);
         let ps = build_powershell_bootstrap_script(&p, &[], true);
@@ -2572,6 +2589,7 @@ mod tests {
             override_args: Some(&["--continue".to_string()]),
             initial_command: None,
             hook_endpoint: None,
+            recreate_tmux: false,
         })
         .expect("prepare_shell_launch succeeded");
 
@@ -2784,6 +2802,7 @@ mod tests {
             override_args: Some(&["--continue".into()]),
             initial_command: None,
             hook_endpoint: Some((18080, "secret-tok")),
+            recreate_tmux: false,
         };
 
         let script = build_ssh_remote_script(
@@ -2800,7 +2819,15 @@ mod tests {
         assert!(script.contains("http://127.0.0.1:46123/hook?sid=abcd1234-ef56&run=7&state=done"));
         assert!(!script.contains("token=secret-tok"));
 
-        let prepared = prepare_shell_launch(&p).expect("ssh launch prepared");
+        let p_recreate = ShellLaunchParams {
+            recreate_tmux: true,
+            ..p
+        };
+        let recreate_script = build_ssh_remote_script(&p_recreate, "~/code/api", true, None, None);
+        assert!(recreate_script.contains("tmux kill-session -t breso_abcd1234ef"));
+        assert!(recreate_script.contains("tmux new-session -s breso_abcd1234ef"));
+
+        let prepared = prepare_shell_launch(&p_recreate).expect("ssh launch prepared");
         assert!(prepared.router_wired);
         assert!(prepared.runtime_dir.is_none());
     }

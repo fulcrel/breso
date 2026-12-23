@@ -1193,7 +1193,12 @@ fn load_runs_from(path: &Path) -> Result<Vec<TeamRun>, String> {
     match serde_json::from_str::<Vec<TeamRun>>(&raw) {
         Ok(runs) => Ok(runs),
         Err(err) => {
-            crate::config_store::backup_corrupt_file(path, &err.to_string());
+            if !crate::config_store::backup_corrupt_file(path, &err.to_string()) {
+                return Err(format!(
+                    "Refusing to overwrite corrupt {} because backup failed",
+                    path.display()
+                ));
+            }
             Ok(Vec::new())
         }
     }

@@ -18,12 +18,12 @@
 - **Hardened Loopback Hook Receiver (`Breso --emit-hook`)**:
   - Binds strictly to `127.0.0.1:0` and accepts `POST /hook` only (`GET` returns `405`).
   - Validates a loopback `Host` header to mitigate DNS-rebinding attacks.
-  - Authenticates via a per-launch random token passed in the `X-Breso-Token` HTTP header sourced from the process environment (`BRESO_HOOK_TOKEN`) — never placed in URLs, shell arguments, or `ps` command lines.
+  - Authenticates via a per-launch random token passed in the `X-Breso-Token` HTTP header sourced from the process environment (`BRESO_HOOK_TOKEN`) — never placed in URLs or local shell arguments (`ps` command lines) for local sessions. (Note: SSH remote sessions currently bootstrap `BRESO_HOOK_TOKEN` and agent `custom_env` via the OpenSSH remote command string so interactive password/2FA auth is not disrupted.)
 - **Safe OS Process & Launcher Boundaries**:
   - Windows URL and file launching uses direct Win32 `ShellExecuteW` (`open` verb) rather than `cmd /C start`, preventing shell metacharacter command injection (`&`, `|`, `%VAR%`).
   - AppleScript handoff escapes backslashes, double quotes, and control characters (`\r`, `\n`, `\t`, NUL).
 - **Restricted Local Storage**:
-  - Config (`config.json`), task metadata (`tasks.json`), terminal snapshots (`snapshots/*.log`), and ephemeral per-session runtime files live inside user-private directories (`~/.config/breso/` on macOS/Linux, `%APPDATA%\breso\` and `%LOCALAPPDATA%\breso\` on Windows), created atomically with `0700`/`0600` permissions on Unix and never stored in world-accessible `/tmp`.
+  - Config (`config.json`), task metadata (`tasks.json`), team state (`teams.json`), post-turn subagent configs & credential-filtered brief/feedback artifacts (`subagents.json`, `subagents/`), terminal snapshots (`snapshots/*.log`), and ephemeral per-session runtime files live inside user-private directories (`~/.config/breso/` on macOS/Linux, `%APPDATA%\breso\` and `%LOCALAPPDATA%\breso\` on Windows), created atomically with `0700`/`0600` permissions on Unix and never stored in world-accessible `/tmp`.
 - **Pure Native GPU Rendering (Zero WebView)**: Breso renders directly via Rust GPUI (`Metal` on macOS, `DirectX 11` on Windows, `Vulkan` on Linux) with no embedded browser or WebView IPC bridge.
 
 ## Verify Zero Telemetry Yourself (10-Second Audit)

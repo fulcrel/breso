@@ -40,6 +40,32 @@ impl BresoWorkspace {
         &mut self.subagent_sets[last]
     }
 
+    pub(crate) fn task_supports_subagents(&self, task_id: &str, agent_id: &str) -> bool {
+        if agent_id == "shell"
+            || self
+                .team_runs
+                .iter()
+                .any(|r| r.id == task_id || r.members.iter().any(|m| m.task_id == task_id))
+        {
+            return false;
+        }
+        // Post-turn subagents read desktop-local brief/feedback files, so SSH tasks (and tasks
+        // moved into an SSH project) are excluded.
+        if let Some(info) = self.session_info_by_id(task_id) {
+            if info.target.is_ssh()
+                || self
+                    .config
+                    .projects
+                    .iter()
+                    .find(|p| p.id == info.project_id)
+                    .is_some_and(|p| p.target.is_ssh())
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     pub(crate) fn subagent_count_for(&self, main_task_id: &str) -> (usize, bool) {
         match self.subagent_set(main_task_id) {
             Some(set) => (set.enabled_subagents().len(), set.active_batch_running()),
@@ -48,19 +74,21 @@ impl BresoWorkspace {
     }
 
     pub(crate) fn open_subagents_modal(&mut self, main_task_id: &str, cx: &mut Context<Self>) {
+        let Some(main_agent) = self.session_info_by_id(main_task_id).map(|s| s.agent_id) else {
+            return;
+        };
+        if !self.task_supports_subagents(main_task_id, &main_agent) {
+            return;
+        }
         let available = self.team_available_agent_ids();
         if self.subagent_draft_agent.is_empty()
             || !available
                 .iter()
                 .any(|id| id.eq_ignore_ascii_case(&self.subagent_draft_agent))
         {
-            let main_agent = self
-                .sessions
-                .get(main_task_id)
-                .map(|s| s.info_snapshot().agent_id);
             self.subagent_draft_agent = available
                 .iter()
-                .find(|id| main_agent.as_deref() != Some(id.as_str()))
+                .find(|id| *id != &main_agent)
                 .or_else(|| available.first())
                 .cloned()
                 .unwrap_or_else(|| "claude".to_string());
@@ -207,6 +235,7 @@ impl BresoWorkspace {
     }
 
     pub(crate) fn cancel_subagent_batch(&mut self, main_task_id: &str, cx: &mut Context<Self>) {
+        let mut to_detach: Vec<(String, String)> = Vec::new();
         if let Some(set) = self
             .subagent_sets
             .iter_mut()
@@ -217,10 +246,21 @@ impl BresoWorkspace {
                     if entry.status == SubagentRunStatus::Running {
                         entry.status = SubagentRunStatus::Failed;
                         entry.summary = "Cancelled by user".to_string();
+                        to_detach.push((entry.config_id.clone(), entry.session_id.clone()));
                     }
                 }
                 batch.feedback_delivered = true;
                 batch.feedback_notice = Some("Batch cancelled".to_string());
+            }
+            for (cfg_id, sid) in to_detach {
+                // Interrupt the cancelled subagent and drop it from reuse so the next batch
+                // starts clean and can never submit a stale pasted draft.
+                if let Some(sess) = self.sessions.get(&sid) {
+                    let _ = sess.write_input(b"\x03", InputOrigin::Automation);
+                }
+                if set.bound_sessions.get(&cfg_id) == Some(&sid) {
+                    set.bound_sessions.remove(&cfg_id);
+                }
             }
             post_turn::save_sets(&self.subagent_sets);
             cx.notify();
@@ -270,9 +310,22 @@ impl BresoWorkspace {
         cx: &mut Context<Self>,
     ) {
         let Some(main_sess) = self.sessions.get(main_task_id) else {
+            if manual {
+                self.set_toast(
+                    self.t(
+                        "Wake the task before running subagents",
+                        "请先唤醒该任务后再运行 Subagents",
+                    ),
+                    true,
+                    cx,
+                );
+            }
             return;
         };
         let main_info = main_sess.info_snapshot();
+        if !self.task_supports_subagents(main_task_id, &main_info.agent_id) {
+            return;
+        }
         let user_input_seq = main_sess.user_input_seq();
         let main_tail = main_sess.tail_plain_text(120);
         let enabled = self
@@ -364,10 +417,20 @@ impl BresoWorkspace {
                 continue;
             }
 
+            let expected_cwd = main_info
+                .worktree_path
+                .clone()
+                .filter(|p| std::path::Path::new(p).is_dir())
+                .unwrap_or_else(|| main_info.cwd.clone());
+
             let reusable_sid = self
                 .subagent_set(main_task_id)
                 .and_then(|s| s.bound_sessions.get(&cfg.id))
-                .filter(|sid| self.sessions.get(sid).is_some_and(|s| s.is_live()))
+                .filter(|sid| {
+                    self.sessions
+                        .get(sid)
+                        .is_some_and(|s| s.is_live() && s.info_snapshot().cwd == expected_cwd)
+                })
                 .cloned();
 
             let sid = if let Some(existing_sid) = reusable_sid {
@@ -375,13 +438,13 @@ impl BresoWorkspace {
             } else {
                 let extra_args = crate::team::model_args(&cfg.agent_id, &cfg.model);
                 let title = format!("Subagent · {}", cfg.name);
-                match self.create_task_session(
+                match self.create_task_session_with_cwd(
                     &main_info.project_id,
                     &cfg.agent_id,
                     LaunchMode::Fresh,
                     Some(title),
                     None,
-                    false,
+                    Some(expected_cwd.clone()),
                     extra_args,
                     false,
                     window,
@@ -431,6 +494,7 @@ impl BresoWorkspace {
         if !manual {
             set.last_auto_checked_input_seq = Some(user_input_seq);
         }
+        let launch_batch_id = batch_id.clone();
         set.last_batch = Some(SubagentBatch {
             batch_id,
             user_input_seq,
@@ -445,7 +509,14 @@ impl BresoWorkspace {
         post_turn::save_sets(&self.subagent_sets);
 
         for (config_id, sid, prompt) in to_inject {
-            self.inject_subagent_prompt(main_task_id.to_string(), config_id, sid, prompt, cx);
+            self.inject_subagent_prompt(
+                main_task_id.to_string(),
+                launch_batch_id.clone(),
+                config_id,
+                sid,
+                prompt,
+                cx,
+            );
         }
         cx.notify();
     }
@@ -453,6 +524,7 @@ impl BresoWorkspace {
     fn inject_subagent_prompt(
         &mut self,
         main_task_id: String,
+        batch_id: String,
         config_id: String,
         task_id: String,
         prompt: String,
@@ -497,54 +569,89 @@ impl BresoWorkspace {
             }
 
             if ready {
+                let still_active = weak
+                    .update(cx, |this, _cx| {
+                        this.subagent_set(&main_task_id)
+                            .and_then(|s| s.last_batch.as_ref())
+                            .filter(|b| b.batch_id == batch_id)
+                            .and_then(|b| b.entries.iter().find(|e| e.config_id == config_id))
+                            .is_some_and(|e| e.status == SubagentRunStatus::Running)
+                    })
+                    .unwrap_or(false);
+                if !still_active {
+                    return;
+                }
                 let Some(sess) = sessions.get(&task_id) else {
                     return;
                 };
                 let info = sess.info_snapshot();
                 let digest = sess.digest();
                 let tail = sess.tail_plain_text(40);
+                let run_id_before = sess.run_id();
                 if let Some(blocker) = prompt_blocker(&info.status, digest.attention_kind, &tail) {
                     outcome = FollowUpDeliveryOutcome::blocker(blocker);
                 } else {
                     let prior_status = info.status;
                     let prior_since = digest.status_since_ms;
-                    let _ = sess.write_input(clean.as_bytes(), InputOrigin::Automation);
-                    for _ in 0..6 {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(450))
-                            .await;
-                        let Some(sess) = sessions.get(&task_id) else {
-                            break;
-                        };
-                        let info = sess.info_snapshot();
-                        let digest = sess.digest();
-                        let tail = sess.tail_plain_text(40);
-                        if let Some(blocker) =
-                            prompt_blocker(&info.status, digest.attention_kind, &tail)
-                        {
-                            outcome = FollowUpDeliveryOutcome::blocker(blocker);
-                            break;
-                        }
-                        let _ = sess.write_input(b"\r", InputOrigin::Automation);
-                        cx.background_executor()
-                            .timer(Duration::from_millis(450))
-                            .await;
-                        let Some(sess) = sessions.get(&task_id) else {
-                            break;
-                        };
-                        let info = sess.info_snapshot();
-                        let digest = sess.digest();
-                        if follow_up_submission_confirmed(
-                            &prior_status,
-                            prior_since,
-                            &info.status,
-                            digest.status_since_ms,
-                        ) {
-                            outcome = FollowUpDeliveryOutcome::Submitted;
-                            break;
-                        }
-                        if !sess.tail_plain_text(160).contains(&prefix) {
-                            break;
+                    if let Err(e) = sess.write_input(clean.as_bytes(), InputOrigin::Automation) {
+                        outcome = FollowUpDeliveryOutcome::NotLive;
+                        let _ = e;
+                    } else {
+                        for _ in 0..6 {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(450))
+                                .await;
+                            let entry_still_running = weak
+                                .update(cx, |this, _cx| {
+                                    this.subagent_set(&main_task_id)
+                                        .and_then(|s| s.last_batch.as_ref())
+                                        .filter(|b| b.batch_id == batch_id)
+                                        .and_then(|b| {
+                                            b.entries.iter().find(|e| e.config_id == config_id)
+                                        })
+                                        .is_some_and(|e| e.status == SubagentRunStatus::Running)
+                                })
+                                .unwrap_or(false);
+                            if !entry_still_running {
+                                return;
+                            }
+                            let Some(sess) = sessions.get(&task_id) else {
+                                break;
+                            };
+                            if sess.run_id() != run_id_before {
+                                outcome = FollowUpDeliveryOutcome::NotLive;
+                                break;
+                            }
+                            let info = sess.info_snapshot();
+                            let digest = sess.digest();
+                            let tail = sess.tail_plain_text(40);
+                            if let Some(blocker) =
+                                prompt_blocker(&info.status, digest.attention_kind, &tail)
+                            {
+                                outcome = FollowUpDeliveryOutcome::blocker(blocker);
+                                break;
+                            }
+                            let _ = sess.write_input(b"\r", InputOrigin::Automation);
+                            cx.background_executor()
+                                .timer(Duration::from_millis(450))
+                                .await;
+                            let Some(sess) = sessions.get(&task_id) else {
+                                break;
+                            };
+                            let info = sess.info_snapshot();
+                            let digest = sess.digest();
+                            if follow_up_submission_confirmed(
+                                &prior_status,
+                                prior_since,
+                                &info.status,
+                                digest.status_since_ms,
+                            ) {
+                                outcome = FollowUpDeliveryOutcome::Submitted;
+                                break;
+                            }
+                            if !sess.tail_plain_text(160).contains(&prefix) {
+                                break;
+                            }
                         }
                     }
                 }
@@ -556,10 +663,11 @@ impl BresoWorkspace {
                     .iter_mut()
                     .find(|s| s.main_task_id == main_task_id)
                 {
-                    if let Some(batch) = set.last_batch.as_mut() {
-                        if let Some(entry) =
-                            batch.entries.iter_mut().find(|e| e.config_id == config_id)
-                        {
+                    if let Some(batch) = set.last_batch.as_mut().filter(|b| b.batch_id == batch_id)
+                    {
+                        if let Some(entry) = batch.entries.iter_mut().find(|e| {
+                            e.config_id == config_id && e.status == SubagentRunStatus::Running
+                        }) {
                             entry.prompted = true;
                             if outcome != FollowUpDeliveryOutcome::Submitted {
                                 entry.status = SubagentRunStatus::Failed;
@@ -592,12 +700,13 @@ impl BresoWorkspace {
         main_task_id: &str,
         cx: &mut Context<Self>,
     ) {
-        let Some((feedback_prompt, main_sid)) = self
+        let Some((batch_id, feedback_prompt, main_sid)) = self
             .subagent_set(main_task_id)
             .and_then(|s| s.last_batch.as_ref())
             .filter(|b| !b.feedback_path.is_empty())
             .map(|b| {
                 (
+                    b.batch_id.clone(),
                     post_turn::build_main_feedback_prompt(b),
                     main_task_id.to_string(),
                 )
@@ -608,6 +717,9 @@ impl BresoWorkspace {
         let Some(sess) = self.sessions.get(&main_sid) else {
             return;
         };
+        if !self.task_supports_subagents(&main_sid, &sess.info_snapshot().agent_id) {
+            return;
+        }
         if !sess.is_live() {
             if let Some(set) = self
                 .subagent_sets
@@ -657,33 +769,87 @@ impl BresoWorkspace {
         let main_key = main_task_id.to_string();
         cx.spawn(async move |weak, cx| {
             let _guard = lane.lock().await;
+            let batch_still_current = weak
+                .update(cx, |this, _cx| {
+                    this.subagent_set(&main_key)
+                        .and_then(|s| s.last_batch.as_ref())
+                        .is_some_and(|b| b.batch_id == batch_id)
+                })
+                .unwrap_or(false);
+            if !batch_still_current {
+                return;
+            }
             let Some(sess) = sessions.get(&main_sid) else {
                 return;
             };
-            let _ = sess.write_input(feedback_prompt.as_bytes(), InputOrigin::Automation);
-            cx.background_executor()
-                .timer(Duration::from_millis(450))
-                .await;
+            let run_id_before = sess.run_id();
+            let info = sess.info_snapshot();
+            let digest = sess.digest();
             let mut notice: Option<String> = None;
-            if let Some(sess) = sessions.get(&main_sid) {
-                let info = sess.info_snapshot();
-                let digest = sess.digest();
-                if let Some(blocker) = prompt_blocker(
-                    &info.status,
-                    digest.attention_kind,
-                    &sess.tail_plain_text(40),
-                ) {
-                    notice = Some(match blocker {
-                        PromptBlocker::Approval => {
-                            "Main agent is waiting for approval — press Send feedback later"
-                                .to_string()
+            let mut delivered = false;
+            if let Some(blocker) = prompt_blocker(
+                &info.status,
+                digest.attention_kind,
+                &sess.tail_plain_text(40),
+            ) {
+                notice = Some(match blocker {
+                    PromptBlocker::Approval => {
+                        "Main agent is waiting for approval — press Send feedback later".to_string()
+                    }
+                    PromptBlocker::Dialog => {
+                        "Main agent has an open dialog — press Send feedback later".to_string()
+                    }
+                });
+            } else if let Err(e) =
+                sess.write_input(feedback_prompt.as_bytes(), InputOrigin::Automation)
+            {
+                notice = Some(format!("Failed sending feedback to main agent: {e}"));
+            } else {
+                cx.background_executor()
+                    .timer(Duration::from_millis(450))
+                    .await;
+                let batch_still_current = weak
+                    .update(cx, |this, _cx| {
+                        this.subagent_set(&main_key)
+                            .and_then(|s| s.last_batch.as_ref())
+                            .is_some_and(|b| b.batch_id == batch_id)
+                    })
+                    .unwrap_or(false);
+                if !batch_still_current {
+                    return;
+                }
+                if let Some(sess) = sessions.get(&main_sid) {
+                    if sess.run_id() != run_id_before {
+                        notice = Some(
+                            "Main agent restarted before feedback Enter — press Send feedback again"
+                                .to_string(),
+                        );
+                    } else {
+                        let info = sess.info_snapshot();
+                        let digest = sess.digest();
+                        if let Some(blocker) = prompt_blocker(
+                            &info.status,
+                            digest.attention_kind,
+                            &sess.tail_plain_text(40),
+                        ) {
+                            notice = Some(match blocker {
+                                PromptBlocker::Approval => {
+                                    "Main agent is waiting for approval — press Send feedback later"
+                                        .to_string()
+                                }
+                                PromptBlocker::Dialog => {
+                                    "Main agent has an open dialog — press Send feedback later"
+                                        .to_string()
+                                }
+                            });
+                        } else if let Err(e) = sess.write_input(b"\r", InputOrigin::Automation) {
+                            notice = Some(format!("Failed submitting feedback Enter: {e}"));
+                        } else {
+                            delivered = true;
                         }
-                        PromptBlocker::Dialog => {
-                            "Main agent has an open dialog — press Send feedback later".to_string()
-                        }
-                    });
+                    }
                 } else {
-                    let _ = sess.write_input(b"\r", InputOrigin::Automation);
+                    notice = Some("Main agent session exited before feedback submit".to_string());
                 }
             }
             let _ = weak.update(cx, |this, cx| {
@@ -692,18 +858,20 @@ impl BresoWorkspace {
                     .iter_mut()
                     .find(|s| s.main_task_id == main_key)
                 {
-                    if let Some(batch) = set.last_batch.as_mut() {
+                    if let Some(batch) = set.last_batch.as_mut().filter(|b| b.batch_id == batch_id)
+                    {
+                        batch.feedback_delivered = delivered;
                         batch.feedback_notice = notice.clone();
                     }
                 }
                 post_turn::save_sets(&this.subagent_sets);
                 if let Some(msg) = notice {
                     this.set_toast(msg, true, cx);
-                } else {
+                } else if delivered {
                     this.set_toast(
                         this.t(
-                            "Post-turn subagent feedback sent to main agent",
-                            "已将 Subagent 汇总反馈回传给主 Agent",
+                            "Post-turn subagent feedback queued for main agent",
+                            "已将 Subagent 汇总反馈放入主 Agent 输入队列",
                         ),
                         false,
                         cx,
@@ -748,10 +916,20 @@ impl BresoWorkspace {
 
             if let Some(batch) = set.last_batch.as_mut() {
                 for entry in &mut batch.entries {
-                    if entry.status != SubagentRunStatus::Running || !entry.prompted {
+                    if entry.status != SubagentRunStatus::Running {
                         continue;
                     }
                     let elapsed_ms = now_ms.saturating_sub(entry.started_at_ms);
+                    // Timeout must run BEFORE `!entry.prompted` or `Running` so no batch hangs forever.
+                    if elapsed_ms >= SUBAGENT_TIMEOUT_SECS * 1000 {
+                        entry.status = SubagentRunStatus::TimedOut;
+                        entry.summary = format!("Timed out after {SUBAGENT_TIMEOUT_SECS}s");
+                        dirty = true;
+                        continue;
+                    }
+                    if !entry.prompted {
+                        continue;
+                    }
                     if let Some(sess) = self.sessions.get(&entry.session_id) {
                         let info = sess.info_snapshot();
                         let digest = sess.digest();
@@ -778,10 +956,6 @@ impl BresoWorkspace {
                                 tail
                             };
                             dirty = true;
-                        } else if elapsed_ms >= SUBAGENT_TIMEOUT_SECS * 1000 {
-                            entry.status = SubagentRunStatus::TimedOut;
-                            entry.summary = format!("Timed out after {SUBAGENT_TIMEOUT_SECS}s");
-                            dirty = true;
                         }
                     } else {
                         entry.status = SubagentRunStatus::Failed;
@@ -790,18 +964,28 @@ impl BresoWorkspace {
                     }
                 }
 
-                if batch.all_settled() && !batch.feedback_delivered {
+                if batch.all_settled()
+                    && !batch.feedback_delivered
+                    && batch.feedback_path.is_empty()
+                    && batch.feedback_notice.is_none()
+                {
                     let md = post_turn::build_feedback_markdown(batch);
-                    if let Ok(path) = post_turn::write_brief_file(
+                    match post_turn::write_brief_file(
                         main_id,
                         &format!("{}-feedback.md", batch.batch_id),
                         &md,
                     ) {
-                        batch.feedback_path = path;
+                        Ok(path) => {
+                            batch.feedback_path = path;
+                            dirty = true;
+                            to_deliver.push(main_id.clone());
+                        }
+                        Err(e) => {
+                            batch.feedback_notice =
+                                Some(format!("Failed writing feedback brief: {e}"));
+                            dirty = true;
+                        }
                     }
-                    batch.feedback_delivered = true;
-                    dirty = true;
-                    to_deliver.push(main_id.clone());
                 }
             } else if let Some((ref status, kind, seq, had_user)) = main_state {
                 if post_turn::should_auto_trigger_batch(

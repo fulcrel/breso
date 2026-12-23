@@ -267,7 +267,7 @@ impl BresoWorkspace {
                                     cx.stop_propagation();
                                 }),
                             )
-                            .child(icon(IconKind::RemoteHost, 13.0, gpui::rgba(0x22d3eeff))),
+                            .child(icon(IconKind::RemoteHost, 13.0, palette::ssh_cyan())),
                     )
                     .child(
                         div()
@@ -345,7 +345,7 @@ impl BresoWorkspace {
                                 .bg(palette::diff_amber())
                                 .text_size(px(8.5))
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(gpui::rgba(0x140d03ff))
+                                .text_color(palette::on_amber())
                                 .child(format!("{waiting_count}")),
                         ),
                 );
@@ -496,13 +496,13 @@ impl BresoWorkspace {
                             .px_3()
                             .py_1p5()
                             .rounded(px(6.0))
-                            .bg(gpui::rgba(0x06b6d41f))
+                            .bg(palette::ssh_cyan_soft())
                             .border_1()
-                            .border_color(gpui::rgba(0x22d3ee55))
+                            .border_color(palette::ssh_cyan())
                             .cursor_pointer()
                             .text_size(px(12.0))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(gpui::rgba(0x22d3eeff))
+                            .text_color(palette::ssh_cyan())
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, window, cx| {
@@ -921,7 +921,7 @@ impl BresoWorkspace {
                             .justify_center()
                             .text_size(px(11.5))
                             .text_color(if proj.target.is_ssh() {
-                                gpui::rgba(0x22d3eeff)
+                                palette::ssh_cyan()
                             } else {
                                 palette::diff_amber()
                             })
@@ -930,7 +930,7 @@ impl BresoWorkspace {
                     } else if proj.target.is_ssh() {
                         div()
                             .flex_shrink_0()
-                            .child(icon(IconKind::RemoteHost, 13.0, gpui::rgba(0x22d3eeff)))
+                            .child(icon(IconKind::RemoteHost, 13.0, palette::ssh_cyan()))
                             .into_any_element()
                     } else {
                         div()
@@ -966,10 +966,10 @@ impl BresoWorkspace {
                                 .px_1()
                                 .py(px(0.5))
                                 .rounded(px(3.5))
-                                .bg(gpui::rgba(0x06b6d422))
+                                .bg(palette::ssh_cyan_soft())
                                 .text_size(px(9.0))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(gpui::rgba(0x22d3eeff))
+                                .text_color(palette::ssh_cyan())
                                 .max_w(px(74.0))
                                 .truncate()
                                 .child(badge),
@@ -1133,7 +1133,7 @@ impl BresoWorkspace {
                         task_tree = task_tree
                             .child(self.render_team_member_nested_row(&run, member, chrome, cx));
                     }
-                } else {
+                } else if self.task_supports_subagents(&s.id, &s.agent_id) {
                     for sa_row in self.render_subagent_nested_rows(&s.id, chrome, cx) {
                         task_tree = task_tree.child(sa_row);
                     }
@@ -1442,8 +1442,7 @@ impl BresoWorkspace {
                             )
                         })
                         .when_some(
-                            team_kind
-                                .is_none()
+                            self.task_supports_subagents(&s.id, &s.agent_id)
                                 .then(|| self.subagent_pill_summary(&s.id))
                                 .flatten(),
                             |d, (total, running, has_issue)| {
@@ -1814,10 +1813,10 @@ impl BresoWorkspace {
         let sid_res = s.id.clone();
         let sid_cls = s.id.clone();
 
-        let is_team = self.team_runs.iter().any(|r| r.id == s.id);
+        let supports_subagents = self.task_supports_subagents(&s.id, &s.agent_id);
         let sid_sa = s.id.clone();
         let menu_w = 176.0;
-        let menu_h = if is_team { 104.0 } else { 132.0 };
+        let menu_h = if supports_subagents { 142.0 } else { 104.0 };
         let (left, top) = compute_clamped_menu_origin(
             f32::from(pos.x),
             f32::from(pos.y),
@@ -1842,30 +1841,44 @@ impl BresoWorkspace {
             .flex_col()
             .gap(px(1.0))
             .on_mouse_down(MouseButton::Left, |_, _w, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _w, cx| cx.stop_propagation())
-            .child(context_menu_item(
-                lang.t("Rename Task", "重命名任务"),
-                false,
-                cx.listener(move |this, _, window, cx| {
-                    this.begin_rename_session(&sid_ren, &title_ren, window, cx);
-                    cx.stop_propagation();
-                }),
-            ));
-        if !is_team {
-            menu = menu.child(context_menu_item(
-                lang.t("Subagents…", "后置 Subagents…"),
-                false,
-                cx.listener(move |this, _, _w, cx| {
-                    this.open_subagents_modal(&sid_sa, cx);
-                    cx.stop_propagation();
-                }),
-            ));
+            .on_mouse_down(MouseButton::Right, |_, _w, cx| cx.stop_propagation());
+        if supports_subagents {
+            menu = menu
+                .child(context_menu_item(
+                    lang.t("Subagents…", "后置 Subagents…"),
+                    false,
+                    cx.listener(move |this, _, _w, cx| {
+                        this.open_subagents_modal(&sid_sa, cx);
+                        cx.stop_propagation();
+                    }),
+                ))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .my_1()
+                        .h(px(1.0))
+                        .w_full()
+                        .bg(palette::border()),
+                );
         }
         menu.child(context_menu_item(
-            lang.t("Restart Fresh", "重新启动会话"),
+            lang.t("Rename Task", "重命名任务"),
             false,
             cx.listener(move |this, _, window, cx| {
-                this.resume_session(&sid_res, true, window, cx);
+                this.begin_rename_session(&sid_ren, &title_ren, window, cx);
+                cx.stop_propagation();
+            }),
+        ))
+        .child(context_menu_item(
+            lang.t("Restart Fresh (New Chat)", "全新重启（新对话）"),
+            false,
+            cx.listener(move |this, _, window, cx| {
+                this.resume_session(
+                    &sid_res,
+                    crate::ui::workspace::ResumeMode::RestartFresh,
+                    window,
+                    cx,
+                );
                 cx.stop_propagation();
             }),
         ))

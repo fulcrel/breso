@@ -278,10 +278,10 @@ impl BresoWorkspace {
                                         .px_1p5()
                                         .py(px(1.0))
                                         .rounded(px(4.0))
-                                        .bg(gpui::rgba(0x06b6d422))
+                                        .bg(palette::ssh_cyan_soft())
                                         .text_size(px(10.0))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(gpui::rgba(0x22d3eeff))
+                                        .text_color(palette::ssh_cyan())
                                         .max_w(px(180.0))
                                         .truncate()
                                         .child(format!("SSH · {loc}")),
@@ -4897,10 +4897,10 @@ impl BresoWorkspace {
                                                 .px_1p5()
                                                 .py(px(1.0))
                                                 .rounded(px(4.0))
-                                                .bg(gpui::rgba(0x22c55e24))
+                                                .bg(palette::status_running_soft())
                                                 .text_size(px(10.5))
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(gpui::rgba(0x22c55eff))
+                                                .text_color(palette::status_running())
                                                 .child(format!("+{}", diff.additions)),
                                         )
                                     })
@@ -4910,10 +4910,10 @@ impl BresoWorkspace {
                                                 .px_1p5()
                                                 .py(px(1.0))
                                                 .rounded(px(4.0))
-                                                .bg(gpui::rgba(0xef444424))
+                                                .bg(palette::status_danger_soft())
                                                 .text_size(px(10.5))
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(gpui::rgba(0xef4444ff))
+                                                .text_color(palette::status_danger())
                                                 .child(format!("-{}", diff.deletions)),
                                         )
                                     }),

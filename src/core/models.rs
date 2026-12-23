@@ -947,6 +947,10 @@ pub struct SessionInfo {
     /// Dedicated Git branch created for this task's worktree
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_branch: Option<String>,
+    /// Non-owning pinned directory (e.g. a subagent inheriting a main task's worktree)
+    /// preserved across restarts without granting worktree deletion ownership.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_cwd: Option<String>,
     pub git_branch: Option<String>,
     pub runtime: RuntimeKind,
     pub status: SessionStatus,
@@ -975,6 +979,8 @@ pub struct PersistedTask {
     pub worktree_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_cwd: Option<String>,
     #[serde(default)]
     pub proxy_mode: ProxyMode,
     pub created_at: u64,
@@ -994,6 +1000,7 @@ impl PersistedTask {
             target: info.target.clone(),
             worktree_path: info.worktree_path.clone(),
             worktree_branch: info.worktree_branch.clone(),
+            pinned_cwd: info.pinned_cwd.clone(),
             proxy_mode: info.proxy_mode.clone(),
             created_at: info.created_at,
             last_active_at: now,
@@ -1012,6 +1019,7 @@ impl PersistedTask {
             target: self.target.clone(),
             worktree_path: self.worktree_path.clone(),
             worktree_branch: self.worktree_branch.clone(),
+            pinned_cwd: self.pinned_cwd.clone(),
             git_branch: if self.target.is_ssh() {
                 None
             } else {

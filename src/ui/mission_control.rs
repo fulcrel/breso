@@ -2326,7 +2326,7 @@ impl BresoWorkspace {
                                     },
                                     13.0,
                                     if is_ssh {
-                                        rgba(0x22d3eeff)
+                                        palette::ssh_cyan()
                                     } else {
                                         palette::folder_amber()
                                     },
@@ -2922,6 +2922,7 @@ mod tests {
             target: crate::models::WorkspaceTarget::Local,
             worktree_path: None,
             worktree_branch: None,
+            pinned_cwd: None,
             proxy_mode: crate::models::ProxyMode::Direct,
             created_at: 0,
             last_active_at: 0,

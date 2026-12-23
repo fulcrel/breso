@@ -205,12 +205,18 @@ pub fn build_subagent_brief(
     main_output: &str,
     git_status_short: &str,
 ) -> String {
+    let clean_title = sanitize_bounded_text(main_title, 240);
+    let clean_cwd = sanitize_bounded_text(main_cwd, 400);
     let clean_output = sanitize_bounded_text(main_output, MAX_OUTPUT_CHARS);
     let clean_git = sanitize_bounded_text(git_status_short, 800);
     let mut doc = format!(
         "# Main Agent Turn Context\n\n- Task: {}\n- Working dir: `{}`\n",
-        main_title.trim(),
-        main_cwd.trim()
+        if clean_title.is_empty() {
+            "(untitled)"
+        } else {
+            &clean_title
+        },
+        clean_cwd
     );
     if !clean_git.is_empty() {
         doc.push_str("\n## Git Status (optional context)\n\n```\n");
@@ -245,7 +251,10 @@ pub fn build_subagent_prompt(cfg: &PostTurnSubagentConfig, brief_path: &str) -> 
         }
         s
     };
-    let clean_name = cfg.name.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clean_name = sanitize_bounded_text(cfg.name.trim(), 120)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     format!(
         "You are Breso post-turn subagent '{clean_name}'. Read the context brief at '{brief_path}' (and inspect any referenced files if needed). Task: {task_instr}. IMPORTANT: Do NOT modify repository files; stay read-only and end with a concise summary of findings (or 'NO ISSUES')."
     )
@@ -257,9 +266,10 @@ pub fn build_feedback_markdown(batch: &SubagentBatch) -> String {
         batch.batch_id
     );
     for entry in &batch.entries {
+        let clean_name = sanitize_bounded_text(entry.name.trim(), 120);
         md.push_str(&format!(
             "## {} ({} · {})\n\n",
-            entry.name,
+            clean_name,
             entry.agent_id,
             entry.status.label()
         ));
@@ -279,7 +289,10 @@ pub fn build_main_feedback_prompt(batch: &SubagentBatch) -> String {
     let statuses: Vec<String> = batch
         .entries
         .iter()
-        .map(|e| format!("{}={}", e.name.trim(), e.status.label()))
+        .map(|e| {
+            let clean_name = sanitize_bounded_text(e.name.trim(), 120);
+            format!("{clean_name}={}", e.status.label())
+        })
         .collect();
     format!(
         "Post-turn subagents finished ({}). Read the aggregated feedback at '{}' and address any valid issues or questions before your final response.",
@@ -356,7 +369,12 @@ fn load_sets_from(path: &Path) -> Result<Vec<TaskSubagentSet>, String> {
     match serde_json::from_str::<Vec<TaskSubagentSet>>(&raw) {
         Ok(sets) => Ok(sets),
         Err(err) => {
-            crate::config_store::backup_corrupt_file(path, &err.to_string());
+            if !crate::config_store::backup_corrupt_file(path, &err.to_string()) {
+                return Err(format!(
+                    "Refusing to overwrite corrupt {} because backup failed",
+                    path.display()
+                ));
+            }
             Ok(Vec::new())
         }
     }
@@ -484,14 +502,15 @@ mod tests {
     #[test]
     fn brief_and_feedback_redact_secrets_and_build_single_return_prompt() {
         let brief = build_subagent_brief(
-            "Design auth",
-            "/tmp/repo",
+            "Design auth ghp_1234567890abcdefABCDEF1234567890",
+            "/tmp/repo/sk-ant-api03-AbCdEf1234567890",
             "line ok\nAPI_KEY=sk-ant-api03-AbCdEf1234567890\nfinal summary",
             "M src/lib.rs",
         );
         assert!(brief.contains("line ok"));
         assert!(brief.contains("[redacted line]"));
         assert!(!brief.contains("sk-ant-api03"));
+        assert!(!brief.contains("ghp_1234567890"));
 
         let batch = SubagentBatch {
             batch_id: "b1".to_string(),

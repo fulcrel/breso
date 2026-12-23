@@ -69,6 +69,38 @@ pub enum SettingsTab {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResumeMode {
+    /// Wake only if stopped/dormant; keep snapshot and resume folder history.
+    WakeOnly,
+    /// Restart even if live; keep snapshot and resume folder history (e.g. after switching proxy route).
+    RestartResume,
+    /// Restart even if live; delete snapshot and start a fresh conversation.
+    RestartFresh,
+}
+
+/// Returns `None` when a live session should be left untouched, otherwise `Some(preserve_history)`.
+pub(crate) fn resume_action_plan(mode: ResumeMode, is_live: bool) -> Option<bool> {
+    match mode {
+        ResumeMode::WakeOnly if is_live => None,
+        ResumeMode::WakeOnly | ResumeMode::RestartResume => Some(true),
+        ResumeMode::RestartFresh => Some(false),
+    }
+}
+
+/// Normalizes a local folder path for cross-project / symlink-safe sibling collision checks.
+fn canonical_folder_key(path: &str) -> String {
+    let resolved = std::fs::canonicalize(path)
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| path.to_string());
+    let trimmed = resolved.trim_end_matches(['/', '\\']).to_string();
+    if cfg!(windows) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkspaceViewMode {
     Terminal,
     MissionControl,
@@ -415,6 +447,7 @@ impl BresoWorkspace {
         cx: &mut Context<Self>,
     ) -> Self {
         let config = config_store::load_config();
+        crate::ui::palette::set_active_skin(config.app_skin);
         let recovery_notice = config_store::take_last_recovery_notice();
         let tasks = task_store::load_tasks();
         let mut team_runs = team::load_runs();
@@ -505,7 +538,7 @@ impl BresoWorkspace {
                 },
                 move |sid, window, cx| {
                     let _ = weak_resume.update(cx, |this, cx| {
-                        this.resume_session(&sid, false, window, cx);
+                        this.resume_session(&sid, ResumeMode::WakeOnly, window, cx);
                     });
                 },
                 move |new_sz, cx| {
@@ -986,11 +1019,13 @@ impl BresoWorkspace {
                     }
                     if !exited_ids.is_empty() {
                         let pm = Arc::clone(&this.proxy_manager);
-                        this.runtime.spawn(async move {
-                            for sid in exited_ids {
-                                pm.remove_session(&sid).await;
+                        for sid in exited_ids {
+                            // Remove synchronously after live-check (shutdown() is non-blocking)
+                            // so a fast restart can never lose its newly registered proxy handle.
+                            if !this.sessions.get(&sid).is_some_and(|s| s.is_live()) {
+                                this.runtime.block_on(pm.remove_session(&sid));
                             }
-                        });
+                        }
                         dirty = true;
                     }
                     if let Some((_, _, at)) = this.toast {
@@ -1733,6 +1768,7 @@ impl BresoWorkspace {
             target: WorkspaceTarget::Local,
             worktree_path: None,
             worktree_branch: None,
+            pinned_cwd: None,
             git_branch: None,
             runtime: RuntimeKind::BuiltinPty,
             status,
@@ -2153,12 +2189,12 @@ impl BresoWorkspace {
         let should_resume = auto_resume && sess.as_ref().is_some_and(|s| !s.is_live());
         self.terminal_view
             .update(cx, |tv, cx| tv.set_session(sess, cx));
-        self.sync_companion_to_active(cx);
+        self.sync_companion_to_active_with_spawn(auto_resume, cx);
         let fh = self.terminal_view.read(cx).focus_handle(cx);
         fh.focus(window, cx);
 
         if should_resume {
-            self.resume_session(session_id, false, window, cx);
+            self.resume_session(session_id, ResumeMode::WakeOnly, window, cx);
         }
         if self.right_panel_open {
             self.refresh_git_changes_now(cx);
@@ -3186,6 +3222,65 @@ impl BresoWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<String> {
+        self.create_task_session_inner(
+            project_id,
+            agent_id,
+            launch_mode,
+            custom_title_raw,
+            initial_command,
+            use_worktree,
+            None,
+            extra_args,
+            activate,
+            window,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_task_session_with_cwd(
+        &mut self,
+        project_id: &str,
+        agent_id: &str,
+        launch_mode: LaunchMode,
+        custom_title_raw: Option<String>,
+        initial_command: Option<String>,
+        override_cwd: Option<String>,
+        extra_args: Vec<String>,
+        activate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        self.create_task_session_inner(
+            project_id,
+            agent_id,
+            launch_mode,
+            custom_title_raw,
+            initial_command,
+            false,
+            override_cwd,
+            extra_args,
+            activate,
+            window,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_task_session_inner(
+        &mut self,
+        project_id: &str,
+        agent_id: &str,
+        launch_mode: LaunchMode,
+        custom_title_raw: Option<String>,
+        initial_command: Option<String>,
+        use_worktree: bool,
+        override_cwd: Option<String>,
+        extra_args: Vec<String>,
+        activate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
         let project = self
             .config
             .projects
@@ -3212,22 +3307,26 @@ impl BresoWorkspace {
             None => (agent.name.clone(), false),
         };
 
-        let (effective_cwd, worktree_path, worktree_branch) =
-            if use_worktree && !project.target.is_ssh() {
-                match git_worktree::create_task_worktree(&project.path, &title) {
-                    Ok(wt) => (
-                        wt.worktree_path.clone(),
-                        Some(wt.worktree_path),
-                        Some(wt.branch),
-                    ),
-                    Err(e) => {
-                        self.set_toast(e, true, cx);
-                        return None;
-                    }
+        let (effective_cwd, worktree_path, worktree_branch, pinned_cwd) = if let Some(dir) =
+            override_cwd.filter(|d| !project.target.is_ssh() && std::path::Path::new(d).is_dir())
+        {
+            (dir.clone(), None, None, Some(dir))
+        } else if use_worktree && !project.target.is_ssh() {
+            match git_worktree::create_task_worktree(&project.path, &title) {
+                Ok(wt) => (
+                    wt.worktree_path.clone(),
+                    Some(wt.worktree_path),
+                    Some(wt.branch),
+                    None,
+                ),
+                Err(e) => {
+                    self.set_toast(e, true, cx);
+                    return None;
                 }
-            } else {
-                (project.path.clone(), None, None)
-            };
+            }
+        } else {
+            (project.path.clone(), None, None, None)
+        };
 
         let proxy_mode = project
             .proxy_override
@@ -3301,6 +3400,7 @@ impl BresoWorkspace {
             target: project.target.clone(),
             worktree_path: worktree_path.clone(),
             worktree_branch: worktree_branch.clone(),
+            pinned_cwd,
             shell: self.effective_shell(),
             agent: agent.clone(),
             override_args,
@@ -3315,6 +3415,7 @@ impl BresoWorkspace {
             rows,
             all_agents: self.config.agents.clone(),
             hook_endpoint,
+            recreate_tmux: false,
         };
 
         let proxy_allocated = prepared_proxy.local_port.is_some();
@@ -3376,14 +3477,15 @@ impl BresoWorkspace {
     pub fn resume_session(
         &mut self,
         session_id: &str,
-        fresh_restart: bool,
+        mode: ResumeMode,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.open_context_menu = None;
-        if !fresh_restart && self.sessions.get(session_id).is_some_and(|s| s.is_live()) {
+        let is_live = self.sessions.get(session_id).is_some_and(|s| s.is_live());
+        let Some(preserve_history) = resume_action_plan(mode, is_live) else {
             return;
-        }
+        };
         let info = if let Some(s) = self.sessions.get(session_id) {
             s.info_snapshot()
         } else if let Some(t) = self.tasks.iter().find(|t| t.id == session_id) {
@@ -3433,13 +3535,19 @@ impl BresoWorkspace {
             .find(|p| p.id == info.project_id)
             .map(|p| p.path.clone());
 
-        // Anchor waking Agent tasks to their owning worktree/project folder so a prior shell `cd`
+        // Anchor waking Agent tasks to their owning worktree/pinned/project folder so a prior shell `cd`
         // (persisted via OSC 7) can never cause a task under Project A to wake up inside Project B.
         let target_cwd = if target.is_ssh() {
             info.cwd.clone()
         } else if let Some(ref wt) = info.worktree_path {
             if std::path::Path::new(wt).is_dir() {
                 wt.clone()
+            } else {
+                project_path_opt.unwrap_or_else(|| info.cwd.clone())
+            }
+        } else if let Some(ref pinned) = info.pinned_cwd {
+            if std::path::Path::new(pinned).is_dir() {
+                pinned.clone()
             } else {
                 project_path_opt.unwrap_or_else(|| info.cwd.clone())
             }
@@ -3464,19 +3572,68 @@ impl BresoWorkspace {
         // Unified strict folder-scoped resume across ALL agents on wake:
         // resolve exact verified session IDs (`agy --conversation <id>`, `codex resume <id>`,
         // `opencode --session <id>`) so NO CLI can ever cross-resume another folder's session.
-        let has_sibling_live_agy = agent.id == "agy"
-            && self.sessions.list_infos().values().any(|other| {
+        // Guard against hijacking ANY sibling task (live or stopped, across projects, immune to
+        // OSC 7 cwd drift and path aliases) that owns the same canonical physical directory.
+        let ssh_root_key = |t: &WorkspaceTarget, fallback: &str| -> String {
+            match t {
+                WorkspaceTarget::Ssh {
+                    host, remote_path, ..
+                } => format!("{}:{}", host.trim(), remote_path.trim_end_matches('/')),
+                WorkspaceTarget::Local => fallback.trim_end_matches('/').to_string(),
+            }
+        };
+        let target_dir_key = if target.is_ssh() {
+            ssh_root_key(&target, &target_cwd)
+        } else {
+            canonical_folder_key(&target_cwd)
+        };
+        let sibling_root_key = |other: &SessionInfo| -> String {
+            if other.target.is_ssh() {
+                return ssh_root_key(&other.target, &other.cwd);
+            }
+            let owning = other
+                .worktree_path
+                .as_deref()
+                .filter(|p| std::path::Path::new(p).is_dir())
+                .or_else(|| {
+                    other
+                        .pinned_cwd
+                        .as_deref()
+                        .filter(|p| std::path::Path::new(p).is_dir())
+                })
+                .or_else(|| {
+                    self.config
+                        .projects
+                        .iter()
+                        .find(|p| p.id == other.project_id)
+                        .map(|p| p.path.as_str())
+                        .filter(|p| std::path::Path::new(p).is_dir())
+                })
+                .unwrap_or(other.cwd.as_str());
+            canonical_folder_key(owning)
+        };
+        let sibling_collision = agent.id != "shell"
+            && (self.sessions.list_infos().values().any(|other| {
                 other.id != session_id
-                    && other.project_id == info.project_id
-                    && other.agent_id == "agy"
-                    && other.is_live
-            });
+                    && other.agent_id == agent.id
+                    && other.target.is_ssh() == target.is_ssh()
+                    && sibling_root_key(other) == target_dir_key
+            }) || self.tasks.iter().any(|t| {
+                let other = t.to_stopped_session_info();
+                other.id != session_id
+                    && other.agent_id == agent.id
+                    && other.target.is_ssh() == target.is_ssh()
+                    && sibling_root_key(&other) == target_dir_key
+            }));
 
-        let override_args = if fresh_restart {
-            task_store::remove_snapshot(session_id);
+        let mut skipped_resume_due_to_sibling = false;
+        let override_args = if !preserve_history {
             None
         } else if target.is_ssh() {
-            if agent.resume_args.is_empty() {
+            if sibling_collision {
+                skipped_resume_due_to_sibling = true;
+                None
+            } else if agent.resume_args.is_empty() {
                 None
             } else {
                 Some(agent.resume_args.clone())
@@ -3485,14 +3642,18 @@ impl BresoWorkspace {
             match resolve_agent_folder_resume(&agent.id, &target_cwd, &agent.resume_args) {
                 FolderResumePlan::Fresh => None,
                 FolderResumePlan::ResumeExact(exact_args) => {
-                    if has_sibling_live_agy {
+                    if sibling_collision {
+                        skipped_resume_due_to_sibling = true;
                         None
                     } else {
                         Some(exact_args)
                     }
                 }
                 FolderResumePlan::FallbackToPreset => {
-                    if agent.resume_args.is_empty() {
+                    if sibling_collision {
+                        skipped_resume_due_to_sibling = true;
+                        None
+                    } else if agent.resume_args.is_empty() {
                         None
                     } else {
                         Some(agent.resume_args.clone())
@@ -3511,6 +3672,7 @@ impl BresoWorkspace {
             target,
             worktree_path: info.worktree_path.clone(),
             worktree_branch: info.worktree_branch.clone(),
+            pinned_cwd: info.pinned_cwd.clone(),
             shell: self.effective_shell(),
             agent,
             override_args,
@@ -3525,16 +3687,27 @@ impl BresoWorkspace {
             rows,
             all_agents: self.config.agents.clone(),
             hook_endpoint,
+            recreate_tmux: !matches!(mode, ResumeMode::WakeOnly),
         };
 
         let proxy_allocated = prepared_proxy.local_port.is_some();
-        match self.sessions.spawn_or_restart(req, !fresh_restart) {
+        match self.sessions.spawn_or_restart(req, preserve_history) {
             Ok(sess) => {
                 if self.active_session_id.as_deref() == Some(session_id) {
                     self.terminal_view
                         .update(cx, |tv, cx| tv.set_session(Some(sess), cx));
                     let fh = self.terminal_view.read(cx).focus_handle(cx);
                     fh.focus(window, cx);
+                }
+                if skipped_resume_due_to_sibling {
+                    self.set_toast(
+                        self.t(
+                            "Started fresh to avoid colliding with another live task of this agent in the same folder",
+                            "同目录已有同类在线任务，已改为新开会话避免串历史",
+                        ),
+                        false,
+                        cx,
+                    );
                 }
                 cx.notify();
             }
@@ -3699,7 +3872,11 @@ impl BresoWorkspace {
                 }
             };
 
-        if info.router_wired {
+        // InheritShell bypasses the loopback router and relies on original shell env vars,
+        // so entering or leaving InheritShell requires a session restart rather than a hot swap.
+        let involves_inherit_shell = matches!(new_mode, ProxyMode::InheritShell)
+            || matches!(info.proxy_mode, ProxyMode::InheritShell);
+        if info.router_wired && !involves_inherit_shell {
             let pm = Arc::clone(&self.proxy_manager);
             let sid_c = sid.clone();
             self.runtime.block_on(async move {
@@ -4074,6 +4251,7 @@ impl BresoWorkspace {
 
     pub fn set_app_skin(&mut self, skin: AppSkin, cx: &mut Context<Self>) {
         self.config.app_skin = skin;
+        crate::ui::palette::set_active_skin(skin);
         self.save_config_now(cx);
         cx.notify();
     }
@@ -4286,6 +4464,7 @@ impl BresoWorkspace {
             target: parent.target.clone(),
             worktree_path: parent.worktree_path.clone(),
             worktree_branch: parent.worktree_branch.clone(),
+            pinned_cwd: parent.pinned_cwd.clone(),
             shell: self.effective_shell(),
             agent: shell_agent,
             override_args: None,
@@ -4300,6 +4479,7 @@ impl BresoWorkspace {
             rows: rows.max(8),
             all_agents: self.config.agents.clone(),
             hook_endpoint: None,
+            recreate_tmux: false,
         };
         match self.sessions.spawn_ephemeral(req) {
             Ok(sess) => {
@@ -4312,6 +4492,10 @@ impl BresoWorkspace {
     }
 
     fn sync_companion_to_active(&mut self, cx: &mut Context<Self>) {
+        self.sync_companion_to_active_with_spawn(true, cx);
+    }
+
+    fn sync_companion_to_active_with_spawn(&mut self, allow_spawn: bool, cx: &mut Context<Self>) {
         let Some(info) = self.active_session_info() else {
             self.companion_terminal_view
                 .update(cx, |tv, cx| tv.set_session(None, cx));
@@ -4322,7 +4506,7 @@ impl BresoWorkspace {
                 .update(cx, |tv, cx| tv.set_session(None, cx));
             return;
         }
-        if !self.companion_sessions.contains_key(&info.id) {
+        if allow_spawn && !self.companion_sessions.contains_key(&info.id) {
             self.spawn_companion_for_session(&info, cx);
         }
         let sess = self.companion_sessions.get(&info.id).cloned();
@@ -5083,6 +5267,7 @@ impl BresoWorkspace {
             Arc::clone(&self.sessions.ui_version),
         ) {
             Ok((handle, action_rx)) => {
+                let stop_token = handle.stop_token();
                 self.last_remote_devices_gen = 0;
                 self.last_remote_was_running = false;
                 self.remote_control = Some(handle);
@@ -5105,6 +5290,12 @@ impl BresoWorkspace {
                             }
                         }
                         for env in batch {
+                            if stop_token.is_stopped() {
+                                let _ = env.reply.send(
+                                    serde_json::json!({ "ok": false, "error": "Remote control stopped" }),
+                                );
+                                continue;
+                            }
                             let _ = cx.update(|window, app| {
                                 let resp = weak_rc
                                     .update(app, |this, cx| {
@@ -5439,11 +5630,15 @@ impl BresoWorkspace {
                 }
             }
             RemoteAction::ResumeSession { session_id } => {
-                self.resume_session(&session_id, false, window, cx);
+                self.resume_session(&session_id, ResumeMode::WakeOnly, window, cx);
                 serde_json::json!({ "ok": true })
             }
             RemoteAction::FocusSession { session_id } => {
                 self.select_session(&session_id, window, cx);
+                serde_json::json!({ "ok": true })
+            }
+            RemoteAction::PreviewSession { session_id } => {
+                self.preview_session(&session_id, window, cx);
                 serde_json::json!({ "ok": true })
             }
             RemoteAction::NewTask {
@@ -7996,6 +8191,7 @@ mod tests {
             target: WorkspaceTarget::Local,
             worktree_path: None,
             worktree_branch: None,
+            pinned_cwd: None,
             proxy_mode: ProxyMode::default(),
             created_at: 0,
             last_active_at: 0,
@@ -8105,5 +8301,27 @@ mod tests {
         let alias_cfg: AppConfig =
             serde_json::from_str(r#"{"language":"zh"}"#).expect("zh alias parses");
         assert_eq!(alias_cfg.language, UiLanguage::ZhCn);
+    }
+
+    #[test]
+    fn resume_action_plan_preserves_history_for_route_restart() {
+        assert_eq!(resume_action_plan(ResumeMode::WakeOnly, true), None);
+        assert_eq!(resume_action_plan(ResumeMode::WakeOnly, false), Some(true));
+        assert_eq!(
+            resume_action_plan(ResumeMode::RestartResume, true),
+            Some(true)
+        );
+        assert_eq!(
+            resume_action_plan(ResumeMode::RestartResume, false),
+            Some(true)
+        );
+        assert_eq!(
+            resume_action_plan(ResumeMode::RestartFresh, true),
+            Some(false)
+        );
+        assert_eq!(
+            resume_action_plan(ResumeMode::RestartFresh, false),
+            Some(false)
+        );
     }
 }

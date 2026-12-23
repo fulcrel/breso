@@ -59,7 +59,9 @@ pub fn load_config() -> AppConfig {
     let mut cfg: AppConfig = match serde_json::from_str(&raw) {
         Ok(parsed) => parsed,
         Err(err) => {
-            backup_corrupt_file(&path, &err.to_string());
+            if !backup_corrupt_file(&path, &err.to_string()) {
+                CONFIG_LOAD_FAILED.store(true, std::sync::atomic::Ordering::Release);
+            }
             AppConfig::default()
         }
     };
@@ -75,7 +77,9 @@ fn migrate_config(cfg: &mut AppConfig) {
     ensure_defaults(cfg);
 }
 
-pub fn backup_corrupt_file(path: &Path, reason: &str) {
+/// Copies a corrupt file aside before recovery. Returns `true` only if the backup succeeded;
+/// callers MUST refuse to overwrite the original file when this returns `false`.
+pub fn backup_corrupt_file(path: &Path, reason: &str) -> bool {
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -84,18 +88,26 @@ pub fn backup_corrupt_file(path: &Path, reason: &str) {
     if backup.exists() {
         backup = path.with_extension(format!("json.corrupt.{ts}.{}", uuid::Uuid::new_v4()));
     }
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.json");
     if let Err(err) = fs::copy(path, &backup) {
+        let notice = format!(
+            "Failed backing up corrupt {fname} ({err}); saves are paused to prevent data loss"
+        );
+        *LAST_RECOVERY_NOTICE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(notice);
         eprintln!(
-            "[Breso] Failed backing up {} to {}: {err}",
+            "[Breso] Failed backing up {} to {}: {err} (reason: {reason})",
             path.display(),
             backup.display()
         );
+        return false;
     }
     let notice = format!(
-        "Recovered {} (backup saved to {})",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("config.json"),
+        "Recovered {fname} (backup saved to {})",
         backup
             .file_name()
             .and_then(|n| n.to_str())
@@ -109,6 +121,7 @@ pub fn backup_corrupt_file(path: &Path, reason: &str) {
         path.display(),
         backup.display()
     );
+    true
 }
 
 pub fn save_config(cfg: &AppConfig) -> Result<(), String> {

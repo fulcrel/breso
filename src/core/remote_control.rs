@@ -21,7 +21,7 @@ use std::net::SocketAddr;
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
@@ -135,6 +135,9 @@ pub enum RemoteAction {
         session_id: String,
     },
     FocusSession {
+        session_id: String,
+    },
+    PreviewSession {
         session_id: String,
     },
     NewTask {
@@ -303,7 +306,7 @@ struct ServerShared {
     public_url: Mutex<Option<String>>,
     sessions: Arc<SessionManager>,
     action_tx: mpsc::Sender<RemoteActionEnvelope>,
-    stop: AtomicBool,
+    stop: Arc<AtomicBool>,
     stop_notify: Notify,
     auth_notify: Notify,
     ui_version: Arc<AtomicU64>,
@@ -347,6 +350,15 @@ impl Drop for TunnelGuard {
 pub struct RemoteControlHandle {
     shared: Arc<ServerShared>,
     tunnel: Arc<Mutex<TunnelGuard>>,
+}
+
+#[derive(Clone)]
+pub struct RemoteStopToken(Arc<AtomicBool>);
+
+impl RemoteStopToken {
+    pub fn is_stopped(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
 }
 
 impl RemoteControlHandle {
@@ -396,7 +408,7 @@ impl RemoteControlHandle {
             public_url: Mutex::new(None),
             sessions,
             action_tx,
-            stop: AtomicBool::new(false),
+            stop: Arc::new(AtomicBool::new(false)),
             stop_notify: Notify::new(),
             auth_notify: Notify::new(),
             ui_version: Arc::clone(&ui_version),
@@ -425,14 +437,30 @@ impl RemoteControlHandle {
                 return;
             };
             loop {
+                // Register the stop waiter BEFORE checking `stop` so a concurrent `notify_waiters()`
+                // can never be lost between the check and the select poll.
+                let stop_fut = shared_srv.stop_notify.notified();
+                tokio::pin!(stop_fut);
+                if shared_srv.stop.load(Ordering::Acquire) {
+                    break;
+                }
                 tokio::select! {
-                    _ = shared_srv.stop_notify.notified() => break,
+                    _ = &mut stop_fut => break,
                     accept_res = listener.accept() => {
                         match accept_res {
                             Ok((stream, addr)) => {
                                 let s = Arc::clone(&shared_srv);
                                 tokio::spawn(async move {
-                                    handle_http_connection(stream, addr, s).await;
+                                    let conn_stop = s.stop_notify.notified();
+                                    tokio::pin!(conn_stop);
+                                    if s.stop.load(Ordering::Acquire) {
+                                        return;
+                                    }
+                                    let s_conn = Arc::clone(&s);
+                                    tokio::select! {
+                                        _ = &mut conn_stop => {}
+                                        _ = handle_http_connection(stream, addr, s_conn) => {}
+                                    }
                                 });
                             }
                             Err(_) => {
@@ -548,14 +576,21 @@ impl RemoteControlHandle {
         self.shared.ui_version.fetch_add(1, Ordering::Release);
     }
 
+    pub fn stop_token(&self) -> RemoteStopToken {
+        RemoteStopToken(Arc::clone(&self.shared.stop))
+    }
+
     pub fn shutdown(&self) {
-        self.shared.stop.store(true, Ordering::Release);
+        {
+            let mut phase = self.shared.phase.lock().unwrap_or_else(|e| e.into_inner());
+            self.shared.stop.store(true, Ordering::Release);
+            *phase = RemoteServerPhase::Stopped;
+        }
         self.shared.stop_notify.notify_waiters();
         self.shared.auth_notify.notify_waiters();
         if let Ok(mut guard) = self.tunnel.lock() {
             guard.shutdown();
         }
-        *self.shared.phase.lock().unwrap_or_else(|e| e.into_inner()) = RemoteServerPhase::Stopped;
         self.shared.ui_version.fetch_add(1, Ordering::Release);
     }
 }
@@ -925,92 +960,172 @@ fn establish_cloudflare_named_tunnel(
     };
 
     set_status_hint(shared, RemoteStatusHint::ConnectingTunnel);
-    // Security: pass tunnel token strictly via TUNNEL_TOKEN env var (NEVER in argv).
-    let spawn_res = platform::background_command(&cf_bin)
-        .args(["tunnel", "--no-autoupdate", "--protocol", "http2", "run"])
-        .env("TUNNEL_TOKEN", &token)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn();
-
-    let mut child = match spawn_res {
-        Ok(c) => c,
-        Err(e) => {
-            set_error(
-                shared,
-                RemoteErrorKind::SetupFailed,
-                format!("cf-named: failed to start cloudflared ({e})"),
-            );
-            return;
-        }
-    };
-    let Some(stderr) = child.stderr.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        set_error(
-            shared,
-            RemoteErrorKind::SetupFailed,
-            "cf-named: failed attaching stderr pipe".to_string(),
-        );
-        return;
-    };
-    if let Ok(mut g) = tunnel.lock() {
-        g.child = Some(child);
-    }
-
-    let reader = BufReader::new(stderr);
-    let mut connected = false;
-    let mut err_lines: Vec<String> = Vec::new();
-    for line in reader.lines().map_while(Result::ok) {
+    let mut consecutive_reconnects: u32 = 0;
+    loop {
         if shared.stop.load(Ordering::Acquire) {
             return;
         }
-        if !connected {
-            let lower = line.to_ascii_lowercase();
-            if lower.contains("registered tunnel connection") {
-                set_status_hint(shared, RemoteStatusHint::VerifyingReachability);
-                match verify_public_url_reachable(&public_url) {
-                    Ok(()) => {
-                        connected = true;
-                        set_status_hint(shared, RemoteStatusHint::LivePublic);
-                        set_running_url(shared, public_url.clone());
-                    }
-                    Err(probe_err) => {
-                        kill_tunnel_child(tunnel);
-                        if !shared.stop.load(Ordering::Acquire) {
-                            set_error(
-                                shared,
-                                RemoteErrorKind::NetworkBlocked,
-                                format!(
-                                    "cf-named: tunnel connected, but {public_url}/api/health failed ({probe_err}); ensure service points to http://127.0.0.1:{local_port}"
-                                ),
-                            );
-                        }
-                        return;
-                    }
+
+        // Security: pass tunnel token strictly via TUNNEL_TOKEN env var (NEVER in argv).
+        let spawn_res = platform::background_command(&cf_bin)
+            .args(["tunnel", "--no-autoupdate", "--protocol", "http2", "run"])
+            .env("TUNNEL_TOKEN", &token)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn();
+
+        let mut child = match spawn_res {
+            Ok(c) => c,
+            Err(e) => {
+                if consecutive_reconnects == 0 {
+                    set_error(
+                        shared,
+                        RemoteErrorKind::SetupFailed,
+                        format!("cf-named: failed to start cloudflared ({e})"),
+                    );
+                    return;
                 }
-            } else if err_lines.len() < 12 {
-                err_lines.push(line);
+                let Some(wait_secs) = cf_named_reconnect_delay_secs(consecutive_reconnects) else {
+                    set_error(
+                        shared,
+                        RemoteErrorKind::Disconnected,
+                        format!("cf-named: failed to restart cloudflared ({e})"),
+                    );
+                    return;
+                };
+                consecutive_reconnects += 1;
+                let mut phase = shared.phase.lock().unwrap_or_else(|e| e.into_inner());
+                if !shared.stop.load(Ordering::Acquire) {
+                    *phase = RemoteServerPhase::Starting;
+                    drop(phase);
+                    set_status_hint(shared, RemoteStatusHint::ConnectingTunnel);
+                }
+                if !sleep_with_stop(shared, Duration::from_secs(wait_secs)) {
+                    return;
+                }
+                continue;
+            }
+        };
+        let Some(stderr) = child.stderr.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            set_error(
+                shared,
+                RemoteErrorKind::SetupFailed,
+                "cf-named: failed attaching stderr pipe".to_string(),
+            );
+            return;
+        };
+        {
+            let mut g = tunnel.lock().unwrap_or_else(|e| e.into_inner());
+            if shared.stop.load(Ordering::Acquire) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+            g.child = Some(child);
+        }
+
+        let reader = BufReader::new(stderr);
+        let mut connected = false;
+        let mut connected_at: Option<Instant> = None;
+        let mut err_lines: Vec<String> = Vec::new();
+        for line in reader.lines().map_while(Result::ok) {
+            if shared.stop.load(Ordering::Acquire) {
+                kill_tunnel_child(tunnel);
+                return;
+            }
+            if !connected {
+                let lower = line.to_ascii_lowercase();
+                if lower.contains("registered tunnel connection") {
+                    set_status_hint(shared, RemoteStatusHint::VerifyingReachability);
+                    match verify_public_url_reachable(&public_url) {
+                        Ok(()) => {
+                            connected = true;
+                            connected_at = Some(Instant::now());
+                            set_status_hint(shared, RemoteStatusHint::LivePublic);
+                            set_running_url(shared, public_url.clone());
+                        }
+                        Err(probe_err) => {
+                            kill_tunnel_child(tunnel);
+                            if shared.stop.load(Ordering::Acquire) {
+                                return;
+                            }
+                            if consecutive_reconnects == 0 {
+                                set_error(
+                                    shared,
+                                    RemoteErrorKind::NetworkBlocked,
+                                    format!(
+                                        "cf-named: tunnel connected, but {public_url}/api/health failed ({probe_err}); ensure service points to http://127.0.0.1:{local_port}"
+                                    ),
+                                );
+                                return;
+                            }
+                            // Treat transient health-probe failure during reconnect as a failed attempt.
+                            err_lines.push(format!("health probe failed: {probe_err}"));
+                            break;
+                        }
+                    }
+                } else if err_lines.len() < 12 {
+                    err_lines.push(line);
+                }
             }
         }
-    }
 
-    if shared.stop.load(Ordering::Acquire) {
-        return;
-    }
-
-    if !connected {
         kill_tunnel_child(tunnel);
-        let (kind, diag) = classify_cloudflared_stderr_error(&err_lines, true);
-        set_error(shared, kind, diag);
-    } else {
-        set_error(
-            shared,
-            RemoteErrorKind::Disconnected,
-            "cf-named: tunnel process disconnected".to_string(),
-        );
+        if shared.stop.load(Ordering::Acquire) {
+            return;
+        }
+
+        if !connected && consecutive_reconnects == 0 {
+            let (kind, diag) = classify_cloudflared_stderr_error(&err_lines, true);
+            set_error(shared, kind, diag);
+            return;
+        }
+
+        // Reset backoff after a stable run (>= 60s) so transient later blips recover promptly.
+        if connected_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(60)) {
+            consecutive_reconnects = 0;
+        }
+        let Some(wait_secs) = cf_named_reconnect_delay_secs(consecutive_reconnects) else {
+            set_error(
+                shared,
+                RemoteErrorKind::Disconnected,
+                "cf-named: tunnel process disconnected after 5 reconnect attempts".to_string(),
+            );
+            return;
+        };
+        consecutive_reconnects += 1;
+        let mut phase = shared.phase.lock().unwrap_or_else(|e| e.into_inner());
+        if !shared.stop.load(Ordering::Acquire) {
+            *phase = RemoteServerPhase::Starting;
+            drop(phase);
+            set_status_hint(shared, RemoteStatusHint::ConnectingTunnel);
+        }
+        if !sleep_with_stop(shared, Duration::from_secs(wait_secs)) {
+            return;
+        }
     }
+}
+
+/// Bounded exponential backoff (in seconds) for fixed-domain Cloudflare Named Tunnels.
+fn cf_named_reconnect_delay_secs(attempt: u32) -> Option<u64> {
+    const DELAYS: [u64; 5] = [2, 4, 8, 15, 30];
+    DELAYS.get(attempt as usize).copied()
+}
+
+/// Sleeps up to `duration`, returning `false` early if `shared.stop` is triggered.
+fn sleep_with_stop(shared: &Arc<ServerShared>, duration: Duration) -> bool {
+    let deadline = Instant::now() + duration;
+    while Instant::now() < deadline {
+        if shared.stop.load(Ordering::Acquire) {
+            return false;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(remaining.min(Duration::from_millis(200)));
+    }
+    !shared.stop.load(Ordering::Acquire)
 }
 
 fn establish_custom_url_tunnel(custom_public_url: Option<String>, shared: &Arc<ServerShared>) {
@@ -1529,14 +1644,21 @@ fn auto_install_cloudflared(shared: &Arc<ServerShared>) -> Option<String> {
 }
 
 fn set_running_url(shared: &Arc<ServerShared>, url: String) {
+    let mut phase = shared.phase.lock().unwrap_or_else(|e| e.into_inner());
+    if shared.stop.load(Ordering::Acquire) {
+        return;
+    }
     *shared.public_url.lock().unwrap_or_else(|e| e.into_inner()) = Some(url);
-    *shared.phase.lock().unwrap_or_else(|e| e.into_inner()) = RemoteServerPhase::Running;
+    *phase = RemoteServerPhase::Running;
     shared.ui_version.fetch_add(1, Ordering::Release);
 }
 
 fn set_error(shared: &Arc<ServerShared>, kind: RemoteErrorKind, detail: String) {
-    *shared.phase.lock().unwrap_or_else(|e| e.into_inner()) =
-        RemoteServerPhase::Error { kind, detail };
+    let mut phase = shared.phase.lock().unwrap_or_else(|e| e.into_inner());
+    if shared.stop.load(Ordering::Acquire) {
+        return;
+    }
+    *phase = RemoteServerPhase::Error { kind, detail };
     shared.ui_version.fetch_add(1, Ordering::Release);
 }
 
@@ -1747,6 +1869,9 @@ async fn dispatch_workspace_action(
     shared: &ServerShared,
     action: RemoteAction,
 ) -> serde_json::Value {
+    if shared.stop.load(Ordering::Acquire) {
+        return serde_json::json!({ "ok": false, "error": "Remote control stopped" });
+    }
     let (tx, rx) = tokio::sync::oneshot::channel();
     if shared
         .action_tx
@@ -1766,9 +1891,15 @@ async fn handle_http_connection(
     addr: SocketAddr,
     shared: Arc<ServerShared>,
 ) {
+    if shared.stop.load(Ordering::Acquire) {
+        return;
+    }
     let Some(req) = read_http_request(&mut stream).await else {
         return;
     };
+    if shared.stop.load(Ordering::Acquire) {
+        return;
+    }
     let client_ip = extract_client_ip(&req.headers, addr);
 
     // WebSocket upgrade route (`/ws`)
@@ -2135,11 +2266,12 @@ async fn handle_http_connection(
                     return;
                 }
                 ("POST", "focus") => {
-                    let val = dispatch_workspace_action(
-                        &shared,
-                        RemoteAction::FocusSession { session_id: sid },
-                    )
-                    .await;
+                    let action = if device.access_mode == RemoteAccessMode::FullControl {
+                        RemoteAction::FocusSession { session_id: sid }
+                    } else {
+                        RemoteAction::PreviewSession { session_id: sid }
+                    };
+                    let val = dispatch_workspace_action(&shared, action).await;
                     write_json(&mut stream, 200, "OK", &[], &val).await;
                     return;
                 }
@@ -3032,5 +3164,15 @@ mod tests {
         assert_eq!(cfg.effective_fixed_local_port(), 41900);
         cfg.custom_local_port = Some(43210);
         assert_eq!(cfg.effective_fixed_local_port(), 43210);
+    }
+
+    #[test]
+    fn cf_named_reconnect_backoff_is_bounded() {
+        assert_eq!(cf_named_reconnect_delay_secs(0), Some(2));
+        assert_eq!(cf_named_reconnect_delay_secs(1), Some(4));
+        assert_eq!(cf_named_reconnect_delay_secs(2), Some(8));
+        assert_eq!(cf_named_reconnect_delay_secs(3), Some(15));
+        assert_eq!(cf_named_reconnect_delay_secs(4), Some(30));
+        assert_eq!(cf_named_reconnect_delay_secs(5), None);
     }
 }

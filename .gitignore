@@ -16,3 +16,4 @@
 
 # Local harness telemetry runtime
 .evoharness/
+.helixharness/

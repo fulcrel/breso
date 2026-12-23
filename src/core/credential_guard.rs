@@ -60,7 +60,11 @@ const ASSIGNMENT_KEYWORDS: &[&str] = &[
 pub fn contains_secret_value(raw: &str) -> bool {
     let tokens = split_tokens(raw);
     for (idx, token) in tokens.iter().enumerate() {
-        if token_has_secret_prefix(token) || looks_like_opaque_secret(token) {
+        let has_prefix_anywhere = token_has_secret_prefix(token)
+            || token
+                .split(['/', '\\'])
+                .any(|seg| !seg.is_empty() && token_has_secret_prefix(seg));
+        if has_prefix_anywhere || looks_like_opaque_secret(token) {
             return true;
         }
         let lower = token.to_ascii_lowercase();
@@ -171,6 +175,15 @@ fn looks_like_opaque_secret(token: &str) -> bool {
     if token.starts_with("http://")
         || token.starts_with("https://")
         || token.matches('-').count() >= 2
+    {
+        return false;
+    }
+    // Lowercase slash-separated paths (e.g. `repo-name/build20261223`) are rarely opaque secrets;
+    // real base64/slash tokens carry mixed case or `+`/`=`.
+    if token.contains('/')
+        && !token.chars().any(|c| c.is_ascii_uppercase())
+        && !token.contains('+')
+        && !token.contains('=')
     {
         return false;
     }
@@ -400,6 +413,16 @@ mod tests {
         ));
         assert!(contains_secret_value("password=hunter2"));
         assert!(contains_secret_value("cline --api-key sk-123456789012"));
+        // Slash-containing opaque secrets remain intact, while normal dashed paths aren't flagged,
+        // and prefixed secrets embedded inside POSIX or Windows paths are still caught.
+        assert!(contains_secret_value("Ab12Cd34/Ef56Gh78/Ij90Kl12"));
+        assert!(!contains_secret_value(
+            "repo-with-dashes/build20261223artifact"
+        ));
+        assert!(!contains_secret_value("repo-name/build20261223"));
+        assert!(contains_secret_value(
+            r"C:\repo\sk-ant-api03-AbCdEf1234567890"
+        ));
         assert!(contains_secret_value(
             "Authorization: Bearer abcdef1234567890xyz"
         ));

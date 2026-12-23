@@ -243,6 +243,7 @@ mod tests {
             target: crate::models::WorkspaceTarget::Local,
             worktree_path: None,
             worktree_branch: None,
+            pinned_cwd: None,
             proxy_mode: crate::models::ProxyMode::Direct,
             created_at: 0,
             last_active_at: 0,

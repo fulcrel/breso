@@ -237,7 +237,7 @@ pub fn living_agent_glyph(
                 | 0x88,
         )
     } else {
-        rgba(0xffffff16)
+        palette::border_strong()
     };
 
     let totem_size = (size_px * 0.56).clamp(11.0, 18.0);
@@ -318,13 +318,13 @@ pub fn living_agent_glyph(
                     .rounded(px(99.0))
                     .bg(palette::diff_amber())
                     .border_1()
-                    .border_color(rgba(0x0b0e13ff))
+                    .border_color(palette::app_bg())
                     .flex()
                     .items_center()
                     .justify_center()
                     .text_size(px(7.5))
                     .font_weight(FontWeight::BOLD)
-                    .text_color(rgba(0x140d03ff))
+                    .text_color(palette::on_amber())
                     .child("!"),
             )
         })
@@ -346,92 +346,253 @@ pub fn living_agent_glyph(
 }
 
 /// Shared neutral/status tokens for Breso's native GPUI chrome.
+/// Dynamically follows the active `AppSkin` so modals, sidebar, topbar, right panel,
+/// and inputs automatically switch between dark skins and `SwissPaper` daylight ivory.
 pub mod palette {
     use super::*;
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    static ACTIVE_SKIN: AtomicU8 = AtomicU8::new(0);
+
+    pub fn set_active_skin(skin: AppSkin) {
+        let id = match skin {
+            AppSkin::Carbon => 0,
+            AppSkin::WarmObsidian => 1,
+            AppSkin::VibrantStudio => 2,
+            AppSkin::SwissPaper => 3,
+        };
+        ACTIVE_SKIN.store(id, Ordering::Relaxed);
+    }
+
+    pub fn active_skin() -> AppSkin {
+        match ACTIVE_SKIN.load(Ordering::Relaxed) {
+            1 => AppSkin::WarmObsidian,
+            2 => AppSkin::VibrantStudio,
+            3 => AppSkin::SwissPaper,
+            _ => AppSkin::Carbon,
+        }
+    }
+
+    fn is_light() -> bool {
+        active_skin() == AppSkin::SwissPaper
+    }
+
+    fn chrome() -> ThemeChrome {
+        // ThemeChrome::from_skin ignores the TerminalTheme argument.
+        let dummy = crate::themes::resolve_theme("tokyo-night", None);
+        ThemeChrome::from_skin(active_skin(), &dummy)
+    }
 
     pub fn app_bg() -> Rgba {
-        rgba(0x0e0e11ff)
+        chrome().app_bg
     }
     pub fn surface() -> Rgba {
-        rgba(0x1a1a1fff)
+        chrome().surface
     }
     pub fn surface_hover() -> Rgba {
-        rgba(0x282830ff)
+        chrome().surface_hover
     }
     pub fn surface_active() -> Rgba {
-        rgba(0x2e2e37ff)
+        chrome().surface_active
     }
     pub fn modal_bg() -> Rgba {
-        rgba(0x16161aff)
+        match active_skin() {
+            AppSkin::Carbon => rgba(0x16161aff),
+            AppSkin::WarmObsidian => rgba(0x1a1816ff),
+            AppSkin::VibrantStudio => rgba(0x151827ff),
+            AppSkin::SwissPaper => rgba(0xffffffff),
+        }
     }
     pub fn modal_backdrop() -> Rgba {
-        rgba(0x050508cc)
+        if is_light() {
+            rgba(0x14171c55)
+        } else {
+            rgba(0x050508cc)
+        }
     }
     pub fn border() -> Rgba {
-        rgba(0xffffff0f)
+        chrome().border
     }
     pub fn border_strong() -> Rgba {
-        rgba(0xffffff22)
+        chrome().border_strong
     }
     pub fn text_primary() -> Rgba {
-        rgba(0xf4f4f6ff)
+        chrome().text_primary
     }
     pub fn text_secondary() -> Rgba {
-        rgba(0xa1a1aaff)
+        chrome().text_secondary
     }
     pub fn text_muted() -> Rgba {
-        rgba(0x6c6c76ff)
+        chrome().text_muted
     }
     pub fn accent() -> Rgba {
-        rgba(0x22c55eff)
+        chrome().accent
     }
     pub fn accent_soft() -> Rgba {
-        rgba(0x22c55e24)
+        chrome().accent_soft
     }
     pub fn accent_border() -> Rgba {
-        rgba(0x22c55e6e)
+        chrome().accent_border
     }
     pub fn status_running() -> Rgba {
-        rgba(0x22c55eff)
+        if is_light() {
+            rgba(0x15803dff)
+        } else {
+            rgba(0x22c55eff)
+        }
+    }
+    pub fn status_running_soft() -> Rgba {
+        if is_light() {
+            rgba(0x15803d1a)
+        } else {
+            rgba(0x22c55e24)
+        }
     }
     pub fn status_attention() -> Rgba {
-        rgba(0xf59e0bff)
+        if is_light() {
+            rgba(0xb45309ff)
+        } else {
+            rgba(0xf59e0bff)
+        }
     }
     pub fn status_idle() -> Rgba {
-        rgba(0x5c6778ff)
+        if is_light() {
+            rgba(0x64748bff)
+        } else {
+            rgba(0x5c6778ff)
+        }
     }
     pub fn status_warn() -> Rgba {
-        rgba(0xeab308ff)
+        if is_light() {
+            rgba(0xa16207ff)
+        } else {
+            rgba(0xeab308ff)
+        }
     }
     pub fn status_danger() -> Rgba {
-        rgba(0xef4444ff)
+        if is_light() {
+            rgba(0xdc2626ff)
+        } else {
+            rgba(0xef4444ff)
+        }
+    }
+    pub fn status_danger_soft() -> Rgba {
+        if is_light() {
+            rgba(0xdc26261a)
+        } else {
+            rgba(0xef444424)
+        }
+    }
+    pub fn status_danger_border() -> Rgba {
+        if is_light() {
+            rgba(0xdc262644)
+        } else {
+            rgba(0xef444444)
+        }
+    }
+    pub fn ssh_cyan() -> Rgba {
+        if is_light() {
+            rgba(0x0e7490ff)
+        } else {
+            rgba(0x22d3eeff)
+        }
+    }
+    pub fn ssh_cyan_soft() -> Rgba {
+        if is_light() {
+            rgba(0x0e74901a)
+        } else {
+            rgba(0x06b6d422)
+        }
     }
     pub fn folder_amber() -> Rgba {
-        rgba(0xe5a93cff)
+        if is_light() {
+            rgba(0xb45309ff)
+        } else {
+            rgba(0xe5a93cff)
+        }
     }
     pub fn branch_violet() -> Rgba {
-        rgba(0xa78bfaff)
+        if is_light() {
+            rgba(0x6d28d9ff)
+        } else {
+            rgba(0xa78bfaff)
+        }
     }
     pub fn branch_violet_soft() -> Rgba {
-        rgba(0xa78bfa22)
+        if is_light() {
+            rgba(0x6d28d91a)
+        } else {
+            rgba(0xa78bfa22)
+        }
     }
     pub fn link_blue() -> Rgba {
-        rgba(0x60a5faff)
+        if is_light() {
+            rgba(0x1d4ed8ff)
+        } else {
+            rgba(0x60a5faff)
+        }
     }
     pub fn link_blue_soft() -> Rgba {
-        rgba(0x3b82f61e)
+        if is_light() {
+            rgba(0x1d4ed818)
+        } else {
+            rgba(0x3b82f61e)
+        }
     }
     pub fn diff_amber() -> Rgba {
-        rgba(0xf59e0bff)
+        if is_light() {
+            rgba(0xb45309ff)
+        } else {
+            rgba(0xf59e0bff)
+        }
+    }
+    pub fn on_amber() -> Rgba {
+        if is_light() {
+            rgba(0xffffffff)
+        } else {
+            rgba(0x140d03ff)
+        }
     }
     pub fn diff_amber_soft() -> Rgba {
-        rgba(0xf59e0b1f)
+        if is_light() {
+            rgba(0xb4530918)
+        } else {
+            rgba(0xf59e0b1f)
+        }
     }
     pub fn ref_purple() -> Rgba {
-        rgba(0xc084fcff)
+        if is_light() {
+            rgba(0x7e22ceff)
+        } else {
+            rgba(0xc084fcff)
+        }
     }
     pub fn ref_purple_soft() -> Rgba {
-        rgba(0xa855f71f)
+        if is_light() {
+            rgba(0x7e22ce18)
+        } else {
+            rgba(0xa855f71f)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn swiss_paper_chrome_is_light_and_dark_skins_are_dark() {
+            let dummy = crate::themes::resolve_theme("tokyo-night", None);
+            for skin in AppSkin::ALL {
+                let c = ThemeChrome::from_skin(*skin, &dummy);
+                if *skin == AppSkin::SwissPaper {
+                    assert!(c.is_light);
+                    assert!(c.app_bg.r > 0.8 && c.text_primary.r < 0.2);
+                } else {
+                    assert!(!c.is_light);
+                    assert!(c.app_bg.r < 0.2 && c.text_primary.r > 0.8);
+                }
+            }
+        }
     }
 }
 

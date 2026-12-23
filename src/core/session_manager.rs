@@ -496,6 +496,10 @@ impl LiveTerminalSession {
             && info.status != SessionStatus::Stopped
     }
 
+    pub fn run_id(&self) -> u64 {
+        self.run_id.load(Ordering::Acquire)
+    }
+
     /// Send raw bytes to the PTY writer queue, reporting backpressure instead of silently dropping.
     pub fn write_raw_pty_checked(&self, bytes: &[u8]) -> Result<(), WriteError> {
         if bytes.is_empty() {
@@ -1082,6 +1086,7 @@ pub struct SpawnSessionRequest {
     pub target: WorkspaceTarget,
     pub worktree_path: Option<String>,
     pub worktree_branch: Option<String>,
+    pub pinned_cwd: Option<String>,
     pub shell: String,
     pub agent: AgentPreset,
     pub override_args: Option<Vec<String>>,
@@ -1096,6 +1101,7 @@ pub struct SpawnSessionRequest {
     pub rows: usize,
     pub all_agents: Vec<AgentPreset>,
     pub hook_endpoint: Option<(u16, String)>,
+    pub recreate_tmux: bool,
 }
 
 pub struct SessionManager {
@@ -1418,6 +1424,29 @@ impl SessionManager {
         let run_id = self.next_run_id.fetch_add(1, Ordering::Relaxed);
         let cols = req.cols.max(20);
         let rows = req.rows.max(6);
+        // When restarting an already-live registered session, detach and terminate the old
+        // process BEFORE spawning the new PTY so two CLI instances never touch the same
+        // conversation history simultaneously.
+        let mut detached_before_spawn: Option<DetachedProcess> = None;
+        if register_in_manager {
+            let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = guard.get(&req.session_id) {
+                detached_before_spawn = Some(existing.detach_process());
+                existing.closed.store(true, Ordering::Release);
+                existing.transition_status(SessionStatus::Stopped, None);
+                existing
+                    .info
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_live = false;
+            }
+        }
+        if let Some(old) = detached_before_spawn {
+            old.terminate_now();
+        }
+        if !preserve_snapshot {
+            task_store::remove_snapshot(&req.session_id);
+        }
         let hook_ref = req
             .hook_endpoint
             .as_ref()
@@ -1437,6 +1466,7 @@ impl SessionManager {
             override_args: req.override_args.as_deref(),
             initial_command: req.initial_command.as_deref(),
             hook_endpoint: hook_ref,
+            recreate_tmux: req.recreate_tmux,
         })?;
 
         let pty_system = native_pty_system();
@@ -1512,6 +1542,7 @@ impl SessionManager {
             target: req.target.clone(),
             worktree_path: req.worktree_path.clone(),
             worktree_branch: req.worktree_branch.clone(),
+            pinned_cwd: req.pinned_cwd.clone(),
             git_branch: initial_branch,
             runtime: RuntimeKind::BuiltinPty,
             status: SessionStatus::Idle,
@@ -1689,6 +1720,7 @@ impl SessionManager {
         // Background PTY reader: feeds alacritty_terminal directly and drains until EOF
         // (essential on Windows ConPTY so ClosePseudoConsole never blocks!)
         let session_for_reader = Arc::clone(&session);
+        let sessions_map_reader = Arc::clone(&self.sessions);
         let ui_ver_reader = Arc::clone(&self.ui_version);
         let exited_ids_reader = Arc::clone(&self.exited_ids);
         let sid_reader = req.session_id.clone();
@@ -1855,51 +1887,64 @@ impl SessionManager {
                     }
                 }
 
-                // Clean natural exit: save final snapshot, reap child, release temp dir, notify proxy cleanup
-                if session_for_reader.run_id.load(Ordering::Acquire) == run_id
-                    && !session_for_reader.closed.load(Ordering::Acquire)
-                {
+                // Clean natural exit: claim & detach handles atomically under `sessions` lock,
+                // then drop the lock BEFORE disk I/O (snapshot write, child reap, dir removal).
+                let taken_cleanup = {
+                    let _sessions_guard = sessions_map_reader
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if session_for_reader.run_id.load(Ordering::Acquire) == run_id
+                        && !session_for_reader.closed.load(Ordering::Acquire)
+                    {
+                        let child = session_for_reader
+                            .child
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take();
+                        let pty_tx = session_for_reader
+                            .pty_tx
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take();
+                        let proc_guard = session_for_reader
+                            .process_guard
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take();
+                        let runtime_dir = session_for_reader
+                            .runtime_dir
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take();
+                        session_for_reader.transition_status(SessionStatus::Exited, None);
+                        session_for_reader
+                            .info
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .is_live = false;
+                        exited_ids_reader
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(sid_reader.clone());
+                        ui_ver_reader.fetch_add(1, Ordering::Release);
+                        Some((child, pty_tx, proc_guard, runtime_dir))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((child_opt, pty_tx, proc_guard, runtime_dir)) = taken_cleanup {
                     let snap = session_for_reader.serialize_ansi_snapshot(200);
                     if !snap.trim().is_empty() {
                         let _ = task_store::save_clean_snapshot(&sid_reader, &snap);
                     }
-                    if let Some(mut child) = session_for_reader
-                        .child
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .take()
-                    {
+                    if let Some(mut child) = child_opt {
                         let _ = child.try_wait();
                     }
-                    session_for_reader
-                        .pty_tx
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .take();
-                    session_for_reader
-                        .process_guard
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .take();
-                    if let Some(dir) = session_for_reader
-                        .runtime_dir
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .take()
-                    {
+                    drop(pty_tx);
+                    drop(proc_guard);
+                    if let Some(dir) = runtime_dir {
                         let _ = fs::remove_dir_all(dir);
                     }
-                    session_for_reader.transition_status(SessionStatus::Exited, None);
-                    session_for_reader
-                        .info
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .is_live = false;
-                    exited_ids_reader
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(sid_reader);
-                    ui_ver_reader.fetch_add(1, Ordering::Release);
                 }
             })
             .map_err(|e| format!("Failed to spawn PTY reader thread: {e}"))?;
@@ -2426,6 +2471,7 @@ mod tests {
                     target: WorkspaceTarget::Local,
                     worktree_path: None,
                     worktree_branch: None,
+                    pinned_cwd: None,
                     proxy_mode: ProxyMode::Direct,
                     created_at: 1,
                     last_active_at: 1,
@@ -2516,6 +2562,7 @@ mod tests {
             target: WorkspaceTarget::Local,
             worktree_path: None,
             worktree_branch: None,
+            pinned_cwd: None,
             proxy_mode: ProxyMode::InheritShell,
             created_at: 0,
             last_active_at: 0,

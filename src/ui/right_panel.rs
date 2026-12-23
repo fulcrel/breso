@@ -899,7 +899,7 @@ impl BresoWorkspace {
                         "A",
                         cur == ChangesStatusFilter::Added,
                         palette::status_running(),
-                        gpui::rgba(0x22c55e24),
+                        palette::status_running_soft(),
                         cx.listener(|this, _, _w, cx| {
                             this.changes_status_filter = ChangesStatusFilter::Added;
                             cx.notify();
@@ -910,7 +910,7 @@ impl BresoWorkspace {
                         "D",
                         cur == ChangesStatusFilter::Deleted,
                         palette::status_danger(),
-                        gpui::rgba(0xef444424),
+                        palette::status_danger_soft(),
                         cx.listener(|this, _, _w, cx| {
                             this.changes_status_filter = ChangesStatusFilter::Deleted;
                             cx.notify();
@@ -1487,7 +1487,7 @@ impl BresoWorkspace {
                 div()
                     .p_1p5()
                     .rounded(px(5.5))
-                    .bg(gpui::rgba(0xef444418))
+                    .bg(palette::status_danger_soft())
                     .border_1()
                     .border_color(palette::status_danger())
                     .flex()
@@ -2359,8 +2359,12 @@ impl BresoWorkspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let (badge_txt, st_fg, st_bg) = match ch.kind {
-            ChangeKind::Added => ("A", palette::status_running(), gpui::rgba(0x22c55e24)),
-            ChangeKind::Deleted => ("D", palette::status_danger(), gpui::rgba(0xef444424)),
+            ChangeKind::Added => (
+                "A",
+                palette::status_running(),
+                palette::status_running_soft(),
+            ),
+            ChangeKind::Deleted => ("D", palette::status_danger(), palette::status_danger_soft()),
             ChangeKind::Renamed => ("R", palette::ref_purple(), palette::ref_purple_soft()),
             ChangeKind::Modified => ("M", palette::diff_amber(), palette::diff_amber_soft()),
         };
@@ -2499,7 +2503,7 @@ impl BresoWorkspace {
                                 .text_size(px(10.5))
                                 .text_color(palette::text_muted())
                                 .hover(|s| {
-                                    s.bg(gpui::rgba(0xef444422))
+                                    s.bg(palette::status_danger_soft())
                                         .text_color(palette::status_danger())
                                 })
                                 .on_mouse_down(

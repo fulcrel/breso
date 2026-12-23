@@ -70,7 +70,12 @@ fn load_tasks_from_path(path: &Path) -> Result<Vec<PersistedTask>, String> {
         Ok(TasksFileCompat::Versioned(v)) => v.tasks,
         Ok(TasksFileCompat::LegacyArray(arr)) => arr,
         Err(err) => {
-            backup_corrupt_file(path, &err.to_string());
+            if !backup_corrupt_file(path, &err.to_string()) {
+                return Err(format!(
+                    "Refusing to overwrite corrupt {} because backup failed",
+                    path.display()
+                ));
+            }
             return Ok(Vec::new());
         }
     };
@@ -395,6 +400,7 @@ mod tests {
             target: crate::models::WorkspaceTarget::Local,
             worktree_path: None,
             worktree_branch: None,
+            pinned_cwd: None,
             proxy_mode: ProxyMode::Direct,
             created_at: 1000,
             last_active_at: 1200,
@@ -429,6 +435,7 @@ mod tests {
             target: crate::models::WorkspaceTarget::Local,
             worktree_path: None,
             worktree_branch: None,
+            pinned_cwd: None,
             proxy_mode: ProxyMode::InheritShell,
             created_at: 1001,
             last_active_at: 1201,
@@ -472,6 +479,7 @@ mod tests {
             target: crate::models::WorkspaceTarget::Local,
             worktree_path: None,
             worktree_branch: None,
+            pinned_cwd: None,
             proxy_mode: ProxyMode::Direct,
             created_at: 1000,
             last_active_at: 1200,

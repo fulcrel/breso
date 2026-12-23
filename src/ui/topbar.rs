@@ -97,7 +97,7 @@ impl BresoWorkspace {
                     true,
                 ))
                 .child(div().flex_shrink_0().child(if is_ssh {
-                    icon(IconKind::RemoteHost, 13.5, gpui::rgba(0x22d3eeff)).into_any_element()
+                    icon(IconKind::RemoteHost, 13.5, palette::ssh_cyan()).into_any_element()
                 } else {
                     icon(IconKind::FolderOpen, 13.5, palette::folder_amber()).into_any_element()
                 }))
@@ -121,10 +121,10 @@ impl BresoWorkspace {
                         .px_1p5()
                         .py(px(1.5))
                         .rounded(px(4.5))
-                        .bg(gpui::rgba(0x06b6d422))
+                        .bg(palette::ssh_cyan_soft())
                         .text_size(px(10.5))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(gpui::rgba(0x22d3eeff))
+                        .text_color(palette::ssh_cyan())
                         .max_w(px(130.0))
                         .truncate()
                         .child(ssh_pill),
@@ -387,37 +387,41 @@ impl BresoWorkspace {
                     ));
                 }
 
-                if !is_hot {
-                    menu =
-                        menu.child(
-                            div()
-                                .mt_1()
-                                .pt_1()
-                                .border_t_1()
-                                .border_color(palette::border())
-                                .child(
-                                    div()
-                                        .px_2()
-                                        .py_1()
-                                        .rounded(px(5.0))
-                                        .cursor_pointer()
-                                        .text_size(px(11.5))
-                                        .text_color(palette::accent())
-                                        .hover(|s| s.bg(palette::surface_hover()))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, window, cx| {
-                                                this.proxy_menu_open = false;
-                                                this.resume_session(&sid_restart, true, window, cx);
-                                                cx.stop_propagation();
-                                            }),
-                                        )
-                                        .child(lang.t(
-                                            "↻ Restart session with route",
-                                            "↻ 使用此路由重启会话",
-                                        )),
-                                ),
-                        );
+                if !is_hot || current_mode == ProxyMode::InheritShell {
+                    menu = menu.child(
+                        div()
+                            .mt_1()
+                            .pt_1()
+                            .border_t_1()
+                            .border_color(palette::border())
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(5.0))
+                                    .cursor_pointer()
+                                    .text_size(px(11.5))
+                                    .text_color(palette::accent())
+                                    .hover(|s| s.bg(palette::surface_hover()))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.proxy_menu_open = false;
+                                            this.resume_session(
+                                                &sid_restart,
+                                                crate::ui::workspace::ResumeMode::RestartResume,
+                                                window,
+                                                cx,
+                                            );
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(lang.t(
+                                        "↻ Restart with route (folder resume)",
+                                        "↻ 使用此路由重启（恢复本目录会话）",
+                                    )),
+                            ),
+                    );
                 }
 
                 menu = menu.child(
@@ -629,7 +633,7 @@ impl BresoWorkspace {
             None => (false, false, false, 0),
         };
         if let Some(ref info) = active {
-            if !self.team_runs.iter().any(|r| r.id == info.id) {
+            if self.task_supports_subagents(&info.id, &info.agent_id) {
                 let (sa_count, sa_running) = self.subagent_count_for(&info.id);
                 let sa_sid = info.id.clone();
                 stage_tools = stage_tools.child(

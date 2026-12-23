@@ -247,9 +247,9 @@ impl BresoWorkspace {
                     .py_5()
                     .px_4()
                     .rounded(px(14.0))
-                    .bg(rgba(0xef444414))
+                    .bg(palette::status_danger_soft())
                     .border_1()
-                    .border_color(rgba(0xef444444))
+                    .border_color(palette::status_danger_border())
                     .flex()
                     .flex_col()
                     .items_center()
@@ -444,7 +444,7 @@ impl BresoWorkspace {
                                 .cursor_pointer()
                                 .text_size(px(10.5))
                                 .text_color(palette::status_danger())
-                                .hover(|s| s.bg(rgba(0xef444422)))
+                                .hover(|s| s.bg(palette::status_danger_soft()))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _w, cx| {
@@ -545,7 +545,7 @@ impl BresoWorkspace {
                             .text_size(px(11.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(palette::status_danger())
-                            .hover(|s| s.bg(rgba(0xef444420)))
+                            .hover(|s| s.bg(palette::status_danger_soft()))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _w, cx| {

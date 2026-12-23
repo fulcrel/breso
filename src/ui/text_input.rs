@@ -23,6 +23,7 @@ pub struct TextInput {
     masked: bool,
     font_size: f32,
     last_cursor_x: Cell<Pixels>,
+    scroll_x: Cell<Pixels>,
     last_bounds: Cell<Bounds<Pixels>>,
     last_shaped: RefCell<Option<ShapedLine>>,
     on_change: Option<TextChangeCallback>,
@@ -42,6 +43,7 @@ impl TextInput {
             masked: false,
             font_size: 12.5,
             last_cursor_x: Cell::new(px(0.0)),
+            scroll_x: Cell::new(px(0.0)),
             last_bounds: Cell::new(Bounds::default()),
             last_shaped: RefCell::new(None),
             on_change: None,
@@ -108,7 +110,7 @@ impl TextInput {
             return 0;
         }
         let bounds = self.last_bounds.get();
-        let rel_x = (click_x - bounds.origin.x).max(px(0.0));
+        let rel_x = (click_x - bounds.origin.x + self.scroll_x.get()).max(px(0.0));
         let shaped_ref = self.last_shaped.borrow();
         let Some(ref shaped) = *shaped_ref else {
             return self.content.len();
@@ -130,6 +132,7 @@ impl TextInput {
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.content.clear();
         self.cursor = 0;
+        self.scroll_x.set(px(0.0));
         self.marked_range = None;
         self.selected_all = false;
         cx.notify();
@@ -381,8 +384,16 @@ impl EntityInputHandler for TextInput {
         } else {
             (raw_end, raw_start)
         };
-        *adjusted_range = Some(self.byte_to_utf16_offset(start)..self.byte_to_utf16_offset(end));
-        Some(self.content[start..end].to_string())
+        if self.masked {
+            let start_chars = self.content[..start].chars().count();
+            let count = self.content[start..end].chars().count();
+            *adjusted_range = Some(start_chars..(start_chars + count));
+            Some("•".repeat(count))
+        } else {
+            *adjusted_range =
+                Some(self.byte_to_utf16_offset(start)..self.byte_to_utf16_offset(end));
+            Some(self.content[start..end].to_string())
+        }
     }
 
     fn selected_text_range(
@@ -502,8 +513,10 @@ impl EntityInputHandler for TextInput {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let x = (element_bounds.origin.x + self.last_cursor_x.get())
-            .min(element_bounds.origin.x + element_bounds.size.width - px(2.0));
+        let visible_x = (self.last_cursor_x.get() - self.scroll_x.get())
+            .max(px(0.0))
+            .min((element_bounds.size.width - px(2.0)).max(px(0.0)));
+        let x = element_bounds.origin.x + visible_x;
         Some(Bounds::new(
             point(x, element_bounds.origin.y + px(2.0)),
             size(px(2.0), element_bounds.size.height),
@@ -626,8 +639,26 @@ impl gpui::Element for TextInputLineElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let focus_handle = {
+        let (scroll_x, focus_handle) = {
             let input = self.entity.read(cx);
+            let view_w = (f32::from(bounds.size.width) - 4.0).max(0.0);
+            let next_scroll = if prepaint.show_placeholder {
+                0.0
+            } else {
+                let text_w = prepaint
+                    .shaped
+                    .as_ref()
+                    .map(|s| f32::from(s.width))
+                    .unwrap_or(0.0);
+                compute_horizontal_scroll(
+                    f32::from(input.scroll_x.get()),
+                    f32::from(prepaint.cursor_x),
+                    text_w,
+                    view_w,
+                )
+            };
+            let scroll_px = px(next_scroll);
+            input.scroll_x.set(scroll_px);
             input.last_cursor_x.set(prepaint.cursor_x);
             input.last_bounds.set(bounds);
             *input.last_shaped.borrow_mut() = if prepaint.show_placeholder {
@@ -635,7 +666,7 @@ impl gpui::Element for TextInputLineElement {
             } else {
                 prepaint.shaped.clone()
             };
-            input.focus_handle.clone()
+            (scroll_px, input.focus_handle.clone())
         };
         window.handle_input(
             &focus_handle,
@@ -644,65 +675,81 @@ impl gpui::Element for TextInputLineElement {
         );
 
         let line_height = px(self.font_size + 6.0);
-        if self.selected_all && !self.content.is_empty() {
-            if let Some(ref s) = prepaint.shaped {
-                window.paint_quad(fill(
-                    Bounds::new(
-                        bounds.origin,
-                        size(s.width.min(bounds.size.width), line_height),
-                    ),
-                    palette::accent_soft(),
-                ));
+        let text_origin = point(bounds.origin.x - scroll_x, bounds.origin.y);
+        let content_mask = gpui::ContentMask { bounds };
+        window.with_content_mask(Some(content_mask), |window| {
+            if self.selected_all && !self.content.is_empty() {
+                if let Some(ref s) = prepaint.shaped {
+                    window.paint_quad(fill(
+                        Bounds::new(text_origin, size(s.width, line_height)),
+                        palette::accent_soft(),
+                    ));
+                }
             }
-        }
 
-        if let Some(ref s) = prepaint.shaped {
-            let _ = s.paint(
-                bounds.origin,
-                line_height,
-                gpui::TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
-        }
-
-        if let Some(ref marked) = self.marked_range {
             if let Some(ref s) = prepaint.shaped {
-                let x0 = s.x_for_index(marked.start.min(self.content.len()));
-                let x1 = s.x_for_index(marked.end.min(self.content.len()));
-                window.paint_quad(fill(
-                    Bounds::new(
-                        point(
-                            bounds.origin.x + x0,
-                            bounds.origin.y + line_height - px(1.5),
+                let _ = s.paint(
+                    text_origin,
+                    line_height,
+                    gpui::TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            }
+
+            if let Some(ref marked) = self.marked_range {
+                if let Some(ref s) = prepaint.shaped {
+                    let x0 = s.x_for_index(marked.start.min(self.content.len()));
+                    let x1 = s.x_for_index(marked.end.min(self.content.len()));
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(text_origin.x + x0, bounds.origin.y + line_height - px(1.5)),
+                            size((x1 - x0).max(px(4.0)), px(1.5)),
                         ),
-                        size((x1 - x0).max(px(4.0)), px(1.5)),
-                    ),
-                    palette::accent(),
-                ));
+                        palette::accent(),
+                    ));
+                }
             }
-        }
 
-        if self.focused {
-            let cx_pos = if prepaint.show_placeholder {
-                px(0.0)
-            } else {
-                prepaint.cursor_x.min(bounds.size.width - px(2.0))
-            };
-            window.paint_quad(PaintQuad {
-                bounds: Bounds::new(
-                    point(bounds.origin.x + cx_pos, bounds.origin.y + px(2.0)),
-                    size(px(1.5), line_height - px(4.0)),
-                ),
-                corner_radii: Default::default(),
-                background: palette::accent().into(),
-                border_widths: Default::default(),
-                border_color: gpui::transparent_black(),
-                border_style: Default::default(),
-            });
-        }
+            if self.focused {
+                let cx_pos = if prepaint.show_placeholder {
+                    px(0.0)
+                } else {
+                    (prepaint.cursor_x - scroll_x)
+                        .max(px(0.0))
+                        .min((bounds.size.width - px(2.0)).max(px(0.0)))
+                };
+                window.paint_quad(PaintQuad {
+                    bounds: Bounds::new(
+                        point(bounds.origin.x + cx_pos, bounds.origin.y + px(2.0)),
+                        size(px(1.5), line_height - px(4.0)),
+                    ),
+                    corner_radii: Default::default(),
+                    background: palette::accent().into(),
+                    border_widths: Default::default(),
+                    border_color: gpui::transparent_black(),
+                    border_style: Default::default(),
+                });
+            }
+        });
     }
+}
+
+/// Computes horizontal scroll offset so the caret stays visible inside `view_w`
+/// without clipping short text or scrolling past the end.
+fn compute_horizontal_scroll(current_scroll: f32, cursor_x: f32, text_w: f32, view_w: f32) -> f32 {
+    if view_w <= 0.0 || text_w <= view_w {
+        return 0.0;
+    }
+    let max_scroll = (text_w - view_w).max(0.0);
+    let mut scroll = current_scroll.clamp(0.0, max_scroll);
+    if cursor_x - scroll > view_w {
+        scroll = cursor_x - view_w;
+    } else if cursor_x < scroll {
+        scroll = cursor_x;
+    }
+    scroll.clamp(0.0, max_scroll)
 }
 
 impl Render for TextInput {
@@ -771,5 +818,22 @@ impl Render for TextInput {
                     font_size: self.font_size,
                 }
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_horizontal_scroll;
+
+    #[test]
+    fn horizontal_scroll_keeps_caret_visible_and_clamps_bounds() {
+        // Short text never scrolls.
+        assert_eq!(compute_horizontal_scroll(20.0, 40.0, 100.0, 200.0), 0.0);
+        // Typing past right edge scrolls just enough to show caret.
+        assert_eq!(compute_horizontal_scroll(0.0, 260.0, 300.0, 200.0), 60.0);
+        // Moving left past left edge scrolls back to caret.
+        assert_eq!(compute_horizontal_scroll(100.0, 40.0, 300.0, 200.0), 40.0);
+        // Deleting text clamps max scroll so trailing space doesn't stay blank.
+        assert_eq!(compute_horizontal_scroll(150.0, 220.0, 240.0, 200.0), 40.0);
     }
 }

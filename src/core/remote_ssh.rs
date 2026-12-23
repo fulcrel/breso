@@ -756,16 +756,22 @@ pub fn read_remote_git_file_diff(
     let quoted_rel = posix_single_quote(rel_path);
     let script = if kind == ChangeKind::Added {
         format!(
-            "cd {} 2>/dev/null && (git diff --no-color -- {} 2>/dev/null; \
-             if [ -z \"$(git diff -- {} 2>/dev/null)\" ] && [ -f {} ] && [ ! -L {} ]; then \
-               printf '__BRESO_UNTRACKED__\\n'; head -c 65536 {}; \
-             fi)",
-            posix_cd_arg(remote_path),
-            quoted_rel,
-            quoted_rel,
-            quoted_rel,
-            quoted_rel,
-            quoted_rel
+            "root=$(cd {root} 2>/dev/null && pwd -P) || exit 3; \
+             cd \"$root\" 2>/dev/null || exit 3; \
+             git diff --no-color -- {rel} 2>/dev/null; \
+             if [ -z \"$(git diff -- {rel} 2>/dev/null)\" ] && [ -f {rel} ] && [ ! -L {rel} ]; then \
+               fdir=$(cd \"$(dirname \"$root\"/{rel})\" 2>/dev/null && pwd -P) || exit 3; \
+               if [ \"$root\" != \"/\" ]; then \
+                 case \"$fdir\" in \"$root\"|\"$root\"/*) ;; *) exit 3 ;; esac; \
+               fi; \
+               base=$(basename {rel}); \
+               cd \"$fdir\" 2>/dev/null || exit 3; \
+               if [ -f \"./$base\" ] && [ ! -L \"./$base\" ]; then \
+                 printf '__BRESO_UNTRACKED__\\n'; head -c 65536 -- \"./$base\"; \
+               fi; \
+             fi",
+            root = posix_cd_arg(remote_path),
+            rel = quoted_rel,
         )
     } else {
         format!(
@@ -937,11 +943,15 @@ pub fn read_remote_file_preview_scoped(
          case \"$f\" in /*) cand=\"$f\" ;; *) cand=\"$root/$f\" ;; esac; \
          if [ ! -f \"$cand\" ]; then exit 2; fi; \
          fdir=$(cd \"$(dirname \"$cand\")\" 2>/dev/null && pwd -P) || exit 3; \
-         case \"$fdir\" in \"$root\"|\"$root\"/*) ;; *) exit 3 ;; esac; \
-         if [ -L \"$cand\" ]; then exit 3; fi; \
-         sz=$(wc -c < \"$cand\" 2>/dev/null | tr -d ' '); \
+         if [ \"$root\" != \"/\" ]; then \
+           case \"$fdir\" in \"$root\"|\"$root\"/*) ;; *) exit 3 ;; esac; \
+         fi; \
+         base=$(basename \"$cand\"); \
+         cd \"$fdir\" 2>/dev/null || exit 3; \
+         if [ ! -f \"./$base\" ] || [ -L \"./$base\" ]; then exit 3; fi; \
+         sz=$(wc -c < \"./$base\" 2>/dev/null | tr -d ' '); \
          printf '__BRESO_SIZE__=%s\\n' \"$sz\"; \
-         head -c {} \"$cand\"",
+         head -c {} -- \"./$base\"",
         MAX_REMOTE_PREVIEW_BYTES + 1
     );
     let stdout = run_ssh_batch(target, &script)?;
