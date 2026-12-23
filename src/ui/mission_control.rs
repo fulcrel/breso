@@ -2961,8 +2961,6 @@ mod tests {
         let theme = crate::themes::resolve_theme("carbon", None);
         for skin in [
             crate::models::AppSkin::Carbon,
-            crate::models::AppSkin::WarmObsidian,
-            crate::models::AppSkin::VibrantStudio,
             crate::models::AppSkin::SwissPaper,
         ] {
             let tokens = ThemeChrome::from_skin(skin, &theme).status_tokens();

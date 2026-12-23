@@ -44,17 +44,6 @@ impl ThemeChrome {
                 idle: self.text_secondary,
                 stopped: self.text_muted,
             }
-        } else if self.skin == AppSkin::WarmObsidian {
-            // Warm skin: shift Attention toward orange-red so it separates from chrome accent.
-            StatusTokens {
-                running: rgba(0x34d399ff),
-                attention: rgba(0xfb923cff),
-                attention_soft: rgba(0xfb923c22),
-                attention_border: rgba(0xfb923c73),
-                starting: rgba(0x38bdf8ff),
-                idle: self.text_secondary,
-                stopped: self.text_muted,
-            }
         } else {
             StatusTokens {
                 running: rgba(0x22c55eff),
@@ -95,7 +84,6 @@ pub struct ThemeChrome {
     pub cta_bg: Rgba,
     pub cta_fg: Rgba,
     pub is_light: bool,
-    pub skin: AppSkin,
 }
 
 impl ThemeChrome {
@@ -125,61 +113,8 @@ impl ThemeChrome {
                 cta_bg: rgba(0xf2f2f5ff),
                 cta_fg: rgba(0x111114ff),
                 is_light: false,
-                skin,
             },
-            // Warm Tactile Charcoal + Amber
-            AppSkin::WarmObsidian => Self {
-                rail_bg: rgba(0x0e0d0cff),
-                app_bg: rgba(0x131210ff),
-                stage_bg: rgba(0x191715ff),
-                sidebar_bg: rgba(0x151412ff),
-                topbar_bg: rgba(0x131210ff),
-                surface: rgba(0x211f1cff),
-                surface_raised: rgba(0x2a2622ff),
-                surface_hover: rgba(0x312c27ff),
-                surface_active: rgba(0x38322bff),
-                border: rgba(0xfff4e610),
-                border_strong: rgba(0xfff4e624),
-                rim_light: rgba(0xfff4e61e),
-                text_primary: rgba(0xf6f1eaff),
-                text_secondary: rgba(0xb5a99bff),
-                text_muted: rgba(0x7c7267ff),
-                accent: rgba(0xf59e0bff),
-                accent_fg: rgba(0x1c1304ff),
-                accent_soft: rgba(0xf59e0b22),
-                accent_border: rgba(0xf59e0b60),
-                cta_bg: rgba(0xf6f1eaff),
-                cta_fg: rgba(0x161412ff),
-                is_light: false,
-                skin,
-            },
-            // Deep Indigo Studio + Electric Violet
-            AppSkin::VibrantStudio => Self {
-                rail_bg: rgba(0x0b0c14ff),
-                app_bg: rgba(0x0f111cff),
-                stage_bg: rgba(0x151826ff),
-                sidebar_bg: rgba(0x121420ff),
-                topbar_bg: rgba(0x0f111cff),
-                surface: rgba(0x1b1f32ff),
-                surface_raised: rgba(0x232840ff),
-                surface_hover: rgba(0x2a304dff),
-                surface_active: rgba(0x313859ff),
-                border: rgba(0xc4d0ff12),
-                border_strong: rgba(0xc4d0ff28),
-                rim_light: rgba(0xc4d0ff20),
-                text_primary: rgba(0xf0f2ffff),
-                text_secondary: rgba(0xa1accbff),
-                text_muted: rgba(0x6b7699ff),
-                accent: rgba(0xa78bfaff),
-                accent_fg: rgba(0x110b22ff),
-                accent_soft: rgba(0xa78bfa24),
-                accent_border: rgba(0xa78bfa66),
-                cta_bg: rgba(0xf0f2ffff),
-                cta_fg: rgba(0x111322ff),
-                is_light: false,
-                skin,
-            },
-            // Crisp Swiss Daylight Ivory + Deep Ink
+            // Crisp Daylight Ivory + Deep Ink
             AppSkin::SwissPaper => Self {
                 rail_bg: rgba(0xe8e5ddff),
                 app_bg: rgba(0xf0eee8ff),
@@ -203,7 +138,6 @@ impl ThemeChrome {
                 cta_bg: rgba(0x141418ff),
                 cta_fg: rgba(0xffffffff),
                 is_light: true,
-                skin,
             },
         }
     }
@@ -357,18 +291,14 @@ pub mod palette {
     pub fn set_active_skin(skin: AppSkin) {
         let id = match skin {
             AppSkin::Carbon => 0,
-            AppSkin::WarmObsidian => 1,
-            AppSkin::VibrantStudio => 2,
-            AppSkin::SwissPaper => 3,
+            AppSkin::SwissPaper => 1,
         };
         ACTIVE_SKIN.store(id, Ordering::Relaxed);
     }
 
     pub fn active_skin() -> AppSkin {
         match ACTIVE_SKIN.load(Ordering::Relaxed) {
-            1 => AppSkin::WarmObsidian,
-            2 => AppSkin::VibrantStudio,
-            3 => AppSkin::SwissPaper,
+            1 => AppSkin::SwissPaper,
             _ => AppSkin::Carbon,
         }
     }
@@ -398,8 +328,6 @@ pub mod palette {
     pub fn modal_bg() -> Rgba {
         match active_skin() {
             AppSkin::Carbon => rgba(0x16161aff),
-            AppSkin::WarmObsidian => rgba(0x1a1816ff),
-            AppSkin::VibrantStudio => rgba(0x151827ff),
             AppSkin::SwissPaper => rgba(0xffffffff),
         }
     }

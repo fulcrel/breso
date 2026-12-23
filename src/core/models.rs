@@ -299,35 +299,22 @@ impl UiLanguage {
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum AppSkin {
-    /// Precision dark hardware carbon + Breso emerald accent (Default)
+    /// Default dark chrome (obsidian carbon + emerald accent)
     #[default]
     Carbon,
-    /// Warm tactile charcoal + amber accent (OpenBot-inspired cozy dark)
-    WarmObsidian,
-    /// Deep studio indigo-slate + electric violet accent
-    VibrantStudio,
-    /// Crisp Swiss daylight light chrome
+    /// Light daylight chrome (crisp ivory + deep ink)
     SwissPaper,
 }
 
 impl AppSkin {
-    pub const ALL: &'static [AppSkin] = &[
-        AppSkin::Carbon,
-        AppSkin::WarmObsidian,
-        AppSkin::VibrantStudio,
-        AppSkin::SwissPaper,
-    ];
+    pub const ALL: &'static [AppSkin] = &[AppSkin::Carbon, AppSkin::SwissPaper];
 
     pub fn display_name(self, is_zh: bool) -> &'static str {
         match (self, is_zh) {
-            (AppSkin::Carbon, false) => "Breso Carbon",
-            (AppSkin::Carbon, true) => "Breso 精密碳黑",
-            (AppSkin::WarmObsidian, false) => "Warm Obsidian",
-            (AppSkin::WarmObsidian, true) => "温润曜石",
-            (AppSkin::VibrantStudio, false) => "Vibrant Studio",
-            (AppSkin::VibrantStudio, true) => "霓虹工作室",
-            (AppSkin::SwissPaper, false) => "Swiss Paper",
-            (AppSkin::SwissPaper, true) => "瑞士白昼",
+            (AppSkin::Carbon, false) => "Dark",
+            (AppSkin::Carbon, true) => "深色",
+            (AppSkin::SwissPaper, false) => "Light",
+            (AppSkin::SwissPaper, true) => "浅色",
         }
     }
 
@@ -335,10 +322,6 @@ impl AppSkin {
         match (self, is_zh) {
             (AppSkin::Carbon, false) => "Obsidian + Emerald",
             (AppSkin::Carbon, true) => "碳黑 · 翡翠绿",
-            (AppSkin::WarmObsidian, false) => "Cozy Charcoal + Amber",
-            (AppSkin::WarmObsidian, true) => "暖灰 · 琥珀金",
-            (AppSkin::VibrantStudio, false) => "Indigo + Violet",
-            (AppSkin::VibrantStudio, true) => "深靛 · 紫罗兰",
             (AppSkin::SwissPaper, false) => "Daylight Ivory",
             (AppSkin::SwissPaper, true) => "浅色 · 纸白",
         }
@@ -454,7 +437,7 @@ pub struct AppConfig {
     /// Optional shell override (e.g. `pwsh.exe`, `powershell.exe`, `cmd.exe`, `wsl:Ubuntu`, `/bin/zsh`)
     #[serde(default)]
     pub default_shell_override: Option<String>,
-    /// Overall desktop UI skin (Carbon / WarmObsidian / VibrantStudio / SwissPaper)
+    /// Overall desktop UI mode (Dark / Light)
     #[serde(default)]
     pub app_skin: AppSkin,
     #[serde(default = "default_terminal_theme")]
