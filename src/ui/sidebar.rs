@@ -30,14 +30,23 @@ impl BresoWorkspace {
             .cloned()
             .collect();
         let waiting_count = all_waiting_sessions.len();
+        let active_viewing_sid = (self.view_mode
+            == crate::ui::workspace::WorkspaceViewMode::Terminal
+            && self.window_is_active)
+            .then_some(self.active_session_id.as_deref())
+            .flatten();
         let waiting_sessions: Vec<SessionInfo> = all_waiting_sessions
             .into_iter()
             .filter(|s| {
-                filter_q.is_empty()
-                    || s.title.to_lowercase().contains(&filter_q)
-                    || s.agent_name.to_lowercase().contains(&filter_q)
+                // Skip the task currently active in the foreground Terminal view: popping a jump
+                // card for the session the user is already staring at only shifts the project tree.
+                active_viewing_sid != Some(s.id.as_str())
+                    && (filter_q.is_empty()
+                        || s.title.to_lowercase().contains(&filter_q)
+                        || s.agent_name.to_lowercase().contains(&filter_q))
             })
             .collect();
+        let needs_you_count = waiting_sessions.len();
         let running_count = all_sessions
             .iter()
             .filter(|s| s.status == SessionStatus::Running)
@@ -346,7 +355,7 @@ impl BresoWorkspace {
                                 .text_size(px(8.5))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(palette::on_amber())
-                                .child(format!("{waiting_count}")),
+                                .child(format!("{needs_you_count}")),
                         ),
                 );
             for ws in &waiting_sessions {
