@@ -1454,7 +1454,7 @@ impl BresoWorkspace {
                             self.task_supports_subagents(&s.id, &s.agent_id)
                                 .then(|| self.subagent_pill_summary(&s.id))
                                 .flatten(),
-                            |d, (total, running, has_issue)| {
+                            |d, (total, running, has_issue, paused)| {
                                 let expanded = self.expanded_subagent_tasks.contains(&s.id);
                                 let tid_toggle = s.id.clone();
                                 let arrow = if expanded { "▾" } else { "▸" };
@@ -1462,12 +1462,20 @@ impl BresoWorkspace {
                                     format!("{arrow} {running}/{total}")
                                 } else if has_issue {
                                     format!("{arrow} {total}!")
+                                } else if paused {
+                                    if self.config.language.is_zh() {
+                                        format!("{arrow} {total} 手动")
+                                    } else {
+                                        format!("{arrow} {total} manual")
+                                    }
                                 } else {
                                     format!("{arrow} {total}")
                                 };
                                 let tokens = chrome.status_tokens();
                                 let (bg, fg) = if running > 0 || has_issue {
                                     (tokens.attention_soft, tokens.attention)
+                                } else if paused {
+                                    (chrome.surface, chrome.text_muted)
                                 } else if expanded {
                                     (chrome.accent_soft, chrome.accent)
                                 } else {

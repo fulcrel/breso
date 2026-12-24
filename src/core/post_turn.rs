@@ -7,10 +7,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
-pub const SUBAGENT_TIMEOUT_SECS: u64 = 180;
 pub const MAX_SUBAGENTS_PER_TASK: usize = 8;
+pub const MAX_FEEDBACK_ENTRY_CHARS: usize = 32_000;
+pub const MAX_SUMMARY_PREVIEW_CHARS: usize = 4_000;
 const MAX_PROMPT_BYTES: usize = 4_000;
-const MAX_OUTPUT_CHARS: usize = 2_400;
+const MAX_OUTPUT_CHARS: usize = 4_000;
 
 static STORE_LOCK: Mutex<()> = Mutex::new(());
 static LOAD_FAILED: AtomicBool = AtomicBool::new(false);
@@ -73,6 +74,153 @@ pub struct SubagentRunEntry {
     pub prompted: bool,
     #[serde(default)]
     pub started_after_prompt: bool,
+    #[serde(default)]
+    pub headless: bool,
+    #[serde(default)]
+    pub output_path: String,
+    #[serde(default)]
+    pub log_path: String,
+}
+
+/// Native non-interactive execution spec for a subagent CLI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeadlessExecSpec {
+    pub program: String,
+    pub args: Vec<String>,
+    pub stdin_prompt: Option<String>,
+    pub result_file: Option<PathBuf>,
+}
+
+/// Builds a native non-interactive read-only command for CLIs with first-class print/exec modes.
+/// Returns `None` for harnesses without a verified headless mode (those fall back to a terminal session).
+pub fn build_headless_spec(
+    agent_id: &str,
+    binary_path: &str,
+    model: &str,
+    cwd: &str,
+    subagent_dir: &Path,
+    prompt: &str,
+    result_path: &Path,
+) -> Option<HeadlessExecSpec> {
+    let trimmed_model = model.trim();
+    let dir_str = subagent_dir.to_string_lossy().into_owned();
+    match agent_id {
+        "codex" => {
+            let mut args = vec![
+                "exec".to_string(),
+                "--skip-git-repo-check".to_string(),
+                "--ephemeral".to_string(),
+                "-s".to_string(),
+                "read-only".to_string(),
+                "-C".to_string(),
+                cwd.to_string(),
+                "-o".to_string(),
+                result_path.to_string_lossy().into_owned(),
+            ];
+            if !trimmed_model.is_empty() {
+                args.push("-m".to_string());
+                args.push(trimmed_model.to_string());
+            }
+            args.push("-".to_string());
+            Some(HeadlessExecSpec {
+                program: binary_path.to_string(),
+                args,
+                stdin_prompt: Some(prompt.to_string()),
+                result_file: Some(result_path.to_path_buf()),
+            })
+        }
+        "claude" => {
+            let mut args = vec![
+                "-p".to_string(),
+                "--permission-mode".to_string(),
+                "plan".to_string(),
+                "--no-session-persistence".to_string(),
+                "--output-format".to_string(),
+                "text".to_string(),
+                "--add-dir".to_string(),
+                dir_str,
+            ];
+            if !trimmed_model.is_empty() {
+                args.push("--model".to_string());
+                args.push(trimmed_model.to_string());
+            }
+            Some(HeadlessExecSpec {
+                program: binary_path.to_string(),
+                args,
+                stdin_prompt: Some(prompt.to_string()),
+                result_file: None,
+            })
+        }
+        "agy" => {
+            let mut args = vec![
+                "--print-timeout".to_string(),
+                "0".to_string(),
+                "--mode".to_string(),
+                "plan".to_string(),
+                "--output-format".to_string(),
+                "text".to_string(),
+                "--add-dir".to_string(),
+                dir_str,
+            ];
+            if !trimmed_model.is_empty() {
+                args.push("--model".to_string());
+                args.push(trimmed_model.to_string());
+            }
+            // Attach prompt directly to `-p=...` so agy never misparses a following flag or leading dash.
+            args.push(format!("-p={prompt}"));
+            Some(HeadlessExecSpec {
+                program: binary_path.to_string(),
+                args,
+                stdin_prompt: None,
+                result_file: None,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Extracts the final clean answer from a completed headless subagent run, preferring
+/// the dedicated `-o` result file (Codex), then stdout (Claude/agy), then stderr on failure.
+pub fn read_headless_output(
+    result_file: Option<&Path>,
+    stdout: &[u8],
+    stderr: &[u8],
+    exit_ok: bool,
+) -> String {
+    if let Some(rf) = result_file {
+        if let Ok(text) = fs::read_to_string(rf) {
+            let clean = sanitize_bounded_text(&text, MAX_FEEDBACK_ENTRY_CHARS);
+            if !clean.is_empty() {
+                return clean;
+            }
+        }
+    }
+    let out = sanitize_bounded_text(&String::from_utf8_lossy(stdout), MAX_FEEDBACK_ENTRY_CHARS);
+    if !out.is_empty() {
+        return out;
+    }
+    let err = sanitize_bounded_text(&String::from_utf8_lossy(stderr), MAX_FEEDBACK_ENTRY_CHARS);
+    if !err.is_empty() {
+        if exit_ok {
+            return err;
+        }
+        return format!("(stderr)\n{err}");
+    }
+    String::new()
+}
+
+pub fn format_elapsed_short(elapsed_ms: u64) -> String {
+    let total_secs = elapsed_ms / 1000;
+    let h = total_secs / 3600;
+    let m = (total_secs % 3600) / 60;
+    let s = total_secs % 60;
+    if h > 0 {
+        format!("{h}h {m:02}m")
+    } else if m > 0 {
+        format!("{m}m {s:02}s")
+    } else {
+        format!("{s}s")
+    }
 }
 
 /// One fan-out -> gather -> return-once cycle triggered after a main agent turn (or manually).
@@ -265,7 +413,10 @@ pub fn build_feedback_markdown(batch: &SubagentBatch) -> String {
         "# Post-Turn Subagent Feedback (batch `{}`)\n\n",
         batch.batch_id
     );
-    for entry in &batch.entries {
+    for (idx, entry) in batch.entries.iter().enumerate() {
+        if idx > 0 {
+            md.push_str("---\n\n");
+        }
         let clean_name = sanitize_bounded_text(entry.name.trim(), 120);
         md.push_str(&format!(
             "## {} ({} · {})\n\n",
@@ -273,13 +424,23 @@ pub fn build_feedback_markdown(batch: &SubagentBatch) -> String {
             entry.agent_id,
             entry.status.label()
         ));
-        let summary = sanitize_bounded_text(&entry.summary, 1_400);
-        if summary.is_empty() {
+        let full_from_file = (!entry.output_path.is_empty())
+            .then(|| fs::read_to_string(&entry.output_path).ok())
+            .flatten()
+            .map(|s| sanitize_bounded_text(&s, MAX_FEEDBACK_ENTRY_CHARS))
+            .filter(|s| !s.is_empty());
+        let body = full_from_file
+            .unwrap_or_else(|| sanitize_bounded_text(&entry.summary, MAX_FEEDBACK_ENTRY_CHARS));
+        if body.is_empty() {
             md.push_str("_(no output captured)_\n\n");
+        } else if entry.headless {
+            // Headless CLIs emit clean Markdown directly; embed un-fenced so nested code blocks render properly.
+            md.push_str(&body);
+            md.push_str("\n\n");
         } else {
-            md.push_str("```\n");
-            md.push_str(&summary);
-            md.push_str("\n```\n\n");
+            md.push_str("~~~~\n");
+            md.push_str(&body);
+            md.push_str("\n~~~~\n\n");
         }
     }
     md
@@ -531,6 +692,9 @@ mod tests {
                     summary: "Looks solid".to_string(),
                     prompted: true,
                     started_after_prompt: true,
+                    headless: true,
+                    output_path: String::new(),
+                    log_path: String::new(),
                 },
                 SubagentRunEntry {
                     config_id: "sa-2".to_string(),
@@ -543,6 +707,9 @@ mod tests {
                     summary: "Timed out after 180s".to_string(),
                     prompted: true,
                     started_after_prompt: false,
+                    headless: false,
+                    output_path: String::new(),
+                    log_path: String::new(),
                 },
             ],
             feedback_delivered: false,
@@ -555,6 +722,104 @@ mod tests {
         assert!(ret.contains("Plan Check=done"));
         assert!(ret.contains("Edge Cases=timed out"));
         assert!(ret.contains("/tmp/feedback.md"));
+    }
+
+    #[test]
+    fn headless_spec_builds_exact_readonly_commands_and_preserves_full_output() {
+        let dir = std::env::temp_dir().join(format!("breso-headless-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let res = dir.join("codex-out.md");
+
+        let codex = build_headless_spec(
+            "codex",
+            "/usr/local/bin/codex",
+            "gpt-5",
+            "/repo",
+            &dir,
+            "check brief",
+            &res,
+        )
+        .unwrap();
+        assert_eq!(codex.stdin_prompt.as_deref(), Some("check brief"));
+        assert!(codex.args.contains(&"read-only".to_string()));
+        assert!(codex.args.contains(&"--ephemeral".to_string()));
+        assert!(codex.args.contains(&"-o".to_string()));
+        assert_eq!(codex.args.last().map(String::as_str), Some("-"));
+
+        let claude = build_headless_spec(
+            "claude",
+            "/usr/local/bin/claude",
+            "",
+            "/repo",
+            &dir,
+            "check brief",
+            &res,
+        )
+        .unwrap();
+        assert!(claude.args.contains(&"-p".to_string()));
+        assert!(claude.args.contains(&"plan".to_string()));
+        assert!(claude
+            .args
+            .contains(&"--no-session-persistence".to_string()));
+        assert!(claude.args.contains(&"--add-dir".to_string()));
+
+        let agy = build_headless_spec(
+            "agy",
+            "/usr/local/bin/agy",
+            "gemini",
+            "/repo",
+            &dir,
+            "check brief",
+            &res,
+        )
+        .unwrap();
+        assert!(agy.stdin_prompt.is_none());
+        assert!(agy.args.contains(&"0".to_string()));
+        assert!(agy.args.iter().any(|a| a == "-p=check brief"));
+
+        assert!(build_headless_spec("custom", "custom", "", "/repo", &dir, "hi", &res).is_none());
+
+        // Feedback reads full output_path instead of truncating to 1,400 chars.
+        let long_body = format!("HEAD-MARKER\n{}\nTAIL-MARKER", "x".repeat(3_500));
+        fs::write(&res, &long_body).unwrap();
+        let extracted = read_headless_output(Some(&res), b"ignored stdout", b"", true);
+        assert!(extracted.contains("HEAD-MARKER"));
+        assert!(extracted.contains("TAIL-MARKER"));
+        assert!(extracted.len() > 3_500);
+
+        let batch = SubagentBatch {
+            batch_id: "b2".to_string(),
+            user_input_seq: 1,
+            manual: false,
+            started_at_ms: 0,
+            brief_path: String::new(),
+            feedback_path: String::new(),
+            entries: vec![SubagentRunEntry {
+                config_id: "sa-1".to_string(),
+                name: "Deep Review".to_string(),
+                agent_id: "codex".to_string(),
+                model: String::new(),
+                session_id: String::new(),
+                status: SubagentRunStatus::Done,
+                started_at_ms: 0,
+                summary: "short preview".to_string(),
+                prompted: true,
+                started_after_prompt: true,
+                headless: true,
+                output_path: res.to_string_lossy().into_owned(),
+                log_path: String::new(),
+            }],
+            feedback_delivered: false,
+            feedback_notice: None,
+        };
+        let md = build_feedback_markdown(&batch);
+        assert!(md.contains("HEAD-MARKER"));
+        assert!(md.contains("TAIL-MARKER"));
+        assert!(!md.contains("~~~~"));
+        assert_eq!(format_elapsed_short(5_000), "5s");
+        assert_eq!(format_elapsed_short(148_000), "2m 28s");
+        assert_eq!(format_elapsed_short(3_665_000), "1h 01m");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -580,6 +845,9 @@ mod tests {
                 summary: String::new(),
                 prompted: false,
                 started_after_prompt: false,
+                headless: false,
+                output_path: String::new(),
+                log_path: String::new(),
             }],
             feedback_delivered: false,
             feedback_notice: None,

@@ -336,6 +336,8 @@ pub struct BresoWorkspace {
     pub subagent_draft_agent: String,
     pub subagent_agent_picker: bool,
     pub expanded_subagent_tasks: HashSet<String>,
+    /// Live cancellation flags for running headless post-turn subagent subprocesses.
+    pub subagent_cancel_flags: HashMap<String, Arc<std::sync::atomic::AtomicBool>>,
 
     // Sidebar state
     pub sidebar_open: bool,
@@ -1413,6 +1415,7 @@ impl BresoWorkspace {
             subagent_draft_agent: String::new(),
             subagent_agent_picker: false,
             expanded_subagent_tasks: HashSet::new(),
+            subagent_cancel_flags: HashMap::new(),
             sidebar_open: true,
             sidebar_filter_input,
             sidebar_filter: String::new(),
