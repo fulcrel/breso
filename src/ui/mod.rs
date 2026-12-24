@@ -561,25 +561,34 @@ pub fn render_team_kind_tag(kind: crate::team::TeamKind, font_family: &str) -> i
         .child(tag)
 }
 
+/// Theme-adaptive monochrome badge pair for agents whose official marks are black/white.
+fn monochrome_agent_colors() -> (Rgba, Rgba) {
+    let fg = palette::text_primary();
+    let bg = if palette::active_skin() == AppSkin::SwissPaper {
+        rgba(0x18181b14)
+    } else {
+        rgba(0xffffff1a)
+    };
+    (fg, bg)
+}
+
 /// Distinct semantic brand colors for each CLI coding agent `(fg, soft_bg)`.
+/// Official monochrome marks (`codex`, `opencode`, `copilot`, `cursor`, `kilo`) follow the active
+/// Dark/Light theme instead of assigning arbitrary rainbow hues.
 pub fn agent_badge_colors(agent_id: &str) -> (Rgba, Rgba) {
     match agent_id {
-        "claude" => (rgba(0xfb923cff), rgba(0xf9731626)),
-        "codex" => (rgba(0x34d399ff), rgba(0x10b98126)),
+        "claude" => (rgba(0xd97757ff), rgba(0xd9775726)),
+        "codex" | "opencode" | "copilot" | "cursor" | "kilo" => monochrome_agent_colors(),
         "agy" => (rgba(0x60a5faff), rgba(0x3b82f628)),
-        "gemini" => (rgba(0xa78bfaff), rgba(0x8b5cf628)),
-        "opencode" => (rgba(0x22d3eeff), rgba(0x06b6d426)),
+        "gemini" => (rgba(0x4285f4ff), rgba(0x4285f426)),
         "pi" => (rgba(0xf09082ff), rgba(0xf0908226)),
-        "copilot" => (rgba(0x818cf8ff), rgba(0x6366f126)),
-        "cursor" => (rgba(0x94a3b8ff), rgba(0x64748b28)),
-        "qwen" => (rgba(0x6d6afcff), rgba(0x5b5bf026)),
+        "qwen" => (rgba(0x615cedff), rgba(0x615ced26)),
         "amp" => (rgba(0xff6b35ff), rgba(0xff6b3526)),
         "cline" => (rgba(0x14b8a6ff), rgba(0x14b8a626)),
-        "kilo" => (rgba(0xeab308ff), rgba(0xeab30826)),
         "shell" => (rgba(0x4ade80ff), rgba(0x22c55e20)),
         "team-workflow" => team_kind_colors(crate::team::TeamKind::Workflow),
         "team-swarm" => team_kind_colors(crate::team::TeamKind::Swarm),
-        _ => (rgba(0x94a3b8ff), rgba(0x64748b28)),
+        _ => monochrome_agent_colors(),
     }
 }
 

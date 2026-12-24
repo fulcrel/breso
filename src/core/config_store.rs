@@ -161,7 +161,9 @@ pub fn ensure_defaults(cfg: &mut AppConfig) {
                     if existing.badge.is_none() {
                         existing.badge = preset.badge;
                     }
-                    if existing.accent_color.is_none() {
+                    if existing.accent_color.is_none()
+                        || is_legacy_builtin_accent(&existing.id, existing.accent_color.as_deref())
+                    {
                         existing.accent_color = preset.accent_color;
                     }
                     if existing.hook_kind == AgentHookKind::None
@@ -211,6 +213,23 @@ pub fn ensure_defaults(cfg: &mut AppConfig) {
             }
         }
     }
+}
+
+fn is_legacy_builtin_accent(agent_id: &str, current: Option<&str>) -> bool {
+    let Some(hex) = current.map(|s| s.trim().to_ascii_lowercase()) else {
+        return false;
+    };
+    matches!(
+        (agent_id, hex.as_str()),
+        ("claude", "#f59e0b")
+            | ("codex", "#22c55e")
+            | ("gemini", "#38bdf8")
+            | ("opencode", "#a78bfa")
+            | ("copilot", "#818cf8")
+            | ("cursor", "#94a3b8")
+            | ("qwen", "#6d6afc")
+            | ("kilo", "#eab308")
+    )
 }
 
 fn is_untouched_legacy_aider(a: &AgentPreset) -> bool {
@@ -426,5 +445,33 @@ mod tests {
         let amp = cfg.agents.iter().find(|a| a.id == "amp").unwrap();
         assert!(amp.resume_args.is_empty());
         assert_eq!(cfg.agents.last().map(|a| a.id.as_str()), Some("shell"));
+    }
+
+    #[test]
+    fn migrates_legacy_builtin_accents_without_clobbering_custom_colors() {
+        let mut cfg = AppConfig::default();
+        for a in &mut cfg.agents {
+            match a.id.as_str() {
+                "codex" => a.accent_color = Some("#22c55e".to_string()),
+                "claude" => a.accent_color = Some("#f59e0b".to_string()),
+                "opencode" => a.accent_color = Some("#a78bfa".to_string()),
+                // Explicit user customization must survive migration.
+                "gemini" => a.accent_color = Some("#ff00ff".to_string()),
+                _ => {}
+            }
+        }
+        ensure_defaults(&mut cfg);
+        let accent = |id: &str| {
+            cfg.agents
+                .iter()
+                .find(|a| a.id == id)
+                .unwrap()
+                .accent_color
+                .clone()
+        };
+        assert_eq!(accent("codex"), None);
+        assert_eq!(accent("opencode"), None);
+        assert_eq!(accent("claude").as_deref(), Some("#d97757"));
+        assert_eq!(accent("gemini").as_deref(), Some("#ff00ff"));
     }
 }

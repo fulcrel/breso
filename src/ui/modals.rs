@@ -4124,24 +4124,42 @@ impl BresoWorkspace {
             code_lang.badge_label()
         };
 
+        let git_change = self
+            .workspace_activity
+            .git_changes
+            .iter()
+            .find(|c| c.abs_path == preview.path)
+            .map(|c| (c.rel_path.clone(), c.abs_path.clone(), c.kind));
         let mut right_actions = div().flex_shrink_0().flex().items_center().gap_1p5();
 
-        if can_toggle_mode {
-            let (pretty_lbl, raw_lbl) = if code_lang.supports_markdown_preview() {
-                (lang.t("Preview", "预览"), lang.t("Source", "源码"))
-            } else {
-                (lang.t("Formatted", "格式化"), lang.t("Raw", "原始"))
-            };
-            right_actions = right_actions.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .p(px(2.0))
-                    .rounded(px(7.0))
-                    .bg(chrome.surface)
-                    .border_1()
-                    .border_color(chrome.border)
-                    .gap(px(2.0))
+        if can_toggle_mode || git_change.is_some() {
+            let mut seg = div()
+                .flex()
+                .items_center()
+                .p(px(2.0))
+                .rounded(px(7.0))
+                .bg(chrome.surface)
+                .border_1()
+                .border_color(chrome.border)
+                .gap(px(2.0));
+            if let Some((rel, abs, kind)) = git_change {
+                seg = seg.child(preview_seg_btn(
+                    lang.t("Diff", "差异"),
+                    false,
+                    chrome,
+                    cx.listener(move |this, _, _w, cx| {
+                        this.open_git_diff_preview(&rel, &abs, kind, cx);
+                        cx.stop_propagation();
+                    }),
+                ));
+            }
+            if can_toggle_mode {
+                let (pretty_lbl, raw_lbl) = if code_lang.supports_markdown_preview() {
+                    (lang.t("Preview", "预览"), lang.t("Source", "源码"))
+                } else {
+                    (lang.t("Formatted", "格式化"), lang.t("Raw", "原始"))
+                };
+                seg = seg
                     .child(preview_seg_btn(
                         pretty_lbl,
                         pretty_mode,
@@ -4173,8 +4191,16 @@ impl BresoWorkspace {
                             }
                             cx.stop_propagation();
                         }),
-                    )),
-            );
+                    ));
+            } else {
+                seg = seg.child(preview_seg_btn(
+                    lang.t("Full File", "全文"),
+                    true,
+                    chrome,
+                    |_, _w, cx| cx.stop_propagation(),
+                ));
+            }
+            right_actions = right_actions.child(seg);
         }
 
         let can_browser_preview = !is_remote_preview && is_browser_previewable_path(&preview.path);
@@ -4725,14 +4751,25 @@ impl BresoWorkspace {
         let lang = self.config.language;
         let chrome = self.chrome();
         let code_lang = CodeLanguage::detect(&diff.name, "");
+        let ft_color = file_type_color(&diff.name);
         let is_remote_diff = self
             .active_session_info()
             .is_some_and(|s| s.target.is_ssh());
-        let path_full = diff.abs_path.clone();
+        let path_full_pretty = diff.abs_path.clone();
+        let path_full_raw = diff.abs_path.clone();
         let path_copy = diff.abs_path.clone();
         let path_open = diff.abs_path.clone();
         let path_finder = diff.abs_path.clone();
+        let path_browser_preview = diff.abs_path.clone();
         let can_view_full = diff.kind != ChangeKind::Deleted;
+        let can_browser_preview =
+            can_view_full && !is_remote_diff && is_browser_previewable_path(&diff.abs_path);
+        let diff_copy = diff
+            .lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
 
         let diff_canvas_bg = if chrome.is_light {
             gpui::rgba(0xfafbfdff)
@@ -4873,6 +4910,14 @@ impl BresoWorkspace {
                                     .gap_2()
                                     .child(
                                         div()
+                                            .flex_shrink_0()
+                                            .w(px(8.0))
+                                            .h(px(8.0))
+                                            .rounded(px(99.0))
+                                            .bg(ft_color),
+                                    )
+                                    .child(
+                                        div()
                                             .text_size(px(14.5))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(chrome.text_primary)
@@ -4926,23 +4971,95 @@ impl BresoWorkspace {
                                     .child(diff.rel_path.clone()),
                             ),
                     )
-                    .child(
+                    .child({
+                        let mut seg = div()
+                            .flex()
+                            .items_center()
+                            .p(px(2.0))
+                            .rounded(px(7.0))
+                            .bg(chrome.surface)
+                            .border_1()
+                            .border_color(chrome.border)
+                            .gap(px(2.0))
+                            .child(preview_seg_btn(
+                                lang.t("Diff", "差异"),
+                                true,
+                                chrome,
+                                |_, _w, cx| cx.stop_propagation(),
+                            ));
+                        if can_view_full {
+                            if code_lang.supports_markdown_preview()
+                                || code_lang.supports_json_format()
+                            {
+                                let (pretty_lbl, raw_lbl) = if code_lang.supports_markdown_preview()
+                                {
+                                    (lang.t("Preview", "预览"), lang.t("Source", "源码"))
+                                } else {
+                                    (lang.t("Formatted", "格式化"), lang.t("Raw", "原始"))
+                                };
+                                seg = seg
+                                    .child(preview_seg_btn(
+                                        pretty_lbl,
+                                        false,
+                                        chrome,
+                                        cx.listener(move |this, _, _w, cx| {
+                                            this.open_file_preview_with_mode(
+                                                &path_full_pretty,
+                                                true,
+                                                cx,
+                                            );
+                                            cx.stop_propagation();
+                                        }),
+                                    ))
+                                    .child(preview_seg_btn(
+                                        raw_lbl,
+                                        false,
+                                        chrome,
+                                        cx.listener(move |this, _, _w, cx| {
+                                            this.open_file_preview_with_mode(
+                                                &path_full_raw,
+                                                false,
+                                                cx,
+                                            );
+                                            cx.stop_propagation();
+                                        }),
+                                    ));
+                            } else {
+                                seg = seg.child(preview_seg_btn(
+                                    lang.t("Full File", "全文"),
+                                    false,
+                                    chrome,
+                                    cx.listener(move |this, _, _w, cx| {
+                                        this.open_file_preview_with_mode(
+                                            &path_full_pretty,
+                                            true,
+                                            cx,
+                                        );
+                                        cx.stop_propagation();
+                                    }),
+                                ));
+                            }
+                        }
+
                         div()
                             .flex()
                             .flex_shrink_0()
                             .items_center()
                             .gap_1p5()
-                            .when(can_view_full, |d| {
-                                d.child(preview_action_btn(
-                                    lang.t("Full File", "查看全文"),
-                                    false,
-                                    chrome,
-                                    cx.listener(move |this, _, _w, cx| {
-                                        this.open_file_preview(&path_full, cx);
-                                        cx.stop_propagation();
-                                    }),
-                                ))
-                            })
+                            .child(seg)
+                            .child(preview_action_btn(
+                                lang.t("Copy", "复制内容"),
+                                false,
+                                chrome,
+                                cx.listener(move |this, _, _w, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        diff_copy.clone(),
+                                    ));
+                                    let msg = this.t("Diff copied", "已复制差异内容");
+                                    this.set_toast(msg, false, cx);
+                                    cx.stop_propagation();
+                                }),
+                            ))
                             .child(preview_action_btn(
                                 lang.t("Copy Path", "复制路径"),
                                 false,
@@ -4966,9 +5083,35 @@ impl BresoWorkspace {
                                         cx.stop_propagation();
                                     },
                                 ))
+                                .when(can_browser_preview, |d2| {
+                                    let p_prev = path_browser_preview.clone();
+                                    d2.child(preview_action_btn(
+                                        lang.t("Preview in Browser ↗", "浏览器预览 ↗"),
+                                        true,
+                                        chrome,
+                                        cx.listener(move |this, _, _w, cx| {
+                                            match open_local_html_preview(std::path::Path::new(
+                                                &p_prev,
+                                            )) {
+                                                Ok(url) => {
+                                                    let msg = if this.config.language.is_zh() {
+                                                        format!("已在浏览器打开本地静态预览：{url}")
+                                                    } else {
+                                                        format!("Opened live local preview: {url}")
+                                                    };
+                                                    this.set_toast(msg, false, cx);
+                                                }
+                                                Err(e) => {
+                                                    this.set_toast(e, true, cx);
+                                                }
+                                            }
+                                            cx.stop_propagation();
+                                        }),
+                                    ))
+                                })
                                 .child(preview_action_btn(
                                     lang.t("Open ↗", "打开 ↗"),
-                                    true,
+                                    !can_browser_preview,
                                     chrome,
                                     move |_, _w, cx| {
                                         open_path_in_system(&path_open);
@@ -4998,8 +5141,8 @@ impl BresoWorkspace {
                                         }),
                                     )
                                     .child("✕"),
-                            ),
-                    ),
+                            )
+                    }),
             )
             .child(lines_box)
     }

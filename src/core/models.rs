@@ -558,7 +558,7 @@ pub fn default_agent_presets() -> Vec<AgentPreset> {
             args: Vec::new(),
             resume_args: vec!["--continue".to_string()],
             badge: Some("claude".to_string()),
-            accent_color: Some("#f59e0b".to_string()),
+            accent_color: Some("#d97757".to_string()),
             hook_kind: AgentHookKind::ClaudeSettings,
             hidden: false,
             popularity_rank: 1,
@@ -575,7 +575,8 @@ pub fn default_agent_presets() -> Vec<AgentPreset> {
             args: Vec::new(),
             resume_args: vec!["resume".to_string(), "--last".to_string()],
             badge: Some("codex".to_string()),
-            accent_color: Some("#22c55e".to_string()),
+            // Official OpenAI/Codex mark is monochrome; follows active Dark/Light theme.
+            accent_color: None,
             hook_kind: AgentHookKind::CodexNotify,
             hidden: false,
             popularity_rank: 2,
@@ -592,7 +593,7 @@ pub fn default_agent_presets() -> Vec<AgentPreset> {
             args: Vec::new(),
             resume_args: vec!["--resume".to_string(), "latest".to_string()],
             badge: Some("gemini".to_string()),
-            accent_color: Some("#38bdf8".to_string()),
+            accent_color: Some("#4285f4".to_string()),
             hook_kind: AgentHookKind::OscOnly,
             hidden: false,
             popularity_rank: 3,
@@ -627,7 +628,8 @@ pub fn default_agent_presets() -> Vec<AgentPreset> {
             args: Vec::new(),
             resume_args: vec!["--continue".to_string()],
             badge: Some("opencode".to_string()),
-            accent_color: Some("#a78bfa".to_string()),
+            // Official OpenCode mark is monochrome; follows active Dark/Light theme.
+            accent_color: None,
             // OpenCode reports OSC 7501 working/blocked and idle/done after the capability reply.
             hook_kind: AgentHookKind::OscOnly,
             hidden: false,
@@ -665,7 +667,8 @@ pub fn default_agent_presets() -> Vec<AgentPreset> {
             // sessions are resolved from session-state and launched with `--resume=<id>`.
             resume_args: Vec::new(),
             badge: Some("copilot".to_string()),
-            accent_color: Some("#818cf8".to_string()),
+            // Official GitHub Copilot mark is monochrome; follows active Dark/Light theme.
+            accent_color: None,
             hook_kind: AgentHookKind::None,
             hidden: false,
             popularity_rank: 7,
@@ -684,7 +687,8 @@ pub fn default_agent_presets() -> Vec<AgentPreset> {
             // resumes the latest local chat for the cwd when the exact lookup is unavailable.
             resume_args: vec!["--resume".to_string(), "-1".to_string()],
             badge: Some("cursor".to_string()),
-            accent_color: Some("#94a3b8".to_string()),
+            // Official Cursor mark is monochrome; follows active Dark/Light theme.
+            accent_color: None,
             hook_kind: AgentHookKind::None,
             hidden: false,
             popularity_rank: 8,
@@ -702,7 +706,7 @@ pub fn default_agent_presets() -> Vec<AgentPreset> {
             // Exact folder sessions are resolved from JSONL headers (`--resume <id>`).
             resume_args: vec!["--continue".to_string()],
             badge: Some("qwen".to_string()),
-            accent_color: Some("#6d6afc".to_string()),
+            accent_color: Some("#615ced".to_string()),
             hook_kind: AgentHookKind::None,
             hidden: false,
             popularity_rank: 9,
@@ -760,7 +764,8 @@ pub fn default_agent_presets() -> Vec<AgentPreset> {
             // is the remote/fallback path documented to resume the current workspace session.
             resume_args: vec!["--continue".to_string()],
             badge: Some("kilo".to_string()),
-            accent_color: Some("#eab308".to_string()),
+            // Official Kilo Code mark is monochrome; follows active Dark/Light theme.
+            accent_color: None,
             hook_kind: AgentHookKind::None,
             hidden: false,
             popularity_rank: 12,

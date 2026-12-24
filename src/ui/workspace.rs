@@ -6716,6 +6716,15 @@ impl BresoWorkspace {
     }
 
     pub fn open_file_preview(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.open_file_preview_with_mode(path, true, cx);
+    }
+
+    pub fn open_file_preview_with_mode(
+        &mut self,
+        path: &str,
+        initial_pretty: bool,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(target) = self
             .active_session_info()
             .map(|s| s.target)
@@ -6731,7 +6740,7 @@ impl BresoWorkspace {
                     Ok(preview) => {
                         this.modal = ActiveModal::FilePreview {
                             preview,
-                            pretty_mode: true,
+                            pretty_mode: initial_pretty,
                         };
                         cx.notify();
                     }
@@ -6773,7 +6782,7 @@ impl BresoWorkspace {
             Ok(preview) => {
                 self.modal = ActiveModal::FilePreview {
                     preview,
-                    pretty_mode: true,
+                    pretty_mode: initial_pretty,
                 };
                 cx.notify();
             }
