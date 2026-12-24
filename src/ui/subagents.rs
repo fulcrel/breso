@@ -263,6 +263,7 @@ impl BresoWorkspace {
     }
 
     pub(crate) fn cancel_subagent_batch(&mut self, main_task_id: &str, cx: &mut Context<Self>) {
+        let mut to_interrupt_keep: Vec<String> = Vec::new();
         let mut to_detach: Vec<(String, String)> = Vec::new();
         let mut cancel_keys: Vec<String> = Vec::new();
         if let Some(set) = self
@@ -276,7 +277,9 @@ impl BresoWorkspace {
                     if entry.status == SubagentRunStatus::Running {
                         entry.status = SubagentRunStatus::Failed;
                         entry.summary = "Cancelled by user".to_string();
-                        if entry.headless {
+                        if entry.headless && !entry.session_id.is_empty() {
+                            to_interrupt_keep.push(entry.session_id.clone());
+                        } else if entry.headless {
                             cancel_keys.push(Self::subagent_cancel_key(
                                 main_task_id,
                                 &batch_id,
@@ -293,6 +296,13 @@ impl BresoWorkspace {
             for key in cancel_keys {
                 if let Some(flag) = self.subagent_cancel_flags.remove(&key) {
                     flag.store(true, Ordering::Release);
+                }
+            }
+            for sid in to_interrupt_keep {
+                // Terminal-backed headless run: send Ctrl+C straight into the visible terminal
+                // and keep the slot bound so the next run restarts the same nested row.
+                if let Some(sess) = self.sessions.get(&sid) {
+                    let _ = sess.write_input(b"\x03", InputOrigin::Automation);
                 }
             }
             for (cfg_id, sid) in to_detach {
@@ -467,6 +477,7 @@ impl BresoWorkspace {
                     headless: false,
                     output_path: String::new(),
                     log_path: String::new(),
+                    exit_path: String::new(),
                 });
                 continue;
             }
@@ -480,11 +491,15 @@ impl BresoWorkspace {
             let prompt = post_turn::build_subagent_prompt(&cfg, &brief_path);
             let output_path_buf = subagent_dir.join(format!("{batch_id}-{}.md", cfg.id));
             let log_path_buf = subagent_dir.join(format!("{batch_id}-{}.log", cfg.id));
+            let exit_path_buf = subagent_dir.join(format!("{batch_id}-{}.exit", cfg.id));
+            let prompt_path_buf = subagent_dir.join(format!("{batch_id}-{}-prompt.txt", cfg.id));
             let output_path = output_path_buf.to_string_lossy().into_owned();
             let log_path = log_path_buf.to_string_lossy().into_owned();
+            let exit_path = exit_path_buf.to_string_lossy().into_owned();
 
             // Prefer native non-interactive headless execution (codex exec -o / claude -p / agy -p):
-            // exact final response, zero screen scraping, zero hard timeout, killable process group.
+            // on Unix run it directly inside a real reusable nested terminal so the user watches
+            // live output while Breso collects the clean Markdown result + exact exit code.
             if let Some(binary_path) = self.resolve_subagent_binary(&cfg.agent_id) {
                 if let Some(spec) = post_turn::build_headless_spec(
                     &cfg.agent_id,
@@ -495,6 +510,79 @@ impl BresoWorkspace {
                     &prompt,
                     &output_path_buf,
                 ) {
+                    #[cfg(unix)]
+                    {
+                        if post_turn::write_brief_file(
+                            main_task_id,
+                            &format!("{batch_id}-{}-prompt.txt", cfg.id),
+                            &prompt,
+                        )
+                        .is_ok()
+                        {
+                            let term_cmd = post_turn::build_unix_terminal_command(
+                                &spec,
+                                &expected_cwd,
+                                &prompt_path_buf,
+                                &output_path_buf,
+                                &exit_path_buf,
+                            );
+                            let existing_sid = self
+                                .subagent_set(main_task_id)
+                                .and_then(|s| s.bound_sessions.get(&cfg.id))
+                                .filter(|sid| self.sessions.get(sid).is_some())
+                                .cloned();
+                            let title = format!("Subagent · {}", cfg.name);
+                            let launched_sid = if let Some(sid) = existing_sid {
+                                self.restart_subagent_terminal(
+                                    &sid,
+                                    &main_info.project_id,
+                                    &cfg.agent_id,
+                                    &title,
+                                    &expected_cwd,
+                                    &term_cmd,
+                                    &main_info.proxy_mode,
+                                    main_info.local_proxy_port,
+                                    cx,
+                                )
+                            } else {
+                                self.create_task_session_with_cwd(
+                                    &main_info.project_id,
+                                    &cfg.agent_id,
+                                    LaunchMode::Fresh,
+                                    Some(title),
+                                    Some(term_cmd),
+                                    Some(expected_cwd.clone()),
+                                    Vec::new(),
+                                    false,
+                                    window,
+                                    cx,
+                                )
+                            };
+                            if let Some(sid) = launched_sid {
+                                self.ensure_subagent_set_mut(main_task_id)
+                                    .bound_sessions
+                                    .insert(cfg.id.clone(), sid.clone());
+                                entries.push(SubagentRunEntry {
+                                    config_id: cfg.id,
+                                    name: cfg.name,
+                                    agent_id: cfg.agent_id,
+                                    model: cfg.model,
+                                    session_id: sid,
+                                    status: SubagentRunStatus::Running,
+                                    started_at_ms: now_ms,
+                                    summary: String::new(),
+                                    prompted: true,
+                                    started_after_prompt: true,
+                                    headless: true,
+                                    output_path,
+                                    log_path,
+                                    exit_path,
+                                });
+                                continue;
+                            }
+                        }
+                    }
+
                     to_spawn_headless.push((
                         cfg.id.clone(),
                         spec,
@@ -516,6 +604,7 @@ impl BresoWorkspace {
                         headless: true,
                         output_path,
                         log_path,
+                        exit_path: String::new(),
                     });
                     continue;
                 }
@@ -569,6 +658,7 @@ impl BresoWorkspace {
                             headless: false,
                             output_path: String::new(),
                             log_path: String::new(),
+                            exit_path: String::new(),
                         });
                         continue;
                     }
@@ -590,6 +680,7 @@ impl BresoWorkspace {
                 headless: false,
                 output_path: String::new(),
                 log_path: String::new(),
+                exit_path: String::new(),
             });
         }
 
@@ -640,6 +731,64 @@ impl BresoWorkspace {
             );
         }
         cx.notify();
+    }
+
+    #[cfg(unix)]
+    #[allow(clippy::too_many_arguments)]
+    fn restart_subagent_terminal(
+        &self,
+        session_id: &str,
+        project_id: &str,
+        agent_id: &str,
+        title: &str,
+        cwd: &str,
+        initial_command: &str,
+        proxy_mode: &ProxyMode,
+        local_proxy_port: Option<u16>,
+        cx: &Context<Self>,
+    ) -> Option<String> {
+        let agent = self
+            .config
+            .agents
+            .iter()
+            .find(|a| a.id == agent_id)?
+            .clone();
+        let (cols, rows) = self.terminal_view.read(cx).grid_dims();
+        let ca_cert_path = crate::proxy_router::resolve_route_policy(
+            proxy_mode,
+            &self.config,
+            &self.env.system_proxy,
+        )
+        .ok()
+        .and_then(|(_, ca)| ca);
+        let req = crate::session_manager::SpawnSessionRequest {
+            session_id: session_id.to_string(),
+            project_id: project_id.to_string(),
+            cwd: cwd.to_string(),
+            target: crate::models::WorkspaceTarget::Local,
+            worktree_path: None,
+            worktree_branch: None,
+            pinned_cwd: Some(cwd.to_string()),
+            shell: self.effective_shell(),
+            agent,
+            override_args: None,
+            title: title.to_string(),
+            custom_title: true,
+            initial_command: Some(initial_command.to_string()),
+            proxy_mode: proxy_mode.clone(),
+            local_proxy_port,
+            no_proxy_rules: self.config.no_proxy_rules.clone(),
+            ca_cert_path,
+            cols,
+            rows,
+            all_agents: self.config.agents.clone(),
+            hook_endpoint: None,
+            recreate_tmux: false,
+        };
+        self.sessions
+            .spawn_or_restart(req, false)
+            .ok()
+            .map(|s| s.info_snapshot().id)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1141,9 +1290,70 @@ impl BresoWorkspace {
                     if entry.status != SubagentRunStatus::Running {
                         continue;
                     }
-                    // Headless subprocesses have no hard timeout — they complete strictly on process
-                    // exit (or manual Cancel) inside `spawn_headless_subagent`.
                     if entry.headless {
+                        // Terminal-backed headless run: complete strictly on the exact `.exit` marker
+                        // file (or session termination) — NO hard timeout, NO screen scraping.
+                        if !entry.exit_path.is_empty() {
+                            if let Ok(raw_rc) = std::fs::read_to_string(&entry.exit_path) {
+                                let rc = raw_rc.trim().parse::<i32>().unwrap_or(1);
+                                let mut out = if !entry.output_path.is_empty() {
+                                    post_turn::read_headless_output(
+                                        Some(std::path::Path::new(&entry.output_path)),
+                                        b"",
+                                        b"",
+                                        rc == 0,
+                                    )
+                                } else {
+                                    String::new()
+                                };
+                                if out.is_empty() && rc != 0 {
+                                    if let Some(sess) = self.sessions.get(&entry.session_id) {
+                                        out = post_turn::sanitize_bounded_text(
+                                            &sess.tail_plain_text(80),
+                                            post_turn::MAX_SUMMARY_PREVIEW_CHARS,
+                                        );
+                                    }
+                                }
+                                if rc == 0 && !out.is_empty() {
+                                    entry.status = SubagentRunStatus::Done;
+                                    entry.summary = post_turn::sanitize_bounded_text(
+                                        &out,
+                                        post_turn::MAX_SUMMARY_PREVIEW_CHARS,
+                                    );
+                                } else {
+                                    entry.status = SubagentRunStatus::Failed;
+                                    entry.summary = if out.is_empty() {
+                                        format!("Subagent exited with code {rc}")
+                                    } else {
+                                        post_turn::sanitize_bounded_text(
+                                            &format!("Subagent failed (exit code {rc}):\n{out}"),
+                                            post_turn::MAX_SUMMARY_PREVIEW_CHARS,
+                                        )
+                                    };
+                                }
+                                dirty = true;
+                            } else if let Some(sess) = self.sessions.get(&entry.session_id) {
+                                let info = sess.info_snapshot();
+                                if !sess.is_live()
+                                    || matches!(
+                                        info.status,
+                                        SessionStatus::Stopped | SessionStatus::Exited
+                                    )
+                                {
+                                    entry.status = SubagentRunStatus::Failed;
+                                    let tail = post_turn::sanitize_bounded_text(
+                                        &sess.tail_plain_text(80),
+                                        post_turn::MAX_SUMMARY_PREVIEW_CHARS,
+                                    );
+                                    entry.summary = if tail.is_empty() {
+                                        "Session exited before finishing".to_string()
+                                    } else {
+                                        tail
+                                    };
+                                    dirty = true;
+                                }
+                            }
+                        }
                         continue;
                     }
                     if !entry.prompted {
@@ -1403,29 +1613,7 @@ impl BresoWorkspace {
                             .text_color(st_color)
                             .child(st_label),
                     );
-                    if !ent.output_path.is_empty() && ent.status.is_terminal() {
-                        let out_path = ent.output_path.clone();
-                        actions = actions.child(
-                            div()
-                                .px_1p5()
-                                .py(px(1.5))
-                                .rounded(px(4.0))
-                                .border_1()
-                                .border_color(chrome.border)
-                                .cursor_pointer()
-                                .text_size(px(9.5))
-                                .text_color(chrome.text_secondary)
-                                .hover(|s| s.bg(chrome.surface_hover))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _w, cx| {
-                                        this.open_file_preview(&out_path, cx);
-                                        cx.stop_propagation();
-                                    }),
-                                )
-                                .child(lang.t("Preview", "预览")),
-                        );
-                    } else if !ent.session_id.is_empty() {
+                    if !ent.session_id.is_empty() {
                         let open_sid = ent.session_id.clone();
                         actions = actions.child(
                             div()
@@ -1447,6 +1635,29 @@ impl BresoWorkspace {
                                     }),
                                 )
                                 .child(lang.t("Open", "打开")),
+                        );
+                    }
+                    if !ent.output_path.is_empty() && ent.status.is_terminal() {
+                        let out_path = ent.output_path.clone();
+                        actions = actions.child(
+                            div()
+                                .px_1p5()
+                                .py(px(1.5))
+                                .rounded(px(4.0))
+                                .border_1()
+                                .border_color(chrome.border)
+                                .cursor_pointer()
+                                .text_size(px(9.5))
+                                .text_color(chrome.text_secondary)
+                                .hover(|s| s.bg(chrome.surface_hover))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _w, cx| {
+                                        this.open_file_preview(&out_path, cx);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child(lang.t("Preview", "预览")),
                         );
                     }
                     if ent.status == SubagentRunStatus::Running && !ent.headless {
@@ -1991,10 +2202,12 @@ impl BresoWorkspace {
                 })
                 .hover(|st| st.bg(chrome.surface_hover))
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    if let Some(ref md) = preview_md_path {
-                        this.open_file_preview(md, cx);
-                    } else if let Some(ref sid) = open_sid {
+                    // Always open the real live terminal when present so nested rows honestly show
+                    // live output; fall back to Markdown preview only when no live session exists.
+                    if let Some(ref sid) = open_sid {
                         this.select_session(sid, window, cx);
+                    } else if let Some(ref md) = preview_md_path {
+                        this.open_file_preview(md, cx);
                     } else {
                         this.open_subagents_modal(&modal_tid, cx);
                     }

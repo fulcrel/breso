@@ -80,6 +80,8 @@ pub struct SubagentRunEntry {
     pub output_path: String,
     #[serde(default)]
     pub log_path: String,
+    #[serde(default)]
+    pub exit_path: String,
 }
 
 /// Native non-interactive execution spec for a subagent CLI.
@@ -207,6 +209,79 @@ pub fn read_headless_output(
         return format!("(stderr)\n{err}");
     }
     String::new()
+}
+
+pub fn posix_shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Builds a portable POSIX `sh` command that runs a native headless subagent directly inside
+/// a visible Breso terminal PTY while deterministically saving the clean final result to
+/// `result_file` and the exact exit code to `exit_file`.
+pub fn build_unix_terminal_command(
+    spec: &HeadlessExecSpec,
+    cwd: &str,
+    prompt_file: &Path,
+    result_file: &Path,
+    exit_file: &Path,
+) -> String {
+    let q_cwd = posix_shell_quote(cwd);
+    let q_bin = posix_shell_quote(&spec.program);
+    let q_prompt = posix_shell_quote(&prompt_file.to_string_lossy());
+    let q_result = posix_shell_quote(&result_file.to_string_lossy());
+    let q_exit = posix_shell_quote(&exit_file.to_string_lossy());
+    let rc_file = exit_file.with_extension("rc");
+    let q_rc = posix_shell_quote(&rc_file.to_string_lossy());
+
+    let mut path_prefix = String::new();
+    if let Some(parent) = Path::new(&spec.program)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        let q_parent = posix_shell_quote(&parent.to_string_lossy());
+        path_prefix = format!(
+            "case \":$PATH:\" in *\":{raw}:\"*) ;; *) export PATH={q_parent}:\"$PATH\" ;; esac; ",
+            raw = parent.to_string_lossy().replace('"', "\\\""),
+        );
+    }
+
+    let mut rendered_args = Vec::with_capacity(spec.args.len());
+    for arg in &spec.args {
+        if arg.starts_with("-p=") {
+            // Read agy prompt straight from the 0600 file inside double quotes (no glob/word-split/re-eval).
+            rendered_args.push(format!("\"-p=$(cat {q_prompt})\""));
+        } else {
+            rendered_args.push(posix_shell_quote(arg));
+        }
+    }
+    let arg_str = rendered_args.join(" ");
+    let stdin_redir = if spec.stdin_prompt.is_some() {
+        format!(" < {q_prompt}")
+    } else {
+        String::new()
+    };
+
+    let banner = format!(
+        "printf '\\033[2m[Breso Subagent] %s\\033[0m\\n\\n' {}; ",
+        posix_shell_quote(&format!(
+            "{} {}",
+            spec.program,
+            spec.args.first().map(String::as_str).unwrap_or("")
+        ))
+    );
+
+    if spec.result_file.is_some() {
+        // Native `-o <result.md>` CLI (Codex): live progress goes straight to the terminal,
+        // clean final Markdown answer goes directly to `result_file`.
+        format!(
+            "{path_prefix}rm -f {q_rc} {q_exit} {q_result}; cd {q_cwd} || {{ printf '1\\n' > {q_exit}; exit 1; }}; {banner}{q_bin} {arg_str}{stdin_redir}; _breso_rc=$?; printf '%s\\n' \"$_breso_rc\" > {q_exit}; printf '\\n\\033[2m[Breso Subagent finished (exit %s) — %s]\\033[0m\\n' \"$_breso_rc\" {q_result}"
+        )
+    } else {
+        // Stdout CLI (Claude / agy): stream live to terminal AND capture cleanly into `result_file`.
+        format!(
+            "{path_prefix}rm -f {q_rc} {q_exit} {q_result}; cd {q_cwd} || {{ printf '1\\n' > {q_exit}; exit 1; }}; {banner}( {q_bin} {arg_str}{stdin_redir}; printf '%s\\n' \"$?\" > {q_rc} ) 2>&1 | tee {q_result}; if [ -f {q_rc} ]; then _breso_rc=\"$(cat {q_rc})\"; else _breso_rc=1; fi; rm -f {q_rc}; printf '%s\\n' \"$_breso_rc\" > {q_exit}; printf '\\n\\033[2m[Breso Subagent finished (exit %s) — %s]\\033[0m\\n' \"$_breso_rc\" {q_result}"
+        )
+    }
 }
 
 pub fn format_elapsed_short(elapsed_ms: u64) -> String {
@@ -699,6 +774,7 @@ mod tests {
                     headless: true,
                     output_path: String::new(),
                     log_path: String::new(),
+                    exit_path: String::new(),
                 },
                 SubagentRunEntry {
                     config_id: "sa-2".to_string(),
@@ -714,6 +790,7 @@ mod tests {
                     headless: false,
                     output_path: String::new(),
                     log_path: String::new(),
+                    exit_path: String::new(),
                 },
             ],
             feedback_delivered: false,
@@ -812,6 +889,7 @@ mod tests {
                 headless: true,
                 output_path: res.to_string_lossy().into_owned(),
                 log_path: String::new(),
+                exit_path: String::new(),
             }],
             feedback_delivered: false,
             feedback_notice: None,
@@ -823,6 +901,79 @@ mod tests {
         assert_eq!(format_elapsed_short(5_000), "5s");
         assert_eq!(format_elapsed_short(148_000), "2m 28s");
         assert_eq!(format_elapsed_short(3_665_000), "1h 01m");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_terminal_command_streams_live_and_records_exact_exit_code_and_result() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("breso-term-cmd-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let prompt_file = dir.join("prompt.txt");
+        let result_file = dir.join("result.md");
+        let exit_file = dir.join("run.exit");
+        let script = dir.join("fake_cli.sh");
+        fs::write(&prompt_file, "check 'quotes' & $HOME\nline2").unwrap();
+        fs::write(&script, "#!/bin/sh\necho 'LIVE-OUT'\ncat\nexit 0\n").unwrap();
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+
+        let spec = HeadlessExecSpec {
+            program: script.to_string_lossy().into_owned(),
+            args: vec![],
+            stdin_prompt: Some("ignored".to_string()),
+            result_file: None,
+        };
+        let cmd = build_unix_terminal_command(
+            &spec,
+            &dir.to_string_lossy(),
+            &prompt_file,
+            &result_file,
+            &exit_file,
+        );
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", &cmd])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let term_stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(term_stdout.contains("LIVE-OUT"));
+        assert!(term_stdout.contains("Breso Subagent finished (exit 0)"));
+        assert_eq!(fs::read_to_string(&exit_file).unwrap().trim(), "0");
+        let saved = fs::read_to_string(&result_file).unwrap();
+        assert!(saved.contains("LIVE-OUT"));
+        assert!(saved.contains("check 'quotes' & $HOME"));
+
+        // Non-zero exit code through `tee` must still record the real exit code.
+        let fail_script = dir.join("fail_cli.sh");
+        fs::write(&fail_script, "#!/bin/sh\necho 'ERR-OUT' >&2\nexit 7\n").unwrap();
+        let mut p2 = fs::metadata(&fail_script).unwrap().permissions();
+        p2.set_mode(0o755);
+        fs::set_permissions(&fail_script, p2).unwrap();
+        let fail_spec = HeadlessExecSpec {
+            program: fail_script.to_string_lossy().into_owned(),
+            args: vec![],
+            stdin_prompt: None,
+            result_file: None,
+        };
+        let fail_cmd = build_unix_terminal_command(
+            &fail_spec,
+            &dir.to_string_lossy(),
+            &prompt_file,
+            &result_file,
+            &exit_file,
+        );
+        let _ = std::process::Command::new("/bin/sh")
+            .args(["-c", &fail_cmd])
+            .output()
+            .unwrap();
+        assert_eq!(fs::read_to_string(&exit_file).unwrap().trim(), "7");
+        assert!(fs::read_to_string(&result_file)
+            .unwrap()
+            .contains("ERR-OUT"));
+
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -853,6 +1004,7 @@ mod tests {
                 headless: false,
                 output_path: String::new(),
                 log_path: String::new(),
+                exit_path: String::new(),
             }],
             feedback_delivered: false,
             feedback_notice: None,
