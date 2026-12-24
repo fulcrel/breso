@@ -154,6 +154,12 @@ pub struct OutputActivityTracker {
     running_since: Option<Instant>,
     pending_user_submit: bool,
     running_had_user_submit: bool,
+    /// Survives heuristic silence decay during a deterministic (hook/OSC 7501) turn
+    /// so a long pause mid-turn cannot swallow the eventual `TurnFinished` event.
+    turn_user_initiated: bool,
+    /// Set when the user sends Ctrl+C (`\x03`); cleared on next submit or turn completion
+    /// so an aborted turn transitioning `Running -> Idle` does not emit `TurnFinished`.
+    cancelled_by_user: bool,
 }
 
 impl OutputActivityTracker {
@@ -170,15 +176,26 @@ impl OutputActivityTracker {
             running_since: None,
             pending_user_submit: false,
             running_had_user_submit: false,
+            turn_user_initiated: false,
+            cancelled_by_user: false,
         }
     }
 
     pub fn note_input(&mut self, data: &str, now: Instant) {
+        if data == "\x03" {
+            self.pending_user_submit = false;
+            self.running_had_user_submit = false;
+            self.turn_user_initiated = false;
+            self.cancelled_by_user = true;
+            return;
+        }
         if data.contains('\r') || data.contains('\n') {
             self.last_submit_at = Some(now);
             self.last_typing_at = None;
+            self.cancelled_by_user = false;
             if self.running_since.is_some() {
                 self.running_had_user_submit = true;
+                self.turn_user_initiated = true;
             } else {
                 self.pending_user_submit = true;
             }
@@ -269,6 +286,9 @@ impl OutputActivityTracker {
             self.running_had_user_submit = self.pending_user_submit;
             self.pending_user_submit = false;
         }
+        if self.running_had_user_submit || self.pending_user_submit {
+            self.turn_user_initiated = true;
+        }
     }
 
     /// Refreshes `last_substantive_output` for hook-driven sessions when visible PTY output arrives,
@@ -297,14 +317,29 @@ impl OutputActivityTracker {
 
     /// Returns actual active work span (last substantive output minus start time) so brief
     /// transient bursts transition back to Idle instead of falsely firing Attention.
+    #[cfg(test)]
     pub fn clear_running(&mut self) -> Option<Duration> {
         self.clear_running_with_origin().0
+    }
+
+    /// Ends a deterministic lifecycle turn (`Done`, `Idle`, or `Attention`), returning
+    /// `(active_work_span, running_user_initiated, turn_user_initiated, cancelled_by_user)`
+    /// and clearing all turn flags.
+    pub fn clear_deterministic_turn(&mut self) -> (Option<Duration>, bool, bool, bool) {
+        let turn_user_initiated = self.turn_user_initiated;
+        let cancelled = self.cancelled_by_user;
+        self.turn_user_initiated = false;
+        self.cancelled_by_user = false;
+        let (span, running_user_initiated) = self.clear_running_with_origin();
+        (span, running_user_initiated, turn_user_initiated, cancelled)
     }
 
     /// Wall-clock work span for OS foreground-process (`tcgetpgrp`) shell commands that may produce no output.
     #[allow(dead_code)]
     pub fn clear_running_wall(&mut self) -> Option<Duration> {
         self.running_had_user_submit = false;
+        self.turn_user_initiated = false;
+        self.cancelled_by_user = false;
         self.running_since.take().map(|started| started.elapsed())
     }
 
@@ -319,6 +354,8 @@ impl OutputActivityTracker {
         self.running_since = None;
         self.pending_user_submit = false;
         self.running_had_user_submit = false;
+        self.turn_user_initiated = false;
+        self.cancelled_by_user = false;
     }
 }
 
@@ -479,10 +516,22 @@ pub fn extract_osc7501_queries(carry: &mut Vec<u8>, chunk: &[u8]) -> bool {
     found
 }
 
+/// Source protocol of a parsed terminal status sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OscStatusSource {
+    /// Rich lifecycle protocol (`ESC ] 7501 ; state=...`).
+    Osc7501,
+    /// Progress-bar protocol (`ESC ] 9 ; 4 ; <code>`). Lower fidelity; must not override OSC 7501.
+    Osc9_4,
+}
+
 /// Parses standard terminal status protocols from raw PTY output in order:
 /// - OSC 7501 (`ESC ] 7501 ; state=working[:kind=permission...] BEL|ST`)
 /// - OSC 9;4  (`ESC ] 9 ; 4 ; <state>[;<progress>] BEL|ST`)
-pub fn extract_osc_status(carry: &mut Vec<u8>, chunk: &[u8]) -> Vec<DeterministicStatus> {
+pub fn extract_osc_status_events(
+    carry: &mut Vec<u8>,
+    chunk: &[u8],
+) -> Vec<(DeterministicStatus, OscStatusSource)> {
     let mut combined = Vec::with_capacity(carry.len() + chunk.len());
     combined.extend_from_slice(carry);
     combined.extend_from_slice(chunk);
@@ -520,10 +569,10 @@ pub fn extract_osc_status(carry: &mut Vec<u8>, chunk: &[u8]) -> Vec<Deterministi
                     if let Ok(payload) = std::str::from_utf8(&combined[start..text_end]) {
                         if is_7501 {
                             if let Some(st) = parse_osc7501_payload(payload) {
-                                events.push(st);
+                                events.push((st, OscStatusSource::Osc7501));
                             }
                         } else if let Some(st) = parse_osc9_4_payload(payload) {
-                            events.push(st);
+                            events.push((st, OscStatusSource::Osc9_4));
                         }
                     }
                     i = next_i;
@@ -539,6 +588,14 @@ pub fn extract_osc_status(carry: &mut Vec<u8>, chunk: &[u8]) -> Vec<Deterministi
         i += 1;
     }
     events
+}
+
+#[allow(dead_code)]
+pub fn extract_osc_status(carry: &mut Vec<u8>, chunk: &[u8]) -> Vec<DeterministicStatus> {
+    extract_osc_status_events(carry, chunk)
+        .into_iter()
+        .map(|(st, _)| st)
+        .collect()
 }
 
 fn parse_osc7501_payload(payload: &str) -> Option<DeterministicStatus> {
@@ -1040,6 +1097,17 @@ mod tests {
         assert_eq!(
             extract_osc_status(&mut carry, b"7501;state=idle\x07"),
             vec![DeterministicStatus::Idle]
+        );
+        assert_eq!(
+            extract_osc_status_events(
+                &mut carry,
+                b"\x1b]7501;state=idle:app=antigravity\x07\x1b]9;4;4;100\x07\x1b]9;4;0\x07"
+            ),
+            vec![
+                (DeterministicStatus::Idle, OscStatusSource::Osc7501),
+                (DeterministicStatus::Attention, OscStatusSource::Osc9_4),
+                (DeterministicStatus::Done, OscStatusSource::Osc9_4),
+            ]
         );
     }
 

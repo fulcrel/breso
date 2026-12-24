@@ -10,9 +10,9 @@ use crate::models::{
 };
 use crate::platform::{self, ProcessGuard};
 use crate::pty_protocol::{
-    extract_osc7501_queries, extract_osc7_cwd, extract_osc_status, extract_osc_title,
-    sanitize_auto_title, summarize_prompt_to_title, BelOscState, OutputActivityTracker,
-    PromptInputCapture, OSC7501_CAPABILITY_REPLY,
+    extract_osc7501_queries, extract_osc7_cwd, extract_osc_status_events, extract_osc_title,
+    sanitize_auto_title, summarize_prompt_to_title, BelOscState, OscStatusSource,
+    OutputActivityTracker, PromptInputCapture, OSC7501_CAPABILITY_REPLY,
 };
 use crate::pty_shell::{cleanup_stale_runtime_dirs, prepare_shell_launch, ShellLaunchParams};
 use crate::task_store;
@@ -243,6 +243,8 @@ pub struct LiveTerminalSession {
     closed: AtomicBool,
     has_working_hook: AtomicBool,
     has_done_hook: AtomicBool,
+    /// Set once this agent emits a real OSC 7501 status frame in the current run.
+    has_osc7501: AtomicBool,
     primary_agent_id: Mutex<String>,
     primary_agent_name: Mutex<String>,
     known_agents: Mutex<Vec<AgentPreset>>,
@@ -1355,6 +1357,7 @@ impl SessionManager {
             closed: AtomicBool::new(false),
             has_working_hook: AtomicBool::new(false),
             has_done_hook: AtomicBool::new(false),
+            has_osc7501: AtomicBool::new(false),
             primary_agent_id: Mutex::new(task.agent_id.clone()),
             primary_agent_name: Mutex::new(task.agent_name.clone()),
             known_agents: Mutex::new(Vec::new()),
@@ -1574,6 +1577,7 @@ impl SessionManager {
                 existing
                     .has_done_hook
                     .store(has_done_hook, Ordering::Release);
+                existing.has_osc7501.store(false, Ordering::Release);
                 *existing
                     .primary_agent_id
                     .lock()
@@ -1672,6 +1676,7 @@ impl SessionManager {
                     closed: AtomicBool::new(false),
                     has_working_hook: AtomicBool::new(has_working_hook),
                     has_done_hook: AtomicBool::new(has_done_hook),
+                    has_osc7501: AtomicBool::new(false),
                     primary_agent_id: Mutex::new(req.agent.id.clone()),
                     primary_agent_name: Mutex::new(req.agent.name.clone()),
                     known_agents: Mutex::new(req.all_agents),
@@ -1779,11 +1784,14 @@ impl SessionManager {
                             }
 
                             // Layer 1: Native OSC 7501 / OSC 9;4 deterministic status
-                            for sig in extract_osc_status(&mut osc_status_carry, slice) {
-                                apply_deterministic_status(
+                            for (sig, source) in
+                                extract_osc_status_events(&mut osc_status_carry, slice)
+                            {
+                                apply_osc_status_event(
                                     &session_for_reader,
                                     &ui_ver_reader,
                                     sig,
+                                    source,
                                 );
                             }
 
@@ -1858,6 +1866,7 @@ impl SessionManager {
                                     .touch_visible_output(slice, now);
                             }
                             if saw_real_bel
+                                && !session_for_reader.has_osc7501.load(Ordering::Acquire)
                                 && session_for_reader
                                     .activity
                                     .lock()
@@ -2095,15 +2104,46 @@ fn silence_decay_threshold(uses_working_hook: bool, uses_done_hook: bool) -> Dur
     }
 }
 
+fn apply_osc_status_event(
+    sess: &LiveTerminalSession,
+    ui_version: &Arc<AtomicU64>,
+    signal: DeterministicStatus,
+    source: OscStatusSource,
+) {
+    let is_agent = sess.info.lock().unwrap_or_else(|e| e.into_inner()).agent_id != "shell";
+    match source {
+        OscStatusSource::Osc7501 => {
+            if is_agent {
+                sess.has_osc7501.store(true, Ordering::Release);
+                sess.has_working_hook.store(true, Ordering::Release);
+                sess.has_done_hook.store(true, Ordering::Release);
+            }
+        }
+        OscStatusSource::Osc9_4 => {
+            // Once an agent speaks rich OSC 7501 (e.g. Antigravity emits both), ignore lower-fidelity
+            // progress-bar updates (`9;4;4` / `9;4;0`) so they cannot spoof approval or clear a turn.
+            if sess.has_osc7501.load(Ordering::Acquire) {
+                return;
+            }
+        }
+    }
+    apply_deterministic_status(sess, ui_version, signal);
+}
+
 fn apply_deterministic_status(
     sess: &LiveTerminalSession,
     ui_version: &Arc<AtomicU64>,
     signal: DeterministicStatus,
 ) {
     let uses_done_hook = sess.has_done_hook.load(Ordering::Acquire);
-    let (prev_status, is_agent) = {
+    let (prev_status, prev_attention_kind, is_agent) = {
         let info = sess.info.lock().unwrap_or_else(|e| e.into_inner());
-        (info.status.clone(), info.agent_id != "shell")
+        let att_kind = sess
+            .attention_kind
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .to_owned();
+        (info.status.clone(), att_kind, info.agent_id != "shell")
     };
     let (next, kind) = match signal {
         DeterministicStatus::Working => {
@@ -2117,7 +2157,7 @@ fn apply_deterministic_status(
             sess.activity
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .clear_running();
+                .clear_deterministic_turn();
             if is_agent {
                 (SessionStatus::Attention, Some(AttentionKind::Approval))
             } else {
@@ -2125,35 +2165,39 @@ fn apply_deterministic_status(
             }
         }
         DeterministicStatus::Done => {
-            let (_, user_initiated) = sess
+            let (_, user_initiated, turn_user_initiated, cancelled) = sess
                 .activity
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .clear_running_with_origin();
+                .clear_deterministic_turn();
+            let was_user_turn = user_initiated || turn_user_initiated;
+            let turn_was_active = prev_status == SessionStatus::Running
+                || (uses_done_hook
+                    && turn_user_initiated
+                    && prev_attention_kind != Some(AttentionKind::Approval));
             // Prevent stray `OSC 9;4;0` (clear progress bar) emitted at startup, on idle prompts,
             // or in bare shells from falsely promoting a session to `Attention`.
-            if is_agent
-                && prev_status == SessionStatus::Running
-                && (uses_done_hook || user_initiated)
-            {
+            if is_agent && !cancelled && turn_was_active && (uses_done_hook || was_user_turn) {
                 (SessionStatus::Attention, Some(AttentionKind::TurnFinished))
             } else {
                 (SessionStatus::Idle, None)
             }
         }
         DeterministicStatus::Idle => {
-            let (_, user_initiated) = sess
+            let (_, user_initiated, turn_user_initiated, cancelled) = sess
                 .activity
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .clear_running_with_origin();
+                .clear_deterministic_turn();
+            let was_user_turn = user_initiated || turn_user_initiated;
+            let turn_was_active = prev_status == SessionStatus::Running
+                || (uses_done_hook
+                    && turn_user_initiated
+                    && prev_attention_kind != Some(AttentionKind::Approval));
             // Agents such as OpenCode report `state=idle` when a turn returns to the prompt
             // (without a separate `done` report unless the user is away). Treat idle after a
             // user-initiated run as a finished turn, matching OSC 7501 `done`.
-            if is_agent
-                && prev_status == SessionStatus::Running
-                && (uses_done_hook || user_initiated)
-            {
+            if is_agent && !cancelled && turn_was_active && (uses_done_hook || was_user_turn) {
                 (SessionStatus::Attention, Some(AttentionKind::TurnFinished))
             } else {
                 (SessionStatus::Idle, None)
@@ -2489,6 +2533,7 @@ mod tests {
             closed: AtomicBool::new(false),
             has_working_hook: AtomicBool::new(false),
             has_done_hook: AtomicBool::new(false),
+            has_osc7501: AtomicBool::new(false),
             primary_agent_id: Mutex::new("shell".into()),
             primary_agent_name: Mutex::new("Shell".into()),
             known_agents: Mutex::new(Vec::new()),
@@ -2583,6 +2628,7 @@ mod tests {
             closed: AtomicBool::new(false),
             has_working_hook: AtomicBool::new(false),
             has_done_hook: AtomicBool::new(has_done_hook),
+            has_osc7501: AtomicBool::new(false),
             primary_agent_id: Mutex::new(agent_id.into()),
             primary_agent_name: Mutex::new(agent_id.into()),
             known_agents: Mutex::new(Vec::new()),
@@ -2904,8 +2950,96 @@ mod tests {
         );
         // Codex: asymmetric (output enters Running, notify may not fire on cancel/error/redraw)
         assert_eq!(silence_decay_threshold(false, true), Duration::from_secs(6));
-        // Claude: symmetric fail-safe ceiling if Stop hook is missed
         assert_eq!(silence_decay_threshold(true, true), Duration::from_secs(25));
+    }
+
+    #[test]
+    fn osc7501_latches_hooks_ignores_osc9_4_and_survives_silence_decay() {
+        let ui_ver = Arc::new(AtomicU64::new(0));
+        let agent = make_test_session("agy", SessionStatus::Idle, false);
+
+        // Startup OSC 7501 idle latches both hook flags without raising Attention.
+        apply_osc_status_event(
+            &agent,
+            &ui_ver,
+            DeterministicStatus::Idle,
+            OscStatusSource::Osc7501,
+        );
+        assert!(agent.has_osc7501.load(Ordering::Acquire));
+        assert!(agent.has_working_hook.load(Ordering::Acquire));
+        assert!(agent.has_done_hook.load(Ordering::Acquire));
+        assert_eq!(agent.info_snapshot().status, SessionStatus::Idle);
+
+        // User submits a prompt, agy reports OSC 7501 working.
+        agent
+            .activity
+            .lock()
+            .unwrap()
+            .note_input("review repo\r", Instant::now());
+        apply_osc_status_event(
+            &agent,
+            &ui_ver,
+            DeterministicStatus::Working,
+            OscStatusSource::Osc7501,
+        );
+        assert_eq!(agent.info_snapshot().status, SessionStatus::Running);
+
+        // Lower-fidelity OSC 9;4;4 (progress error/pause) and 9;4;0 (clear) are ignored once OSC 7501 is active.
+        apply_osc_status_event(
+            &agent,
+            &ui_ver,
+            DeterministicStatus::Attention,
+            OscStatusSource::Osc9_4,
+        );
+        apply_osc_status_event(
+            &agent,
+            &ui_ver,
+            DeterministicStatus::Done,
+            OscStatusSource::Osc9_4,
+        );
+        assert_eq!(agent.info_snapshot().status, SessionStatus::Running);
+
+        // Simulate a long silent pause triggering silence decay mid-turn (Running -> Attention(Heuristic) or Idle).
+        let _ = agent.activity.lock().unwrap().clear_running_with_origin();
+        agent.transition_status(SessionStatus::Attention, Some(AttentionKind::Heuristic));
+
+        // When OSC 7501 state=done finally arrives, TurnFinished must STILL fire.
+        apply_osc_status_event(
+            &agent,
+            &ui_ver,
+            DeterministicStatus::Done,
+            OscStatusSource::Osc7501,
+        );
+        assert_eq!(agent.info_snapshot().status, SessionStatus::Attention);
+        assert_eq!(
+            agent.digest().attention_kind,
+            Some(AttentionKind::TurnFinished)
+        );
+
+        // Ctrl+C cancels a turn so a following OSC 7501 state=idle stays Idle.
+        agent
+            .activity
+            .lock()
+            .unwrap()
+            .note_input("another\r", Instant::now());
+        apply_osc_status_event(
+            &agent,
+            &ui_ver,
+            DeterministicStatus::Working,
+            OscStatusSource::Osc7501,
+        );
+        agent
+            .activity
+            .lock()
+            .unwrap()
+            .note_input("\x03", Instant::now());
+        apply_osc_status_event(
+            &agent,
+            &ui_ver,
+            DeterministicStatus::Idle,
+            OscStatusSource::Osc7501,
+        );
+        assert_eq!(agent.info_snapshot().status, SessionStatus::Idle);
     }
 
     #[test]
