@@ -5,7 +5,8 @@
 <h1 align="center">Breso</h1>
 
 <p align="center">
-  <strong>原生、零遥测的并行 CLI 编程 Agent 控制台 —— 一面实时活墙，零 Electron。</strong><br/>
+  <strong>保留真实 CLI，掌控多 Agent 舰队。</strong><br/>
+  约 8 MB 纯 Rust 原生 GPU 并行 CLI 编程 Agent 控制室 —— 零 Electron、零远端守护进程、零遥测。<br/>
   并排运行 <code>Claude Code</code>、<code>Codex</code>、<code>Gemini CLI</code>、<code>Antigravity (agy)</code>、<code>OpenCode</code>、<code>Pi</code>、<code>GitHub Copilot CLI</code>、<code>Cursor CLI</code>、<code>Qwen Code</code>、<code>Amp</code>、<code>Cline CLI</code>、<code>Kilo Code</code>、自定义 CLI 与原生 Shell —— 基于 <strong>GPUI</strong> + <strong>alacritty_terminal</strong> 原生渲染。
 </p>
 
@@ -32,21 +33,26 @@
 
 ---
 
-## 为什么选择 Breso？
+## 为什么选择 Breso？（以及为什么坚持真实终端）
 
-当你同时在 5–10 个仓库里跑多个 CLI 编程 Agent 时，普通终端标签页会迅速失控：分不清哪个 Agent 正在执行、哪个卡在审批等待输入、每个标签在哪个 Git 分支或哪台 SSH 机器上，本机代理（Clash / VPN）也经常与子 Shell 环境变量脱节。而基于 Electron / WebView 的重型 Agent IDE 体积大、中文输入法候选框容易错位，甚至强制绑定云账号或遥测上报。
+不套壳聊天、不造重型 IDE、不做另一个 tmux。
 
-**Breso** 是一个单进程、纯 Rust 原生 GPU 渲染的桌面工作区，专为高密度多 Agent 并行工作而设计：
+如果你只开 1 个 Agent 做问答，GUI Chat 确实更直观。Breso 坚持 **真实原生 PTY** 不是情怀，而是务实的工程判断：上游编程 CLI 每周都在发新特性（交互式权限菜单、plan mode、斜杠命令、子代理状态、快捷键），套壳 GUI 永远慢半拍，且总有“只能切回终端才按得到的键”。Breso 直接渲染 **100% 真实的 CLI，零适配滞后**，同时补齐裸终端在 5–10 个并行任务下最痛的短板：状态墙与审批队列、统一 Diff/Markdown 文件弹窗、跨 Harness 无超时后置审查、手机扫码遥控、零服务端 SSH 与单会话代理热切换。
 
-| 核心能力 | Breso | 传统终端（`iTerm2` / `WT` / `tmux`） | Electron / WebView Agent IDE |
-|---|---|---|---|
-| **运行时与空闲开销** | 纯 Rust + GPUI（`Metal` / `DX11` / `Vulkan`），**空闲 0 Hz CPU** | 原生 | Electron / Chromium / WebView |
-| **多仓库 Agent 态势感知** | 内置状态点、Mission Control 全局视图、待审批队列、`变更/链接/文件` 抽屉 | 依赖手工标签或 tmux 脚本 | 内置（资源占用较重） |
-| **远程 SSH 主机** | 零服务端原生 SSH 项目（`~/.ssh/config`、系统钥匙串密码、可选 `tmux`） | 手工开 SSH 标签 | 往往需在远端安装守护进程 |
-| **手机远程操控** | 内置一键扫码 PWA + Tailscale / Cloudflare / 固定端口（`frp`/`ngrok`） | 需自行搭中继工具 | 依赖云账号或不支持 |
-| **会话级代理热切换** | 内置本地 HTTP/CONNECT + SOCKS5 路由（无需重启会话） | 改环境变量后需重启 | 全局切换或无内置路由 |
-| **中文 IME 与 Shell 配置** | 原生系统输入法精准定位、不侵入修改 `.zshrc` | 原生 | 偶发输入法卡顿或改写配置 |
-| **遥测与云账号** | **严格零遥测、免账号** | 零遥测 | 多为默认上报或强绑账号 |
+### 与同类产品的清晰分工
+
+| 对比维度 | **Breso** | **Orca** (`stablyai/orca`) | **T3 Code** | **Herdr** (`herdr.dev`) |
+|---|---|---|---|---|
+| **核心范式** | 纯 Rust 原生 GPU 壳 + 真实 PTY + 轻量工作台 | Electron/WebView ADE（`xterm.js` + 对话 + 内置浏览器） | GUI 统一控制面（离开终端的对话/线程/PR） | Rust 终端复用器（AI 版 tmux） |
+| **体积 / 渲染 / IME** | **约 8 MB**、Metal/DX11/Vulkan、**空闲 0 Hz**、**原生中文 IME** | 桌面运行时偏重 | 偏桌面/Web 控制面 | 轻量 Rust 复用器 |
+| **远程 SSH** | **零服务端**（直接用 `~/.ssh/config` + 钥匙串 + 可选 `tmux`） | 远端运行时（`orca serve`） | 依赖配套控制面架构 | 需在远端部署 Herdr server |
+| **手机远程** | **内置扫码 PWA**（`localhost.run` / `cloudflared` / Tailscale / 自定义端口） | 伴侣 App + 远端服务 | 伴侣 App | 手机 SSH / 伴侣应用 |
+| **Git Worktree** | **默认直跑项目目录**，按需开 Worktree | 主打每任务自动 Worktree 隔离 | 主打并行 Worktree 分支 | 手动 / 脚本 |
+| **跨 Harness 协作** | **原生 headless 后置审查**（`codex exec -o` / `claude -p` / `agy -p`，**零硬超时**）+ Workflow/Swarm | ADE 内并行任务 | 线程内切模型 / 委派 | CLI / Socket API 自行编排 |
+| **会话级代理热切换** | **内置本地 HTTP/CONNECT + SOCKS5 路由（免重启）** | 无内置 | 无内置 | 无内置 |
+| **遥测与账号** | **严格零遥测、免云账号** | 视远端/同步功能而定 | 视配套服务而定 | 本地为主 |
+
+**按需选型**：想彻底离开终端用统一 GUI 聊天流？选 **T3 Code**。想要大而全的 Electron ADE（默认 Worktree 隔离、内置浏览器）？选 **Orca**。核心需求是远端常驻守护进程与 tmux 式分屏/Socket 编排？选 **Herdr**。想要 **8 MB 纯 Rust 原生 GPU 控制台**，保留 12+ CLI 的真实原生体验，同时拥有原生中文输入、零远端 daemon、单会话热切代理、统一 Diff/Markdown 预览和无超时跨 Harness 审查？**这就是 Breso。**
 
 ---
 
@@ -105,7 +111,7 @@ bash scripts/bundle_macos.sh
 - **纯 Rust 零 WebView（`GPUI` + `alacritty_terminal`）**：PTY 字节流直达 `alacritty_terminal`，通过 **Metal**（macOS）、**DirectX 11**（Windows）或 **Vulkan**（Linux）渲染；终端无输出或窗口失焦时保持 0 Hz，Mission Control 不做持续动画，仅在状态或输出变化时刷新（1 Hz 更新时间标签）。
 - **Mission Control 实时活墙 & 待处理队列**：默认 **按项目分组的固定网格**，项目顺序固定、项目内按创建顺序排列，状态变化只原地更新卡片、不会移动卡片；按 `s` 或顶部标签页可切到可选的 **状态泳道**（待你处理 / 运行中 / 就绪 / 待唤醒）。筛选「待处理」或进入等待队列时切换为优先级单列视图（审批优先于完成提醒、等待最久优先）。顶部四个紧凑统计块汇总全局状态，**待你处理** 与 **运行中** 可一键筛选。Agent 标识走终端原生、克制的极客路线：每个 Agent 是一个 **Agent 徽记**（细线方框内的单色官方品牌标识，按 Agent 强调色着色；未知/自定义 Agent 回退几何图腾）+ 2px 低饱和品牌色侧条 + 等宽字体名称，不做吉祥物、不做闪烁光环、不用整块彩色泳道。状态由静态等宽状态标记（小方点 + 文案）和细线边框表达，仅 **待你处理** 保留琥珀色强调。卡片标题与预览区固定高度，宽度随舞台自适应（侧栏 / 右侧抽屉展开时仍保持多列），终端预览用 `▸` 标出最新一行，并显示运行时文案（`处理中` / `等待` / `就绪`）与输出时间。Mission Control 无持续动画，只有聚焦终端在产生输出时按需刷新。Attention 显式语义（查看不清除，回复终端输入、按 `d` / ✓ 已处理标记，或执行 `Breso ack`）；支持键盘焦点与 **Peek** 浮层（`↑↓` 或 `j/k`、`Space`、`Enter`），多选后 **广播**（`x` 或 Shift+点击多选，`b` 向所有选中在线 Agent 发送同一行指令），并按 `⌘⇧A` 直达下一个待处理任务。
 - **轻量 Team 任务（Workflow + Swarm），融入现有任务体系**：在统一的 **新建任务** 窗口中直接选择 **Agent / Workflow / Swarm** 模板（Team 目前仅支持本地项目，显式携带项目，不会自动猜项目；Workflow / Swarm 创建后自动启动）。Team 是一个复合任务，在侧栏、Mission Control、Waiting Inbox 中以聚合状态/Attention 出现，成员嵌套展示。**Workflow** 固定执行 `Plan → Run → Review`，默认使用 **Auto** 自动匹配，也可切到 Manual 为每阶段手动选择 Harness 与可选模型（模型留空即使用 CLI 当前默认模型）；立即启动、仅在确认完成后推进、遇到 CLI 审批请求暂停，启发式判定结束时要求用户确认。**Swarm** 启动可编辑的默认 Coordinator，由它通过 `Breso new --team <id> --role ... --handle ...` 在隔离 Worktree 中分配具名 `@handle` Worker 与 Verifier，并在共享 Board 发布进度（`Breso team post`）。Team 配置默认使用 **Auto** 自动路由：按内置启发式能力档案（规划、编码、测试、评审、调研、文档、协调、速度）对已安装 Harness 进行确定性打分，覆盖每个 Workflow 阶段、Swarm Coordinator 以及固定角色目录（Planner / Implementer / Tester / Reviewer / Verifier / Researcher / Docs）中的每个角色；在置信度足够时，Verifier 优先选择与 Implementer 不同的 Harness。内置档案不写死具体模型 ID，模型留空由各 CLI 使用自己的当前/默认模型，避免猜出当前 CLI 或账号并不支持的模型；需要通过自动路由选择具体模型时，可在 `config.json` 的 `auto_route_profiles` 中添加或替换你实际拥有的 `(agent_id, model)` 档案。Swarm 配置新增 **仅配置 Coordinator** 模式：你只选择 Coordinator 的 Harness/模型，Breso 继续按能力档案确定性路由全部成员角色，并把结果写入本次运行快照。Workflow 与 Swarm 都可以通过 **保存为默认 / 重置默认回 Auto** 在 `config.json` 中保存一份可复用默认配置；默认配置只在新建任务时校验并应用，不影响运行中或恢复中的任务，已保存的 Harness 不可用时会阻止启动并提示重选或切回 Auto。自动路由不调用模型 API、不随机挑选：遇到同分、低置信度或没有能力档案时会停止启动并提示，让你切到 **Manual** 手动选择 Coordinator、各角色或各阶段。自动或手动得到的映射都会随任务持久化，并在创建成员时强制校验；Coordinator 只负责拆解目标并从该目录中为成员选择角色，Breso 严格按已确定的 Harness + 模型启动成员并忽略 Coordinator 传入的 `--agent` / `--model` 覆盖；Coordinator 或 Worker 需要授权执行命令时，Team 会显示“needs approval to run a command”警告，并同步成员标记、Toast 与系统通知（兼容无 Hook CLI 的提示识别）。Coordinator 未创建任何成员就结束时会标记为待处理，而不是已完成。打开 Team 任务可查看 Workflow 步骤条、当前阶段面板与交接卡片，或铺满高度的 Swarm Board + 成员面板（每个成员可单独 **Open →**）。不同 Harness 之间通过工作区/Git 变更和 Breso 数据目录中的结构化 Brief/Handoff 文件传递上下文，不直接复制终端滚动内容。Workflow（蓝色 **WF** 标签、流程节点图标、阶段/交接预览）与 Swarm（琥珀色 **SW** 标签、中心辐射图标、成员/Board 预览）在 Mission Control 卡片、Waiting Inbox 卡片和侧栏 Needs You 行中都有明确区分；预览行被截断时也会保留待处理提示；从 Needs You / Mission Control 打开等待中的任务会将其标记为已处理并清除 Needs You 提示（后续出现新的待处理事件会再次提示）。后续消息（`Breso send`、Board 消息）会按会话串行发送，先粘贴正文、等待 TUI 处理粘贴事件，再单独发送并重试 Enter，直到目标会话真正进入运行中（或产生新的待处理状态），避免 Worker/Coordinator 停在空闲输入框里没有被唤醒；若输入区当前由审批提示或交互弹窗（问题/选择/启动确认）占用，会自动停止输入并给出明确提示，避免误按 Enter 批准命令或回答弹窗；Team 详情会标出“空闲 · 提示未提交”，Workflow 完成后提供“打开最终交接结果”按钮，Swarm Board 的 `RESULT` 结果帖会高亮显示。Swarm 结束后会生成持久化 `summary.md` 汇总（成员、分支、决策与 Board 结果），可通过 **汇总 / 打开汇总** 查看，并提供逐个分支的明确 **合并** 操作，合并状态会持久化；因应用重启中断的 Team 会自动从已保存的阶段、交接文件、待回答问题与 Board 状态恢复一次（手动重试仍可作为兜底）。阻塞式决策门（`Breso team ask --team <id> --author <who> --question <text> --choices "<A>|<B>"`）会暂停 Team 并在 Needs You 与 Team 详情中展示，用户选择答案后自动唤醒目标会话继续执行；自动化脚本或远程 Shell 可通过 `Breso team answer --team <id> --answer <choice> [--question-id <id>]` 提交答案。逐个分支合并遇到冲突时会安全中止（`git merge --abort`），保持主工作区干净，并在错误信息中列出冲突文件。
-- **跨 Harness 后置 Subagents**：在任意本地非 Team、非 `shell` 的 Agent 任务上可绑定最多 8 个可复用的跨 Harness 子 Agent（任务右键菜单首位 `后置 Subagents…` 或顶栏 `子 Agent` 按钮）。主 Agent 回合确认结束后（确定性 hook，如 `Claude Code`、`Codex` 等），Breso 会生成已脱敏的 `brief.md`，并行触发所有已启用的子 Agent，汇总结果（含 180s 超时）后一次性回传给主 Agent，并带有硬防循环限制（每轮用户输入最多自动触发一次）。侧栏默认折叠为单行胶囊（`▸ N` / `▸ R/N` / `▸ N!`），避免项目多时界面膨胀。
+- **跨 Harness 后置 Subagents**：在任意本地非 Team、非 `shell` 的 Agent 任务上可绑定最多 8 个可复用的跨 Harness 子 Agent（任务右键菜单首位 `后置 Subagents…` 或顶栏 `子 Agent` 按钮）。主 Agent 回合确认结束后（`Claude Code`、`Codex`、`Antigravity (agy)`、`OpenCode`、`Pi`），Breso 会生成已脱敏的 `brief.md`，对支持的 CLI 直接走**原生只读 headless 模式**（`codex exec -o`、`claude -p --permission-mode plan`、`agy --print-timeout 0 -p`），**取消硬超时**并支持真实进程组取消，保留完整 Markdown 评审报告（可在统一文件/Diff 弹窗中一键预览），最后一次性回传给主 Agent，并带有硬防循环限制（每轮用户输入最多自动触发一次）。侧栏默认折叠为单行胶囊（`▸ N` / `▸ R/N` / `▸ N!` / `手动`），避免项目多时界面膨胀。
 - **严格的按目录恢复历史会话**：精准按当前工作目录匹配 `Claude Code`、`Codex`、`Gemini CLI`、`Antigravity (agy)`、`OpenCode`、`Pi`、`GitHub Copilot CLI`、`Cursor CLI`、`Qwen Code`、`Cline CLI`、`Kilo Code` 的历史会话；本地查询不可用时 `Kilo Code` 回退到工作区范围的 `--continue`——彻底杜绝跨仓库串目录。
 - **极客终端细节**：原生中文 IME 候选框跟随、macOS 自动同步 **Match iTerm2** 配色与字体、深色 / 浅色界面模式 + 8 套终端主题、回滚搜索（`⌘F`）、`⌘+点击` / `Ctrl+点击` 直开终端链接与含空格/中文的本地文件路径、`Shift+Enter` 软换行，以及 **English / 简体中文** 实时界面切换。
 

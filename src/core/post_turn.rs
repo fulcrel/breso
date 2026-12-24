@@ -554,9 +554,13 @@ fn save_sets_to(path: &Path, sets: &[TaskSubagentSet]) -> Result<(), String> {
     Ok(())
 }
 
-/// Normalize loaded batches after an app restart so stale `Running` entries settle cleanly.
+/// Normalize loaded sets after an app restart:
+/// - Reset `last_auto_checked_input_seq` because `LiveTerminalSession::user_input_seq` starts at 0
+///   on every launch; keeping a persisted seq silently swallows the first turn(s) after restart.
+/// - Settle any stale `Running` entries cleanly.
 pub fn normalize_loaded_sets(sets: &mut [TaskSubagentSet]) {
     for set in sets {
+        set.last_auto_checked_input_seq = None;
         if let Some(batch) = set.last_batch.as_mut() {
             for entry in &mut batch.entries {
                 if entry.status == SubagentRunStatus::Running {
@@ -827,6 +831,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("breso-postturn-{}", uuid::Uuid::new_v4()));
         let path = dir.join("subagents.json");
         let mut set = sample_set();
+        set.last_auto_checked_input_seq = Some(5);
         set.last_batch = Some(SubagentBatch {
             batch_id: "b1".to_string(),
             user_input_seq: 1,
@@ -856,6 +861,8 @@ mod tests {
         let mut loaded = load_sets_from(&path).unwrap();
         assert_eq!(loaded.len(), 1);
         normalize_loaded_sets(&mut loaded);
+        // In-memory `user_input_seq` resets to 0 on launch, so persisted seq must clear too.
+        assert_eq!(loaded[0].last_auto_checked_input_seq, None);
         assert_eq!(
             loaded[0].last_batch.as_ref().unwrap().entries[0].status,
             SubagentRunStatus::Failed
