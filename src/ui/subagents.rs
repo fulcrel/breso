@@ -2274,3 +2274,182 @@ fn run_headless_subagent_blocking(
         (SubagentRunStatus::Failed, msg)
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
+
+    fn write_exec_script(dir: &std::path::Path, name: &str, body: &str) -> String {
+        let p = dir.join(name);
+        fs::write(&p, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
+        let mut perms = fs::metadata(&p).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&p, perms).unwrap();
+        p.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn headless_runner_prefers_result_file_redacts_secrets_and_preserves_full_markdown() {
+        let dir = std::env::temp_dir().join(format!("breso-sa-e2e-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let result_path = dir.join("result.md");
+        let log_path = dir.join("run.log");
+        let script = write_exec_script(
+            &dir,
+            "fake_codex.sh",
+            r#"
+out="$1"
+prompt="$(cat)"
+{
+  echo "HEAD-CHECK"
+  echo "prompt=$prompt"
+  echo "API_KEY=sk-ant-api03-AbCdEf1234567890"
+  echo '```rust'
+  echo 'fn ok() {}'
+  echo '```'
+  printf '%*s\n' 3600 '' | tr ' ' 'a'
+  echo "TAIL-CHECK"
+} > "$out"
+echo "noisy stdout banner"
+"#,
+        );
+        let spec = post_turn::HeadlessExecSpec {
+            program: script,
+            args: vec![result_path.to_string_lossy().into_owned()],
+            stdin_prompt: Some("review please".to_string()),
+            result_file: Some(result_path.clone()),
+        };
+        let (st, summary) = run_headless_subagent_blocking(
+            spec,
+            &dir.to_string_lossy(),
+            &result_path.to_string_lossy(),
+            &log_path.to_string_lossy(),
+            ProxyMode::InheritShell,
+            None,
+            &[],
+            None,
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(st, SubagentRunStatus::Done);
+        assert!(summary.contains("HEAD-CHECK"));
+        assert!(summary.contains("prompt=review please"));
+        assert!(summary.contains("TAIL-CHECK"));
+        assert!(summary.contains("[redacted line]"));
+        assert!(!summary.contains("sk-ant-api03"));
+        assert!(!summary.contains("noisy stdout banner"));
+        assert!(summary.len() > 3_600);
+        assert!(fs::read_to_string(&log_path)
+            .unwrap()
+            .contains("noisy stdout banner"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn headless_runner_captures_stdout_reports_failures_and_handles_cancel() {
+        let dir = std::env::temp_dir().join(format!("breso-sa-ctrl-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let out_path = dir.join("out.md");
+        let log_path = dir.join("out.log");
+
+        // 1) Stdout fallback (claude/agy shape)
+        let ok_script = write_exec_script(&dir, "ok.sh", "cat >/dev/null; echo 'ALL GOOD'");
+        let (st, msg) = run_headless_subagent_blocking(
+            post_turn::HeadlessExecSpec {
+                program: ok_script,
+                args: vec![],
+                stdin_prompt: Some("hi".to_string()),
+                result_file: None,
+            },
+            &dir.to_string_lossy(),
+            &out_path.to_string_lossy(),
+            &log_path.to_string_lossy(),
+            ProxyMode::InheritShell,
+            None,
+            &[],
+            None,
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(st, SubagentRunStatus::Done);
+        assert_eq!(msg, "ALL GOOD");
+        assert_eq!(fs::read_to_string(&out_path).unwrap(), "ALL GOOD");
+
+        // 2) Exit 0 with empty output must be Failed, never silent Done
+        let empty_script = write_exec_script(&dir, "empty.sh", "true");
+        let (st_empty, _) = run_headless_subagent_blocking(
+            post_turn::HeadlessExecSpec {
+                program: empty_script,
+                args: vec![],
+                stdin_prompt: None,
+                result_file: None,
+            },
+            &dir.to_string_lossy(),
+            &out_path.to_string_lossy(),
+            &log_path.to_string_lossy(),
+            ProxyMode::InheritShell,
+            None,
+            &[],
+            None,
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(st_empty, SubagentRunStatus::Failed);
+
+        // 3) Non-zero exit captures stderr
+        let err_script = write_exec_script(&dir, "fail.sh", "echo 'boom detail' >&2; exit 42");
+        let (st_err, msg_err) = run_headless_subagent_blocking(
+            post_turn::HeadlessExecSpec {
+                program: err_script,
+                args: vec![],
+                stdin_prompt: None,
+                result_file: None,
+            },
+            &dir.to_string_lossy(),
+            &out_path.to_string_lossy(),
+            &log_path.to_string_lossy(),
+            ProxyMode::InheritShell,
+            None,
+            &[],
+            None,
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(st_err, SubagentRunStatus::Failed);
+        assert!(msg_err.contains("exit code 42"));
+        assert!(msg_err.contains("boom detail"));
+
+        // 4) Real Cancel terminates a long-running subprocess promptly
+        let slow_script = write_exec_script(&dir, "slow.sh", "sleep 60");
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let flag_bg = Arc::clone(&cancel_flag);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            flag_bg.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let (st_cancel, msg_cancel) = run_headless_subagent_blocking(
+            post_turn::HeadlessExecSpec {
+                program: slow_script,
+                args: vec![],
+                stdin_prompt: None,
+                result_file: None,
+            },
+            &dir.to_string_lossy(),
+            &out_path.to_string_lossy(),
+            &log_path.to_string_lossy(),
+            ProxyMode::InheritShell,
+            None,
+            &[],
+            None,
+            cancel_flag,
+        );
+        assert_eq!(st_cancel, SubagentRunStatus::Failed);
+        assert_eq!(msg_cancel, "Cancelled by user");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "cancel took too long: {:?}",
+            started.elapsed()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

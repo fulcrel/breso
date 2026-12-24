@@ -3040,6 +3040,80 @@ mod tests {
             OscStatusSource::Osc7501,
         );
         assert_eq!(agent.info_snapshot().status, SessionStatus::Idle);
+
+        // Next user turn after Ctrl+C clears cancellation and emits TurnFinished normally.
+        agent
+            .activity
+            .lock()
+            .unwrap()
+            .note_input("follow-up\r", Instant::now());
+        apply_osc_status_event(
+            &agent,
+            &ui_ver,
+            DeterministicStatus::Working,
+            OscStatusSource::Osc7501,
+        );
+        apply_osc_status_event(
+            &agent,
+            &ui_ver,
+            DeterministicStatus::Done,
+            OscStatusSource::Osc7501,
+        );
+        assert_eq!(agent.info_snapshot().status, SessionStatus::Attention);
+        assert_eq!(
+            agent.digest().attention_kind,
+            Some(AttentionKind::TurnFinished)
+        );
+    }
+
+    #[test]
+    fn replays_real_agy_startup_wire_bytes_and_ignores_osc7501_on_shell() {
+        let ui_ver = Arc::new(AtomicU64::new(0));
+        let mut q_carry = Vec::new();
+        let mut s_carry = Vec::new();
+        // Exact startup byte sequence captured from local agy v0.1xx PTY handshake.
+        let wire = b"\x1b]7501;?\x07\x1b]7501;state=blocked:kind=auth:app=antigravity:msg=U2lnbiBpbiByZXF1aXJlZA==\x07\x1b]7501;state=idle:app=antigravity\x07\x1b]9;4;4;100\x07\x1b]9;4;0\x07";
+        assert!(extract_osc7501_queries(&mut q_carry, wire));
+        let events = extract_osc_status_events(&mut s_carry, wire);
+        assert_eq!(
+            events,
+            vec![
+                (DeterministicStatus::Attention, OscStatusSource::Osc7501),
+                (DeterministicStatus::Idle, OscStatusSource::Osc7501),
+                (DeterministicStatus::Attention, OscStatusSource::Osc9_4),
+                (DeterministicStatus::Done, OscStatusSource::Osc9_4),
+            ]
+        );
+
+        let agy = make_test_session("agy", SessionStatus::Idle, false);
+        for (sig, src) in &events {
+            apply_osc_status_event(&agy, &ui_ver, *sig, *src);
+        }
+        assert!(agy.has_osc7501.load(Ordering::Acquire));
+        assert_eq!(agy.info_snapshot().status, SessionStatus::Idle);
+
+        // Bare shell must never latch OSC 7501 or raise Attention.
+        let shell = make_test_session("shell", SessionStatus::Idle, false);
+        for (sig, src) in &events {
+            apply_osc_status_event(&shell, &ui_ver, *sig, *src);
+        }
+        assert!(!shell.has_osc7501.load(Ordering::Acquire));
+        assert_eq!(shell.info_snapshot().status, SessionStatus::Idle);
+
+        // Automation feedback prompt must never bump user_input_seq (anti-loop contract).
+        let (tx, _rx) = mpsc::sync_channel::<Vec<u8>>(4);
+        *agy.pty_tx.lock().unwrap() = Some(tx);
+        let seq_before = agy.user_input_seq();
+        assert_eq!(
+            agy.write_input(b"Post-turn subagents finished\r", InputOrigin::Automation),
+            Ok(())
+        );
+        assert_eq!(agy.user_input_seq(), seq_before);
+        assert_eq!(
+            agy.write_input(b"real user prompt\r", InputOrigin::User),
+            Ok(())
+        );
+        assert_eq!(agy.user_input_seq(), seq_before + 1);
     }
 
     #[test]

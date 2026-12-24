@@ -721,7 +721,8 @@ pub(crate) fn resolve_codex_exact_session_in(sessions_root: &Path, cwd: &str) ->
 fn read_codex_session_meta_header(path: &Path) -> Option<(String, String)> {
     use std::io::BufRead;
     let file = File::open(path).ok()?;
-    let mut reader = std::io::BufReader::new(file.take(16 * 1024));
+    // Codex v0.180+ `session_meta` lines regularly exceed 29 KB due to `base_instructions`.
+    let mut reader = std::io::BufReader::new(file.take(256 * 1024));
     let mut line = String::new();
     reader.read_line(&mut line).ok()?;
     let val: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
@@ -729,6 +730,12 @@ fn read_codex_session_meta_header(path: &Path) -> Option<(String, String)> {
         return None;
     }
     let payload = val.get("payload")?;
+    // Skip internal subagent rollouts (e.g. `{"subagent": {"other": "guardian"}}`) and headless `exec` runs.
+    if let Some(source) = payload.get("source") {
+        if source.is_object() || source.as_str() == Some("exec") {
+            return None;
+        }
+    }
     let id = payload.get("id")?.as_str()?.trim();
     let cwd = payload.get("cwd")?.as_str()?.trim();
     if id.is_empty() || cwd.is_empty() {
@@ -2741,7 +2748,35 @@ mod tests {
         .unwrap();
         fs::write(
             day_new.join("rollout-2026-12-16T11-00-00-new.jsonl"),
-            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"sid-new\",\"cwd\":\"/Users/alice/app\"}}\n",
+            format!(
+                "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"sid-new\",\"cwd\":\"/Users/alice/app\",\"source\":\"cli\",\"base_instructions\":\"{}\"}}}}\n",
+                "x".repeat(32_000)
+            ),
+        )
+        .unwrap();
+        // Newer internal subagent and headless exec rollouts must be skipped.
+        fs::write(
+            day_new.join("rollout-2026-12-16T11-30-00-sub.jsonl"),
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"sid-sub\",\"cwd\":\"/Users/alice/app\",\"source\":{\"subagent\":{\"other\":\"guardian\"}}}}\n",
+        )
+        .unwrap();
+        fs::write(
+            day_new.join("rollout-2026-12-16T11-45-00-exec.jsonl"),
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"sid-exec\",\"cwd\":\"/Users/alice/app\",\"source\":\"exec\"}}\n",
+        )
+        .unwrap();
+        // Corrupted/truncated newer file must be skipped cleanly instead of hiding sid-new.
+        fs::write(
+            day_new.join("rollout-2026-12-16T11-50-00-corrupt.jsonl"),
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"sid-broken\"",
+        )
+        .unwrap();
+        // Real vscode sessions are accepted alongside cli sessions.
+        let day_vs = root.join("2026").join("12").join("17");
+        fs::create_dir_all(&day_vs).unwrap();
+        fs::write(
+            day_vs.join("rollout-2026-12-17T09-00-00-vs.jsonl"),
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"sid-vs\",\"cwd\":\"/Users/alice/vscode-proj\",\"source\":\"vscode\"}}\n",
         )
         .unwrap();
         fs::write(
@@ -2761,6 +2796,10 @@ mod tests {
         assert_eq!(
             resolve_codex_exact_session_in(&root, "/Users/alice/app/sub"),
             None
+        );
+        assert_eq!(
+            resolve_codex_exact_session_in(&root, "/Users/alice/vscode-proj").as_deref(),
+            Some("sid-vs")
         );
 
         let oc_rows = "ses_1\t/\nses_2\t/Users/alice/app\nses_3\t/Users/alice\n";
