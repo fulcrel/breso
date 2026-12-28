@@ -4086,30 +4086,88 @@ impl BresoWorkspace {
             )
     }
 
-    fn render_model_presets(
+    /// Combines locally discovered models (from CLI caches/configs & permanent official aliases)
+    /// with any models the user has already configured in Breso for `agent_id`.
+    pub(crate) fn available_models_for_agent(&self, agent_id: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut push_clean = |m: &str| {
+            let trimmed = m.trim();
+            if !trimmed.is_empty() && !out.iter().any(|x| x == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        };
+        for opt in crate::team::model_options(agent_id) {
+            push_clean(opt);
+        }
+        if let Some(list) = self.env.discovered_models.get(agent_id) {
+            for m in list {
+                push_clean(m);
+            }
+        }
+        for prof in &self.config.auto_route_profiles {
+            if prof.agent_id == agent_id {
+                push_clean(&prof.model);
+            }
+        }
+        for stage in &self.config.workflow_defaults.stages {
+            if stage.agent_id == agent_id {
+                push_clean(&stage.model);
+            }
+        }
+        if self.config.swarm_defaults.coordinator_agent == agent_id {
+            push_clean(&self.config.swarm_defaults.coordinator_model);
+        }
+        for rc in &self.config.swarm_defaults.role_configs {
+            if rc.agent_id == agent_id {
+                push_clean(&rc.model);
+            }
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_model_dropdown_popover(
         &self,
+        scroll_id: &'static str,
         agent_id: &str,
-        chrome: ThemeChrome,
-        mono: &str,
+        current_model: &str,
+        open_upward: bool,
+        custom_input: Option<gpui::Entity<crate::ui::text_input::TextInput>>,
         on_pick: impl Fn(&mut Self, &str, &mut Window, &mut Context<Self>) + Clone + 'static,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let chrome = self.chrome();
         let lang = self.config.language;
-        let options = team::model_options(agent_id);
-        let mut chips = div().flex().flex_wrap().gap_1().w_full().pt_1();
+        let mono = self.font_family.clone();
+        let options = self.available_models_for_agent(agent_id);
+        let current_trimmed = current_model.trim();
+        let is_default = current_trimmed.is_empty();
+
+        let mut list = div()
+            .id(scroll_id)
+            .max_h(px(200.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(1.0));
+
         let pick_default = on_pick.clone();
-        chips = chips.child(
+        list = list.child(
             div()
+                .h(px(26.0))
                 .px_2()
-                .py_1()
                 .rounded(px(5.0))
-                .bg(chrome.surface)
-                .border_1()
-                .border_color(chrome.border)
+                .bg(if is_default {
+                    chrome.accent_soft
+                } else {
+                    gpui::rgba(0x00000000)
+                })
                 .cursor_pointer()
-                .text_size(px(10.0))
-                .text_color(chrome.text_secondary)
                 .hover(|s| s.bg(chrome.surface_hover))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, window, cx| {
@@ -4117,39 +4175,153 @@ impl BresoWorkspace {
                         cx.stop_propagation();
                     }),
                 )
-                .child(lang_text(
-                    lang,
-                    "Default (CLI current model)",
-                    "默认（CLI 当前模型）",
-                )),
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(if is_default {
+                            chrome.accent
+                        } else {
+                            chrome.text_primary
+                        })
+                        .truncate()
+                        .child(lang_text(
+                            lang,
+                            "Default (CLI current model)",
+                            "默认（CLI 当前模型）",
+                        )),
+                )
+                .when(is_default, |d| {
+                    d.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(chrome.accent)
+                            .child("✓"),
+                    )
+                }),
         );
+
         for opt in options {
-            let opt = *opt;
+            let selected = opt == current_trimmed;
+            let opt_pick = opt.clone();
             let pick_opt = on_pick.clone();
-            chips = chips.child(
+            list = list.child(
                 div()
+                    .h(px(26.0))
                     .px_2()
-                    .py_1()
                     .rounded(px(5.0))
-                    .bg(chrome.surface_raised)
-                    .border_1()
-                    .border_color(chrome.border)
+                    .bg(if selected {
+                        chrome.accent_soft
+                    } else {
+                        gpui::rgba(0x00000000)
+                    })
                     .cursor_pointer()
-                    .font_family(mono.to_string())
-                    .text_size(px(9.5))
-                    .text_color(chrome.text_primary)
                     .hover(|s| s.bg(chrome.surface_hover))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
-                            pick_opt(this, opt, window, cx);
+                            pick_opt(this, &opt_pick, window, cx);
                             cx.stop_propagation();
                         }),
                     )
-                    .child(opt),
+                    .child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_size(px(10.5))
+                            .text_color(if selected {
+                                chrome.accent
+                            } else {
+                                chrome.text_primary
+                            })
+                            .truncate()
+                            .child(opt),
+                    )
+                    .when(selected, |d| {
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(chrome.accent)
+                                .child("✓"),
+                        )
+                    }),
             );
         }
-        chips.into_any_element()
+
+        let mut menu = div()
+            .absolute()
+            .when(open_upward, |d| d.bottom(px(30.0)))
+            .when(!open_upward, |d| d.top(px(30.0)))
+            .right(px(0.0))
+            .w(px(252.0))
+            .occlude()
+            .p_1()
+            .rounded(px(8.0))
+            .bg(chrome.surface_raised)
+            .border_1()
+            .border_color(chrome.border_strong)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .on_mouse_down(MouseButton::Left, |_, _w, cx| cx.stop_propagation())
+            .child(list);
+
+        if let Some(inp) = custom_input {
+            menu = menu.child(
+                div()
+                    .pt_1()
+                    .border_t_1()
+                    .border_color(chrome.border)
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .px_1p5()
+                            .py(px(2.0))
+                            .rounded(px(5.0))
+                            .bg(chrome.surface)
+                            .border_1()
+                            .border_color(chrome.border)
+                            .child(inp),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px_2()
+                            .py(px(3.0))
+                            .rounded(px(5.0))
+                            .bg(chrome.accent_soft)
+                            .border_1()
+                            .border_color(chrome.accent_border)
+                            .cursor_pointer()
+                            .text_size(px(10.0))
+                            .text_color(chrome.accent)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _w, cx| {
+                                    this.workflow_model_picker = None;
+                                    this.swarm_model_picker = false;
+                                    this.swarm_role_model_picker = None;
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(lang_text(lang, "OK", "确定")),
+                    ),
+            );
+        }
+
+        gpui::deferred(menu).with_priority(2).into_any_element()
     }
 
     fn team_mode_chip(label: &'static str, selected: bool, chrome: ThemeChrome) -> gpui::Div {
@@ -4430,69 +4602,114 @@ impl BresoWorkspace {
                 div()
                     .text_size(px(9.0))
                     .text_color(chrome.text_muted)
-                    .child("▾"),
+                    .child(if open { "▴" } else { "▾" }),
             )
     }
 
-    fn team_agent_chips(
+    fn render_agent_dropdown_popover(
         &self,
+        scroll_id: &'static str,
         available: &[String],
         current: &str,
-        chrome: ThemeChrome,
-        mono: &str,
+        open_upward: bool,
         on_pick: impl Fn(&mut Self, &str, &mut Window, &mut Context<Self>) + Clone + 'static,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut chips = div()
+        let chrome = self.chrome();
+        let mut list = div()
+            .id(scroll_id)
+            .max_h(px(200.0))
+            .overflow_y_scroll()
             .flex()
-            .flex_wrap()
-            .gap_1()
-            .flex_1()
-            .min_w(px(0.0))
-            .pt_1();
+            .flex_col()
+            .gap(px(1.0));
         for id in available {
-            let id = id.clone();
+            let id_pick = id.clone();
             let is_current = id == current;
             let pick = on_pick.clone();
-            let label = self.team_agent_name(&id);
-            chips = chips.child(
+            let label = self.team_agent_name(id);
+            list = list.child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
+                    .h(px(26.0))
                     .px_2()
-                    .py_1()
                     .rounded(px(5.0))
                     .bg(if is_current {
                         chrome.accent_soft
                     } else {
-                        chrome.surface_raised
-                    })
-                    .border_1()
-                    .border_color(if is_current {
-                        chrome.accent_border
-                    } else {
-                        chrome.border
+                        gpui::rgba(0x00000000)
                     })
                     .cursor_pointer()
                     .hover(|s| s.bg(chrome.surface_hover))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
-                            pick(this, &id, window, cx);
+                            pick(this, &id_pick, window, cx);
                             cx.stop_propagation();
                         }),
                     )
                     .child(
                         div()
-                            .font_family(mono.to_string())
-                            .text_size(px(9.5))
-                            .text_color(chrome.text_primary)
-                            .child(label),
-                    ),
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .min_w(px(0.0))
+                            .child(agent_logo(
+                                id,
+                                13.0,
+                                if is_current {
+                                    chrome.accent
+                                } else {
+                                    chrome.text_secondary
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(if is_current {
+                                        chrome.accent
+                                    } else {
+                                        chrome.text_primary
+                                    })
+                                    .truncate()
+                                    .child(label),
+                            ),
+                    )
+                    .when(is_current, |d| {
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(chrome.accent)
+                                .child("✓"),
+                        )
+                    }),
             );
         }
-        chips.into_any_element()
+
+        let menu = div()
+            .absolute()
+            .when(open_upward, |d| d.bottom(px(30.0)))
+            .when(!open_upward, |d| d.top(px(30.0)))
+            .left(px(0.0))
+            .w(px(176.0))
+            .occlude()
+            .p_1()
+            .rounded(px(8.0))
+            .bg(chrome.surface_raised)
+            .border_1()
+            .border_color(chrome.border_strong)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _w, cx| cx.stop_propagation())
+            .child(list);
+
+        gpui::deferred(menu).with_priority(2).into_any_element()
     }
 
     /// Inline Workflow / Swarm setup shown inside the unified New Task modal.
@@ -4585,7 +4802,7 @@ impl BresoWorkspace {
                                 chrome,
                             ),
                         );
-                        row = row.child(
+                        let mut wf_agent_wrap = div().relative().flex_shrink_0().child(
                             self.team_agent_picker_button(&agent_id, agent_open, chrome)
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -4599,21 +4816,130 @@ impl BresoWorkspace {
                                         this.workflow_model_picker = None;
                                         this.swarm_agent_picker = false;
                                         this.swarm_model_picker = false;
+                                        this.swarm_role_picker = None;
+                                        this.swarm_role_model_picker = None;
                                         cx.notify();
                                         cx.stop_propagation();
                                     }),
                                 ),
                         );
-                        if let Some(inp) = self.workflow_model_inputs.get(i).cloned() {
-                            row = row.child(div().flex_1().min_w(px(0.0)).child(inp));
+                        if agent_open {
+                            let available_clone = available.clone();
+                            wf_agent_wrap =
+                                wf_agent_wrap.child(self.render_agent_dropdown_popover(
+                                    "wf-agent-dropdown-scroll",
+                                    &available_clone,
+                                    &agent_id,
+                                    i >= 2,
+                                    move |this, picked, _, cx| {
+                                        let changed = this
+                                            .workflow_stage_agents
+                                            .get(i)
+                                            .is_none_or(|cur| cur != picked);
+                                        if let Some(slot) = this.workflow_stage_agents.get_mut(i) {
+                                            *slot = picked.to_string();
+                                        }
+                                        if changed {
+                                            if let Some(inp) = this.workflow_model_inputs.get(i) {
+                                                inp.update(cx, |inp, cx| inp.clear(cx));
+                                            }
+                                        }
+                                        this.workflow_picker_stage = None;
+                                        cx.notify();
+                                    },
+                                    cx,
+                                ));
                         }
-                        let has_model_text = self
+                        row = row.child(wf_agent_wrap);
+                        let wf_model_val = self
                             .workflow_model_inputs
                             .get(i)
-                            .is_some_and(|inp| !inp.read(cx).text().trim().is_empty());
-                        let wf_clear_inp = self.workflow_model_inputs.get(i).cloned();
-                        if has_model_text {
-                            if let Some(inp_clear) = wf_clear_inp {
+                            .map(|inp| inp.read(cx).text().trim().to_string())
+                            .unwrap_or_default();
+                        let wf_model_lbl = if wf_model_val.is_empty() {
+                            lang_text(lang, "Default model", "默认模型").to_string()
+                        } else {
+                            wf_model_val.clone()
+                        };
+                        let mut wf_model_wrap = div().relative().flex_1().min_w(px(0.0)).child(
+                            div()
+                                .h(px(26.0))
+                                .px_2p5()
+                                .rounded(px(6.0))
+                                .bg(chrome.surface)
+                                .border_1()
+                                .border_color(if model_open {
+                                    chrome.accent_border
+                                } else {
+                                    chrome.border
+                                })
+                                .cursor_pointer()
+                                .hover(|s| s.bg(chrome.surface_hover))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_1()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.workflow_model_picker =
+                                            if this.workflow_model_picker == Some(i) {
+                                                None
+                                            } else {
+                                                Some(i)
+                                            };
+                                        this.workflow_picker_stage = None;
+                                        this.swarm_agent_picker = false;
+                                        this.swarm_model_picker = false;
+                                        this.swarm_role_picker = None;
+                                        this.swarm_role_model_picker = None;
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(if wf_model_val.is_empty() {
+                                            chrome.text_muted
+                                        } else {
+                                            chrome.text_primary
+                                        })
+                                        .truncate()
+                                        .child(wf_model_lbl),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(9.5))
+                                        .text_color(chrome.text_muted)
+                                        .child(if model_open { "▴" } else { "▾" }),
+                                ),
+                        );
+                        if model_open {
+                            let input = self.workflow_model_inputs.get(i).cloned();
+                            wf_model_wrap =
+                                wf_model_wrap.child(self.render_model_dropdown_popover(
+                                    "wf-model-dropdown-scroll",
+                                    &agent_id,
+                                    &wf_model_val,
+                                    i >= 2,
+                                    input,
+                                    move |this, picked, _, cx| {
+                                        if let Some(inp) = this.workflow_model_inputs.get(i) {
+                                            inp.update(cx, |inp, cx| {
+                                                inp.set_text(picked.to_string(), cx)
+                                            });
+                                        }
+                                        this.workflow_model_picker = None;
+                                        cx.notify();
+                                    },
+                                    cx,
+                                ));
+                        }
+                        row = row.child(wf_model_wrap);
+                        if !wf_model_val.is_empty() {
+                            if let Some(inp_clear) = self.workflow_model_inputs.get(i).cloned() {
                                 row = row.child(
                                     div()
                                         .flex_shrink_0()
@@ -4636,106 +4962,11 @@ impl BresoWorkspace {
                                                 cx.stop_propagation();
                                             }),
                                         )
-                                        .child(lang_text(lang, "Clear", "清除")),
+                                        .child("✕"),
                                 );
                             }
-                        } else if !team::model_options(&agent_id).is_empty() {
-                            row = row.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px_2()
-                                    .py_1p5()
-                                    .rounded(px(6.0))
-                                    .bg(if model_open {
-                                        chrome.accent_soft
-                                    } else {
-                                        chrome.surface
-                                    })
-                                    .border_1()
-                                    .border_color(if model_open {
-                                        chrome.accent_border
-                                    } else {
-                                        chrome.border
-                                    })
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(chrome.surface_hover))
-                                    .text_size(px(10.0))
-                                    .text_color(chrome.text_secondary)
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.workflow_model_picker =
-                                                if this.workflow_model_picker == Some(i) {
-                                                    None
-                                                } else {
-                                                    Some(i)
-                                                };
-                                            this.workflow_picker_stage = None;
-                                            this.swarm_agent_picker = false;
-                                            this.swarm_model_picker = false;
-                                            cx.notify();
-                                            cx.stop_propagation();
-                                        }),
-                                    )
-                                    .child(lang_text(lang, "Default ▾", "默认 ▾")),
-                            );
                         }
                         col = col.child(row);
-                        if agent_open {
-                            let available_clone = available.clone();
-                            col = col.child(
-                                div()
-                                    .flex()
-                                    .items_start()
-                                    .gap_2()
-                                    .child(div().w(px(54.0)).flex_shrink_0())
-                                    .child(self.team_agent_chips(
-                                        &available_clone,
-                                        &agent_id,
-                                        chrome,
-                                        &mono,
-                                        move |this, picked, _, cx| {
-                                            if let Some(slot) =
-                                                this.workflow_stage_agents.get_mut(i)
-                                            {
-                                                *slot = picked.to_string();
-                                            }
-                                            if let Some(inp) = this.workflow_model_inputs.get(i) {
-                                                inp.update(cx, |inp, cx| inp.clear(cx));
-                                            }
-                                            this.workflow_picker_stage = None;
-                                            cx.notify();
-                                        },
-                                        cx,
-                                    )),
-                            );
-                        }
-                        if model_open {
-                            let input = self.workflow_model_inputs.get(i).cloned();
-                            col = col.child(
-                                div()
-                                    .flex()
-                                    .items_start()
-                                    .gap_2()
-                                    .child(div().w(px(54.0)).flex_shrink_0())
-                                    .child(self.render_model_presets(
-                                        &agent_id,
-                                        chrome,
-                                        &mono,
-                                        move |this, picked, _, cx| {
-                                            if let Some(inp) = this.workflow_model_inputs.get(i) {
-                                                inp.update(cx, |inp, cx| {
-                                                    inp.set_text(picked.to_string(), cx)
-                                                });
-                                            }
-                                            this.workflow_model_picker = None;
-                                            cx.notify();
-                                        },
-                                        cx,
-                                    )),
-                            );
-                            let _ = input;
-                        }
                     }
                 }
                 col = col.child(self.team_default_actions_row(TeamKind::Workflow, chrome, cx));
@@ -4840,6 +5071,42 @@ impl BresoWorkspace {
                     let coordinator = self.swarm_lead_agent.clone();
                     let agent_open = self.swarm_agent_picker;
                     let model_open = self.swarm_model_picker;
+                    let mut coord_agent_wrap = div().relative().flex_shrink_0().child(
+                        self.team_agent_picker_button(&coordinator, agent_open, chrome)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.swarm_agent_picker = !this.swarm_agent_picker;
+                                    this.workflow_picker_stage = None;
+                                    this.workflow_model_picker = None;
+                                    this.swarm_role_picker = None;
+                                    this.swarm_role_model_picker = None;
+                                    this.swarm_model_picker = false;
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            ),
+                    );
+                    if agent_open {
+                        let available_clone = available.clone();
+                        coord_agent_wrap =
+                            coord_agent_wrap.child(self.render_agent_dropdown_popover(
+                                "swarm-lead-agent-dropdown-scroll",
+                                &available_clone,
+                                &coordinator,
+                                false,
+                                move |this, picked, _, cx| {
+                                    let changed = this.swarm_lead_agent != picked;
+                                    this.swarm_lead_agent = picked.to_string();
+                                    if changed {
+                                        this.swarm_model_input.update(cx, |inp, cx| inp.clear(cx));
+                                    }
+                                    this.swarm_agent_picker = false;
+                                    cx.notify();
+                                },
+                                cx,
+                            ));
+                    }
                     let mut row = div()
                         .flex()
                         .items_center()
@@ -4849,30 +5116,82 @@ impl BresoWorkspace {
                             lang_text(lang, "Lead", "主 Agent"),
                             chrome,
                         ))
-                        .child(
-                            self.team_agent_picker_button(&coordinator, agent_open, chrome)
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.swarm_agent_picker = !this.swarm_agent_picker;
-                                        this.workflow_picker_stage = None;
-                                        this.workflow_model_picker = None;
-                                        this.swarm_role_picker = None;
-                                        this.swarm_role_model_picker = None;
-                                        this.swarm_model_picker = false;
-                                        cx.notify();
-                                        cx.stop_propagation();
-                                    }),
-                                ),
-                        );
-                    row = row.child(
+                        .child(coord_agent_wrap);
+                    let coord_model_val = self.swarm_model_input.read(cx).text().trim().to_string();
+                    let coord_model_lbl = if coord_model_val.is_empty() {
+                        lang_text(lang, "Default model", "默认模型").to_string()
+                    } else {
+                        coord_model_val.clone()
+                    };
+                    let mut coord_model_wrap = div().relative().flex_1().min_w(px(0.0)).child(
                         div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .child(self.swarm_model_input.clone()),
+                            .h(px(26.0))
+                            .px_2p5()
+                            .rounded(px(6.0))
+                            .bg(chrome.surface)
+                            .border_1()
+                            .border_color(if model_open {
+                                chrome.accent_border
+                            } else {
+                                chrome.border
+                            })
+                            .cursor_pointer()
+                            .hover(|s| s.bg(chrome.surface_hover))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_1()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.swarm_model_picker = !this.swarm_model_picker;
+                                    this.workflow_picker_stage = None;
+                                    this.workflow_model_picker = None;
+                                    this.swarm_agent_picker = false;
+                                    this.swarm_role_picker = None;
+                                    this.swarm_role_model_picker = None;
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(if coord_model_val.is_empty() {
+                                        chrome.text_muted
+                                    } else {
+                                        chrome.text_primary
+                                    })
+                                    .truncate()
+                                    .child(coord_model_lbl),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(9.5))
+                                    .text_color(chrome.text_muted)
+                                    .child(if model_open { "▴" } else { "▾" }),
+                            ),
                     );
-                    let coord_has_model = !self.swarm_model_input.read(cx).text().trim().is_empty();
-                    if coord_has_model {
+                    if model_open {
+                        coord_model_wrap =
+                            coord_model_wrap.child(self.render_model_dropdown_popover(
+                                "swarm-lead-model-dropdown-scroll",
+                                &coordinator,
+                                &coord_model_val,
+                                false,
+                                Some(self.swarm_model_input.clone()),
+                                move |this, picked, _, cx| {
+                                    this.swarm_model_input
+                                        .update(cx, |inp, cx| inp.set_text(picked.to_string(), cx));
+                                    this.swarm_model_picker = false;
+                                    cx.notify();
+                                },
+                                cx,
+                            ));
+                    }
+                    row = row.child(coord_model_wrap);
+                    if !coord_model_val.is_empty() {
                         row = row.child(
                             div()
                                 .flex_shrink_0()
@@ -4895,92 +5214,10 @@ impl BresoWorkspace {
                                         cx.stop_propagation();
                                     }),
                                 )
-                                .child(lang_text(lang, "Clear", "清除")),
-                        );
-                    } else if !team::model_options(&coordinator).is_empty() {
-                        row = row.child(
-                            div()
-                                .flex_shrink_0()
-                                .px_2()
-                                .py_1p5()
-                                .rounded(px(6.0))
-                                .bg(if model_open {
-                                    chrome.accent_soft
-                                } else {
-                                    chrome.surface
-                                })
-                                .border_1()
-                                .border_color(if model_open {
-                                    chrome.accent_border
-                                } else {
-                                    chrome.border
-                                })
-                                .cursor_pointer()
-                                .hover(|s| s.bg(chrome.surface_hover))
-                                .text_size(px(10.0))
-                                .text_color(chrome.text_secondary)
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.swarm_model_picker = !this.swarm_model_picker;
-                                        this.workflow_picker_stage = None;
-                                        this.workflow_model_picker = None;
-                                        this.swarm_agent_picker = false;
-                                        this.swarm_role_picker = None;
-                                        this.swarm_role_model_picker = None;
-                                        cx.notify();
-                                        cx.stop_propagation();
-                                    }),
-                                )
-                                .child(lang_text(lang, "Default ▾", "默认 ▾")),
+                                .child("✕"),
                         );
                     }
                     col = col.child(row);
-                    if agent_open {
-                        let available_clone = available.clone();
-                        col = col.child(
-                            div()
-                                .flex()
-                                .items_start()
-                                .gap_2()
-                                .child(div().w(px(54.0)).flex_shrink_0())
-                                .child(self.team_agent_chips(
-                                    &available_clone,
-                                    &coordinator,
-                                    chrome,
-                                    &mono,
-                                    move |this, picked, _, cx| {
-                                        this.swarm_lead_agent = picked.to_string();
-                                        this.swarm_model_input.update(cx, |inp, cx| inp.clear(cx));
-                                        this.swarm_agent_picker = false;
-                                        cx.notify();
-                                    },
-                                    cx,
-                                )),
-                        );
-                    }
-                    if model_open {
-                        col = col.child(
-                            div()
-                                .flex()
-                                .items_start()
-                                .gap_2()
-                                .child(div().w(px(54.0)).flex_shrink_0())
-                                .child(self.render_model_presets(
-                                    &coordinator,
-                                    chrome,
-                                    &mono,
-                                    move |this, picked, _, cx| {
-                                        this.swarm_model_input.update(cx, |inp, cx| {
-                                            inp.set_text(picked.to_string(), cx)
-                                        });
-                                        this.swarm_model_picker = false;
-                                        cx.notify();
-                                    },
-                                    cx,
-                                )),
-                        );
-                    }
                     if mode == SwarmSetupMode::CoordinatorOnly {
                         let outcomes = crate::routing::resolve_swarm_auto_roles(
                             &available,
@@ -5025,6 +5262,55 @@ impl BresoWorkspace {
                                 self.swarm_role_agents.get(idx).cloned().unwrap_or_default();
                             let role_open = self.swarm_role_picker == Some(idx);
                             let role_model_open = self.swarm_role_model_picker == Some(idx);
+                            let mut role_agent_wrap = div().relative().flex_shrink_0().child(
+                                self.team_agent_picker_button(&agent_id, role_open, chrome)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.swarm_role_picker =
+                                                if this.swarm_role_picker == Some(idx) {
+                                                    None
+                                                } else {
+                                                    Some(idx)
+                                                };
+                                            this.swarm_role_model_picker = None;
+                                            this.workflow_picker_stage = None;
+                                            this.workflow_model_picker = None;
+                                            this.swarm_agent_picker = false;
+                                            this.swarm_model_picker = false;
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }),
+                                    ),
+                            );
+                            if role_open {
+                                let available_clone = available.clone();
+                                role_agent_wrap =
+                                    role_agent_wrap.child(self.render_agent_dropdown_popover(
+                                        "swarm-role-agent-dropdown-scroll",
+                                        &available_clone,
+                                        &agent_id,
+                                        idx >= 4,
+                                        move |this, picked, _, cx| {
+                                            let changed = this
+                                                .swarm_role_agents
+                                                .get(idx)
+                                                .is_none_or(|cur| cur != picked);
+                                            if let Some(slot) = this.swarm_role_agents.get_mut(idx)
+                                            {
+                                                *slot = picked.to_string();
+                                            }
+                                            if changed {
+                                                if let Some(inp) = this.swarm_role_models.get(idx) {
+                                                    inp.update(cx, |inp, cx| inp.clear(cx));
+                                                }
+                                            }
+                                            this.swarm_role_picker = None;
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    ));
+                            }
                             let mut role_row = div()
                                 .flex()
                                 .items_center()
@@ -5039,18 +5325,46 @@ impl BresoWorkspace {
                                         .text_color(chrome.text_muted)
                                         .child(role.label()),
                                 )
-                                .child(
-                                    self.team_agent_picker_button(&agent_id, role_open, chrome)
+                                .child(role_agent_wrap);
+                            let role_model_val = self
+                                .swarm_role_models
+                                .get(idx)
+                                .map(|inp| inp.read(cx).text().trim().to_string())
+                                .unwrap_or_default();
+                            let role_model_lbl = if role_model_val.is_empty() {
+                                lang_text(lang, "Default model", "默认模型").to_string()
+                            } else {
+                                role_model_val.clone()
+                            };
+                            let mut role_model_wrap =
+                                div().relative().flex_1().min_w(px(0.0)).child(
+                                    div()
+                                        .h(px(26.0))
+                                        .px_2p5()
+                                        .rounded(px(6.0))
+                                        .bg(chrome.surface)
+                                        .border_1()
+                                        .border_color(if role_model_open {
+                                            chrome.accent_border
+                                        } else {
+                                            chrome.border
+                                        })
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(chrome.surface_hover))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_1()
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(move |this, _, _, cx| {
-                                                this.swarm_role_picker =
-                                                    if this.swarm_role_picker == Some(idx) {
+                                                this.swarm_role_model_picker =
+                                                    if this.swarm_role_model_picker == Some(idx) {
                                                         None
                                                     } else {
                                                         Some(idx)
                                                     };
-                                                this.swarm_role_model_picker = None;
+                                                this.swarm_role_picker = None;
                                                 this.workflow_picker_stage = None;
                                                 this.workflow_model_picker = None;
                                                 this.swarm_agent_picker = false;
@@ -5058,63 +5372,60 @@ impl BresoWorkspace {
                                                 cx.notify();
                                                 cx.stop_propagation();
                                             }),
-                                        ),
-                                );
-                            if let Some(inp) = self.swarm_role_models.get(idx).cloned() {
-                                role_row = role_row.child(div().flex_1().min_w(px(0.0)).child(inp));
-                            }
-                            if !agent_id.is_empty() {
-                                let role_has_model = self
-                                    .swarm_role_models
-                                    .get(idx)
-                                    .is_some_and(|inp| !inp.read(cx).text().trim().is_empty());
-                                let role_clear_inp = self.swarm_role_models.get(idx).cloned();
-                                if role_has_model {
-                                    if let Some(inp_clear) = role_clear_inp {
-                                        role_row = role_row.child(
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(if role_model_val.is_empty() {
+                                                    chrome.text_muted
+                                                } else {
+                                                    chrome.text_primary
+                                                })
+                                                .truncate()
+                                                .child(role_model_lbl),
+                                        )
+                                        .child(
                                             div()
                                                 .flex_shrink_0()
-                                                .px_2()
-                                                .py_1p5()
-                                                .rounded(px(6.0))
-                                                .bg(chrome.surface)
-                                                .border_1()
-                                                .border_color(chrome.border)
-                                                .cursor_pointer()
-                                                .hover(|s| s.bg(chrome.surface_hover))
-                                                .text_size(px(10.0))
-                                                .text_color(chrome.text_secondary)
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        inp_clear
-                                                            .update(cx, |inp, cx| inp.clear(cx));
-                                                        this.swarm_role_model_picker = None;
-                                                        cx.notify();
-                                                        cx.stop_propagation();
-                                                    }),
-                                                )
-                                                .child(lang_text(lang, "Clear", "清除")),
-                                        );
-                                    }
-                                } else if !team::model_options(&agent_id).is_empty() {
+                                                .text_size(px(9.5))
+                                                .text_color(chrome.text_muted)
+                                                .child(if role_model_open { "▴" } else { "▾" }),
+                                        ),
+                                );
+                            if role_model_open {
+                                let pick_agent = agent_id.clone();
+                                let role_inp = self.swarm_role_models.get(idx).cloned();
+                                role_model_wrap =
+                                    role_model_wrap.child(self.render_model_dropdown_popover(
+                                        "swarm-role-model-dropdown-scroll",
+                                        &pick_agent,
+                                        &role_model_val,
+                                        idx >= 4,
+                                        role_inp,
+                                        move |this, picked, _, cx| {
+                                            if let Some(inp) = this.swarm_role_models.get(idx) {
+                                                inp.update(cx, |inp, cx| {
+                                                    inp.set_text(picked.to_string(), cx)
+                                                });
+                                            }
+                                            this.swarm_role_model_picker = None;
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    ));
+                            }
+                            role_row = role_row.child(role_model_wrap);
+                            if !role_model_val.is_empty() {
+                                if let Some(inp_clear) = self.swarm_role_models.get(idx).cloned() {
                                     role_row = role_row.child(
                                         div()
                                             .flex_shrink_0()
                                             .px_2()
                                             .py_1p5()
                                             .rounded(px(6.0))
-                                            .bg(if role_model_open {
-                                                chrome.accent_soft
-                                            } else {
-                                                chrome.surface
-                                            })
+                                            .bg(chrome.surface)
                                             .border_1()
-                                            .border_color(if role_model_open {
-                                                chrome.accent_border
-                                            } else {
-                                                chrome.border
-                                            })
+                                            .border_color(chrome.border)
                                             .cursor_pointer()
                                             .hover(|s| s.bg(chrome.surface_hover))
                                             .text_size(px(10.0))
@@ -5122,82 +5433,17 @@ impl BresoWorkspace {
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(move |this, _, _, cx| {
-                                                    this.swarm_role_model_picker = if this
-                                                        .swarm_role_model_picker
-                                                        == Some(idx)
-                                                    {
-                                                        None
-                                                    } else {
-                                                        Some(idx)
-                                                    };
-                                                    this.swarm_role_picker = None;
-                                                    this.workflow_picker_stage = None;
-                                                    this.workflow_model_picker = None;
-                                                    this.swarm_agent_picker = false;
-                                                    this.swarm_model_picker = false;
+                                                    inp_clear.update(cx, |inp, cx| inp.clear(cx));
+                                                    this.swarm_role_model_picker = None;
                                                     cx.notify();
                                                     cx.stop_propagation();
                                                 }),
                                             )
-                                            .child(lang_text(lang, "Default ▾", "默认 ▾")),
+                                            .child("✕"),
                                     );
                                 }
                             }
                             col = col.child(role_row);
-                            if role_open {
-                                let available_clone = available.clone();
-                                col = col.child(
-                                    div()
-                                        .flex()
-                                        .items_start()
-                                        .gap_2()
-                                        .child(div().w(px(76.0)).flex_shrink_0())
-                                        .child(self.team_agent_chips(
-                                            &available_clone,
-                                            &agent_id,
-                                            chrome,
-                                            &mono,
-                                            move |this, picked, _, cx| {
-                                                if let Some(slot) =
-                                                    this.swarm_role_agents.get_mut(idx)
-                                                {
-                                                    *slot = picked.to_string();
-                                                }
-                                                if let Some(inp) = this.swarm_role_models.get(idx) {
-                                                    inp.update(cx, |inp, cx| inp.clear(cx));
-                                                }
-                                                this.swarm_role_picker = None;
-                                                cx.notify();
-                                            },
-                                            cx,
-                                        )),
-                                );
-                            }
-                            if role_model_open {
-                                let pick_agent = agent_id.clone();
-                                col = col.child(
-                                    div()
-                                        .flex()
-                                        .items_start()
-                                        .gap_2()
-                                        .child(div().w(px(76.0)).flex_shrink_0())
-                                        .child(self.render_model_presets(
-                                            &pick_agent,
-                                            chrome,
-                                            &mono,
-                                            move |this, picked, _, cx| {
-                                                if let Some(inp) = this.swarm_role_models.get(idx) {
-                                                    inp.update(cx, |inp, cx| {
-                                                        inp.set_text(picked.to_string(), cx)
-                                                    });
-                                                }
-                                                this.swarm_role_model_picker = None;
-                                                cx.notify();
-                                            },
-                                            cx,
-                                        )),
-                                );
-                            }
                         }
                         col = col.child(
                             div()

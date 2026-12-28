@@ -6,7 +6,6 @@ pub mod modals;
 pub mod remote_modal;
 pub mod right_panel;
 pub mod sidebar;
-pub mod subagents;
 pub mod teams;
 pub mod terminal_view;
 pub mod text_input;

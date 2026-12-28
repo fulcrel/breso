@@ -383,6 +383,20 @@ pub struct RemoteControlConfig {
     /// passed strictly via `TUNNEL_TOKEN` environment variable, NEVER in argv or logs).
     #[serde(default)]
     pub cloudflare_tunnel_token: Option<String>,
+    /// Optional SSH destination (`user@host[:port]`) for a Breso-managed reverse tunnel (`ssh -R`)
+    /// under `CustomUrl` mode, eliminating external tunnel scripts.
+    #[serde(default)]
+    pub custom_ssh_host: Option<String>,
+    /// Optional SSH private key path for the managed `CustomUrl` reverse tunnel.
+    #[serde(default)]
+    pub custom_ssh_identity: Option<String>,
+    /// Optional remote loopback port on the VPS (`127.0.0.1:<port>`). Defaults to local port.
+    #[serde(default)]
+    pub custom_ssh_remote_port: Option<u16>,
+    /// When true, authenticates the managed SSH reverse tunnel using the OS Keychain /
+    /// Credential Manager password via Breso's built-in `SSH_ASKPASS` helper.
+    #[serde(default)]
+    pub custom_ssh_use_keychain: bool,
     #[serde(default)]
     pub default_access_mode: RemoteAccessMode,
     #[serde(default = "default_true")]
@@ -398,6 +412,13 @@ impl RemoteControlConfig {
             .filter(|&p| p >= 1024)
             .unwrap_or(DEFAULT_REMOTE_FIXED_PORT)
     }
+
+    /// Returns the effective remote loopback port on the VPS (defaults to `effective_fixed_local_port`).
+    pub fn effective_custom_ssh_remote_port(&self) -> u16 {
+        self.custom_ssh_remote_port
+            .filter(|&p| p >= 1024)
+            .unwrap_or_else(|| self.effective_fixed_local_port())
+    }
 }
 
 impl Default for RemoteControlConfig {
@@ -407,6 +428,10 @@ impl Default for RemoteControlConfig {
             custom_public_url: None,
             custom_local_port: None,
             cloudflare_tunnel_token: None,
+            custom_ssh_host: None,
+            custom_ssh_identity: None,
+            custom_ssh_remote_port: None,
+            custom_ssh_use_keychain: false,
             default_access_mode: RemoteAccessMode::FullControl,
             prevent_sleep_while_active: true,
             paired_devices: Vec::new(),
@@ -864,6 +889,9 @@ pub struct DetectedEnvironment {
     pub recommended_mode: ProxyMode,
     pub installed_terminals: Vec<ExternalTerminalKind>,
     pub detected_agents: Vec<DetectedAgent>,
+    /// Non-secret locally discovered model IDs & official CLI aliases per agent harness id.
+    #[serde(default)]
+    pub discovered_models: HashMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -935,8 +963,8 @@ pub struct SessionInfo {
     /// Dedicated Git branch created for this task's worktree
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_branch: Option<String>,
-    /// Non-owning pinned directory (e.g. a subagent inheriting a main task's worktree)
-    /// preserved across restarts without granting worktree deletion ownership.
+    /// Optional non-owning pinned working directory override preserved across restarts
+    /// without granting worktree deletion ownership.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_cwd: Option<String>,
     pub git_branch: Option<String>,

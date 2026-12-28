@@ -187,8 +187,12 @@ impl SessionArtifactTracker {
             }
         } else if self.carry.len() > self.carry_scanned_bytes + 24 {
             let unscanned = &self.carry[self.carry_scanned_bytes..];
-            if let Some(rel_ws) = unscanned.rfind(|c: char| c.is_whitespace()) {
-                let end = self.carry_scanned_bytes + rel_ws + 1;
+            if let Some((rel_ws, ch)) = unscanned
+                .char_indices()
+                .rev()
+                .find(|(_, c)| c.is_whitespace())
+            {
+                let end = self.carry_scanned_bytes + rel_ws + ch.len_utf8();
                 let slice = self.carry[self.carry_scanned_bytes..end].to_string();
                 self.carry_scanned_bytes = end;
                 if self.scan_plain_text(&slice, cwd) {
@@ -1547,5 +1551,16 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("workspace"), "unexpected error: {err}");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ingest_handles_multibyte_unicode_whitespace_without_panicking() {
+        let mut tracker = SessionArtifactTracker::default();
+        // No newline/CR and > 24 bytes so the partial-line scanner hits `rfind(is_whitespace)`.
+        for ws in ["\u{00a0}", "\u{202f}", "\u{3000}"] {
+            let chunk = format!("prefix-token-without-newline-123456{ws}tail");
+            let _ = tracker.ingest(chunk.as_bytes(), "/tmp");
+            let _ = tracker.ingest(b"more-bytes-to-force-rescan\n", "/tmp");
+        }
     }
 }

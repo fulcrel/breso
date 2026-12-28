@@ -290,10 +290,7 @@ impl LiveTerminalSession {
             .store(now_epoch_ms(), Ordering::Release);
     }
 
-    /// Transition the session status, maintaining digest timestamps and notifying fleet watchers.
-    /// Returns `true` when the visible status or Attention kind actually changed.
-    /// Monotonic counter incremented when the user sends real input (`InputOrigin::User`).
-    /// Used by post-turn subagent hooks to enforce at most 1 automatic fan-out per user turn.
+    #[cfg(test)]
     pub fn user_input_seq(&self) -> u64 {
         self.user_input_seq.load(Ordering::Acquire)
     }
@@ -498,10 +495,6 @@ impl LiveTerminalSession {
             && info.status != SessionStatus::Stopped
     }
 
-    pub fn run_id(&self) -> u64 {
-        self.run_id.load(Ordering::Acquire)
-    }
-
     /// Send raw bytes to the PTY writer queue, reporting backpressure instead of silently dropping.
     pub fn write_raw_pty_checked(&self, bytes: &[u8]) -> Result<(), WriteError> {
         if bytes.is_empty() {
@@ -528,7 +521,15 @@ impl LiveTerminalSession {
     }
 
     pub fn write_bytes(&self, bytes: &[u8]) {
-        let _ = self.write_input(bytes, InputOrigin::User);
+        if let Err(err) = self.write_input(bytes, InputOrigin::User) {
+            let sid = self
+                .info
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .id
+                .clone();
+            log::warn!("PTY user write failed for {sid}: {err}");
+        }
     }
 
     /// Write input with explicit origin. Only `InputOrigin::User` scrolls to bottom, updates
@@ -694,6 +695,21 @@ impl LiveTerminalSession {
 
     pub fn mode(&self) -> TermMode {
         *self.term.lock().mode()
+    }
+
+    pub fn set_focused(&self, focused: bool) {
+        let should_report = {
+            let mut t = self.term.lock();
+            if t.is_focused == focused {
+                false
+            } else {
+                t.is_focused = focused;
+                t.mode().contains(TermMode::FOCUS_IN_OUT)
+            }
+        };
+        if should_report && self.is_live() {
+            self.write_raw_pty(if focused { b"\x1b[I" } else { b"\x1b[O" });
+        }
     }
 
     pub fn clear_screen(&self) {
@@ -1229,14 +1245,12 @@ impl SessionManager {
                             let is_agent =
                                 sess.info.lock().unwrap_or_else(|e| e.into_inner()).agent_id
                                     != "shell";
-                            let (next, kind) = if is_agent
-                                && user_initiated
-                                && ran_for.unwrap_or_default() >= Duration::from_secs(4)
-                            {
-                                (SessionStatus::Attention, Some(AttentionKind::Heuristic))
-                            } else {
-                                (SessionStatus::Idle, None)
-                            };
+                            let (next, kind) = silence_decay_outcome(
+                                is_agent,
+                                uses_done_hook,
+                                user_initiated,
+                                ran_for.unwrap_or_default(),
+                            );
                             if sess.transition_status(next, kind) {
                                 ui_ver_w.fetch_add(1, Ordering::Release);
                             }
@@ -1630,13 +1644,20 @@ impl SessionManager {
                 *existing.child_pid.lock().unwrap_or_else(|e| e.into_inner()) = child_pid;
                 *existing.activity.lock().unwrap_or_else(|e| e.into_inner()) =
                     OutputActivityTracker::new(Instant::now());
+                // Reset any private TUI modes (alt-screen, mouse, focus reporting, bracketed paste,
+                // hidden cursor) left latched when the previous process was killed before teardown.
+                const TUI_MODE_RESET: &[u8] =
+                    b"\x1b[?1049l\x1b[?1004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?25h";
                 if !preserve_snapshot {
                     let mut t = existing.term.lock();
+                    let mut proc: ansi::Processor = ansi::Processor::new();
+                    proc.advance(&mut *t, TUI_MODE_RESET);
                     t.clear_screen(ansi::ClearMode::All);
                     t.clear_screen(ansi::ClearMode::Saved);
                 } else {
                     let mut t = existing.term.lock();
                     let mut proc: ansi::Processor = ansi::Processor::new();
+                    proc.advance(&mut *t, TUI_MODE_RESET);
                     proc.advance(
                         &mut *t,
                         "\r\n\x1b[2m─── Session resumed ───\x1b[0m\r\n".as_bytes(),
@@ -1744,156 +1765,173 @@ impl SessionManager {
                 let mut osc_title_carry = Vec::new();
                 let mut bel_state = BelOscState::default();
 
-                loop {
-                    match reader.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            if session_for_reader.run_id.load(Ordering::Acquire) != run_id {
-                                // Keep draining silently until EOF so ConPTY ClosePseudoConsole never deadlocks
-                                continue;
-                            }
-                            let slice = &buf[..n];
-                            {
-                                let mut t = session_for_reader.term.lock();
-                                processor.advance(&mut *t, slice);
-                            }
-                            session_for_reader.publish_remote_output(slice);
-                            session_for_reader.note_output();
-                            session_for_reader.mark_dirty();
+                let reader_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    loop {
+                        match reader.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                if session_for_reader.run_id.load(Ordering::Acquire) != run_id {
+                                    // Keep draining silently until EOF so ConPTY ClosePseudoConsole never deadlocks
+                                    continue;
+                                }
+                                let slice = &buf[..n];
+                                {
+                                    let mut t = session_for_reader.term.lock();
+                                    processor.advance(&mut *t, slice);
+                                }
+                                session_for_reader.publish_remote_output(slice);
+                                session_for_reader.note_output();
+                                session_for_reader.mark_dirty();
 
-                            // Real-time structured link & file extraction (cached stat/canonicalize)
-                            let cur_cwd_for_art = session_for_reader
-                                .info
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .cwd
-                                .clone();
-                            if session_for_reader
-                                .artifacts
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .ingest(slice, &cur_cwd_for_art)
-                            {
-                                ui_ver_reader.fetch_add(1, Ordering::Release);
-                            }
-
-                            // Answer OSC 7501 capability queries so terminals-aware agents
-                            // (Pi, agy, OpenCode) emit native working/blocked/done reports.
-                            if extract_osc7501_queries(&mut osc_query_carry, slice) {
-                                session_for_reader.write_raw_pty(OSC7501_CAPABILITY_REPLY);
-                            }
-
-                            // Layer 1: Native OSC 7501 / OSC 9;4 deterministic status
-                            for (sig, source) in
-                                extract_osc_status_events(&mut osc_status_carry, slice)
-                            {
-                                apply_osc_status_event(
-                                    &session_for_reader,
-                                    &ui_ver_reader,
-                                    sig,
-                                    source,
-                                );
-                            }
-
-                            let saw_real_bel = bel_state.scan_for_bel(slice);
-
-                            // Real-time OSC 7 cwd & git branch tracking
-                            if let Some(new_cwd) = extract_osc7_cwd(&mut osc7_carry, slice) {
-                                let new_branch = read_git_branch(&new_cwd);
-                                let changed = {
-                                    let mut info = session_for_reader
-                                        .info
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner());
-                                    if info.cwd != new_cwd || info.git_branch != new_branch {
-                                        info.cwd = new_cwd.clone();
-                                        info.git_branch = new_branch;
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                };
-                                if changed {
-                                    task_store::update_task_cwd(&sid_reader, &new_cwd);
+                                // Real-time structured link & file extraction (cached stat/canonicalize)
+                                let cur_cwd_for_art = session_for_reader
+                                    .info
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .cwd
+                                    .clone();
+                                if session_for_reader
+                                    .artifacts
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .ingest(slice, &cur_cwd_for_art)
+                                {
                                     ui_ver_reader.fetch_add(1, Ordering::Release);
                                 }
-                            }
 
-                            // ANSI-safe OSC 0/2 title extraction
-                            if let Some(raw_title) = extract_osc_title(&mut osc_title_carry, slice)
-                            {
-                                if let Some(clean) = sanitize_auto_title(&raw_title) {
-                                    let updated = {
+                                // Answer OSC 7501 capability queries so terminals-aware agents
+                                // (Pi, agy, OpenCode) emit native working/blocked/done reports.
+                                if extract_osc7501_queries(&mut osc_query_carry, slice) {
+                                    session_for_reader.write_raw_pty(OSC7501_CAPABILITY_REPLY);
+                                }
+
+                                // Layer 1: Native OSC 7501 / OSC 9;4 deterministic status
+                                for (sig, source) in
+                                    extract_osc_status_events(&mut osc_status_carry, slice)
+                                {
+                                    apply_osc_status_event(
+                                        &session_for_reader,
+                                        &ui_ver_reader,
+                                        sig,
+                                        source,
+                                    );
+                                }
+
+                                let saw_real_bel = bel_state.scan_for_bel(slice);
+
+                                // Real-time OSC 7 cwd & git branch tracking
+                                if let Some(new_cwd) = extract_osc7_cwd(&mut osc7_carry, slice) {
+                                    let new_branch = read_git_branch(&new_cwd);
+                                    let changed = {
                                         let mut info = session_for_reader
                                             .info
                                             .lock()
                                             .unwrap_or_else(|e| e.into_inner());
-                                        if !info.custom_title && info.title != clean {
-                                            info.title = clean.clone();
+                                        if info.cwd != new_cwd || info.git_branch != new_branch {
+                                            info.cwd = new_cwd.clone();
+                                            info.git_branch = new_branch;
                                             true
                                         } else {
                                             false
                                         }
                                     };
-                                    if updated {
-                                        task_store::update_task_title(&sid_reader, &clean, false);
+                                    if changed {
+                                        task_store::update_task_cwd(&sid_reader, &new_cwd);
+                                        ui_ver_reader.fetch_add(1, Ordering::Release);
+                                    }
+                                }
+
+                                // ANSI-safe OSC 0/2 title extraction
+                                if let Some(raw_title) =
+                                    extract_osc_title(&mut osc_title_carry, slice)
+                                {
+                                    if let Some(clean) = sanitize_auto_title(&raw_title) {
+                                        let updated = {
+                                            let mut info = session_for_reader
+                                                .info
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
+                                            if !info.custom_title && info.title != clean {
+                                                info.title = clean.clone();
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        };
+                                        if updated {
+                                            task_store::update_task_title(
+                                                &sid_reader,
+                                                &clean,
+                                                false,
+                                            );
+                                            ui_ver_reader.fetch_add(1, Ordering::Release);
+                                        }
+                                    }
+                                }
+
+                                // Layer 3: Noise-filtered activity fallback when no working hook covers this agent
+                                let uses_working_hook =
+                                    session_for_reader.has_working_hook.load(Ordering::Acquire);
+                                let now = Instant::now();
+                                if !uses_working_hook {
+                                    let active = session_for_reader
+                                        .activity
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .note_output(slice, now);
+                                    if active
+                                        && session_for_reader
+                                            .transition_status(SessionStatus::Running, None)
+                                    {
+                                        ui_ver_reader.fetch_add(1, Ordering::Release);
+                                    }
+                                } else {
+                                    session_for_reader
+                                        .activity
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .touch_visible_output(slice, now);
+                                }
+                                if saw_real_bel
+                                    && !session_for_reader.has_osc7501.load(Ordering::Acquire)
+                                    && session_for_reader
+                                        .activity
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .running_was_user_initiated()
+                                {
+                                    let is_running_agent = {
+                                        let info = session_for_reader
+                                            .info
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        info.status == SessionStatus::Running
+                                            && info.agent_id != "shell"
+                                    };
+                                    if is_running_agent
+                                        && session_for_reader.transition_status(
+                                            SessionStatus::Attention,
+                                            Some(AttentionKind::Heuristic),
+                                        )
+                                    {
                                         ui_ver_reader.fetch_add(1, Ordering::Release);
                                     }
                                 }
                             }
-
-                            // Layer 3: Noise-filtered activity fallback when no working hook covers this agent
-                            let uses_working_hook =
-                                session_for_reader.has_working_hook.load(Ordering::Acquire);
-                            let now = Instant::now();
-                            if !uses_working_hook {
-                                let active = session_for_reader
-                                    .activity
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .note_output(slice, now);
-                                if active
-                                    && session_for_reader
-                                        .transition_status(SessionStatus::Running, None)
-                                {
-                                    ui_ver_reader.fetch_add(1, Ordering::Release);
-                                }
-                            } else {
-                                session_for_reader
-                                    .activity
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .touch_visible_output(slice, now);
-                            }
-                            if saw_real_bel
-                                && !session_for_reader.has_osc7501.load(Ordering::Acquire)
-                                && session_for_reader
-                                    .activity
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .running_was_user_initiated()
-                            {
-                                let is_running_agent = {
-                                    let info = session_for_reader
-                                        .info
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner());
-                                    info.status == SessionStatus::Running
-                                        && info.agent_id != "shell"
-                                };
-                                if is_running_agent
-                                    && session_for_reader.transition_status(
-                                        SessionStatus::Attention,
-                                        Some(AttentionKind::Heuristic),
-                                    )
-                                {
-                                    ui_ver_reader.fetch_add(1, Ordering::Release);
-                                }
-                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => break,
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(_) => break,
                     }
+                }));
+                if let Err(payload) = reader_result {
+                    let msg = payload
+                        .downcast_ref::<&str>()
+                        .map(|s| (*s).to_string())
+                        .or_else(|| payload.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "unknown panic payload".to_string());
+                    log::error!(
+                        "PTY reader thread panicked for {sid_reader} (run {run_id}): {msg}"
+                    );
                 }
 
                 // Clean natural exit: claim & detach handles atomically under `sessions` lock,
@@ -2101,6 +2139,21 @@ fn silence_decay_threshold(uses_working_hook: bool, uses_done_hook: bool) -> Dur
         // Symmetric hooks (e.g. Claude Code): conservative fail-safe if Ctrl+C/crash skips Stop hook
         (true, true) => Duration::from_secs(25),
         (true, false) => Duration::from_millis(2400),
+    }
+}
+
+/// Deterministic `done`-hook / latched OSC 7501 agents must NEVER emit heuristic `Attention`
+/// on quiet stretches (e.g., Codex thinking >6s or Claude long tool calls >25s).
+fn silence_decay_outcome(
+    is_agent: bool,
+    uses_done_hook: bool,
+    user_initiated: bool,
+    ran_for: Duration,
+) -> (SessionStatus, Option<AttentionKind>) {
+    if is_agent && !uses_done_hook && user_initiated && ran_for >= Duration::from_secs(4) {
+        (SessionStatus::Attention, Some(AttentionKind::Heuristic))
+    } else {
+        (SessionStatus::Idle, None)
     }
 }
 
@@ -2954,6 +3007,22 @@ mod tests {
     }
 
     #[test]
+    fn silence_decay_outcome_never_emits_heuristic_attention_when_done_hook_exists() {
+        assert_eq!(
+            silence_decay_outcome(true, false, true, Duration::from_secs(10)),
+            (SessionStatus::Attention, Some(AttentionKind::Heuristic))
+        );
+        assert_eq!(
+            silence_decay_outcome(true, true, true, Duration::from_secs(10)),
+            (SessionStatus::Idle, None)
+        );
+        assert_eq!(
+            silence_decay_outcome(false, false, true, Duration::from_secs(10)),
+            (SessionStatus::Idle, None)
+        );
+    }
+
+    #[test]
     fn osc7501_latches_hooks_ignores_osc9_4_and_survives_silence_decay() {
         let ui_ver = Arc::new(AtomicU64::new(0));
         let agent = make_test_session("agy", SessionStatus::Idle, false);
@@ -3105,7 +3174,7 @@ mod tests {
         *agy.pty_tx.lock().unwrap() = Some(tx);
         let seq_before = agy.user_input_seq();
         assert_eq!(
-            agy.write_input(b"Post-turn subagents finished\r", InputOrigin::Automation),
+            agy.write_input(b"Automation follow-up\r", InputOrigin::Automation),
             Ok(())
         );
         assert_eq!(agy.user_input_seq(), seq_before);
@@ -3169,5 +3238,30 @@ mod tests {
         ];
         let cleaned = extract_clean_reader_lines(&noisy);
         assert_eq!(cleaned, vec!["Old previous answer".to_string()]);
+    }
+
+    #[test]
+    fn set_focused_emits_csi_i_and_o_only_when_focus_in_out_enabled() {
+        let sess = make_test_session("codex", SessionStatus::Idle, false);
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(8);
+        *sess.pty_tx.lock().unwrap() = Some(tx);
+
+        // Without ?1004h, changing focus must not emit escape bytes.
+        sess.set_focused(false);
+        sess.set_focused(true);
+        assert!(rx.try_recv().is_err());
+
+        // Enable DECSET 1004 (FOCUS_IN_OUT).
+        {
+            let mut term = sess.term.lock();
+            let mut proc: ansi::Processor = ansi::Processor::new();
+            proc.advance(&mut *term, b"\x1b[?1004h");
+        }
+        sess.set_focused(false);
+        sess.set_focused(false); // duplicate edge must not re-send
+        sess.set_focused(true);
+        assert_eq!(rx.try_recv().unwrap(), b"\x1b[O");
+        assert_eq!(rx.try_recv().unwrap(), b"\x1b[I");
+        assert!(rx.try_recv().is_err());
     }
 }

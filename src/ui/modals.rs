@@ -130,9 +130,6 @@ impl BresoWorkspace {
             ActiveModal::Broadcast { targets } => self
                 .render_broadcast_modal(&targets, max_w, max_h, cx)
                 .into_any_element(),
-            ActiveModal::Subagents { main_task_id } => self
-                .render_subagents_modal(&main_task_id, max_w, max_h, cx)
-                .into_any_element(),
         };
 
         Some(
@@ -241,7 +238,13 @@ impl BresoWorkspace {
             .flex()
             .flex_col()
             .gap_3()
-            .on_mouse_down(MouseButton::Left, |_, _w, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _w, cx| {
+                    this.dismiss_team_pickers(cx);
+                    cx.stop_propagation();
+                }),
+            )
             .child(
                 div()
                     .flex()
@@ -1054,7 +1057,13 @@ impl BresoWorkspace {
             .flex()
             .flex_col()
             .gap_3()
-            .on_mouse_down(MouseButton::Left, |_, _w, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _w, cx| {
+                    this.dismiss_team_pickers(cx);
+                    cx.stop_propagation();
+                }),
+            )
             .child(
                 div()
                     .flex_shrink_0()
@@ -1519,7 +1528,13 @@ impl BresoWorkspace {
             .flex()
             .flex_col()
             .gap_2p5()
-            .on_mouse_down(MouseButton::Left, |_, _w, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _w, cx| {
+                    this.dismiss_team_pickers(cx);
+                    cx.stop_propagation();
+                }),
+            )
             .child(self.quick_switcher_input.clone())
             .child(list)
     }
@@ -1630,7 +1645,13 @@ impl BresoWorkspace {
             .flex()
             .flex_col()
             .gap_3()
-            .on_mouse_down(MouseButton::Left, |_, _w, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _w, cx| {
+                    this.dismiss_team_pickers(cx);
+                    cx.stop_propagation();
+                }),
+            )
             .child(
                 div()
                     .flex()
@@ -3185,66 +3206,266 @@ impl BresoWorkspace {
                 )
                 .into_any_element(),
 
-            RemoteTransportKind::CustomUrl => div()
-                .p_3()
-                .rounded(px(8.0))
-                .bg(palette::surface())
-                .border_1()
-                .border_color(palette::border())
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(palette::text_muted())
-                                        .child(lang.t("PUBLIC HTTPS URL", "公网访问地址 (HTTPS)")),
-                                )
-                                .child(self.remote_custom_url_input.clone()),
-                        )
-                        .child(
-                            div()
-                                .w(px(120.0))
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(palette::text_muted())
-                                        .child(lang.t("LOCAL PORT", "本机固定端口")),
-                                )
-                                .child(self.remote_local_port_input.clone()),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(palette::text_muted())
-                        .child(if lang.is_zh() {
-                            format!(
-                                "Breso 将固定监听 127.0.0.1:{port_preview}。将你的 frpc / ngrok / Caddy / Nginx 转发到此地址即可（需支持 WebSocket 升级）。"
+            RemoteTransportKind::CustomUrl => {
+                let ssh_projects: Vec<(String, String, String, Option<String>, bool)> = self
+                    .config
+                    .projects
+                    .iter()
+                    .filter_map(|p| match &p.target {
+                        crate::models::WorkspaceTarget::Ssh {
+                            host,
+                            port,
+                            identity_file,
+                            use_keychain_password,
+                            ..
+                        } => {
+                            let host_str = match port {
+                                Some(pt) if *pt != 22 => format!("{host}:{pt}"),
+                                _ => host.clone(),
+                            };
+                            Some((
+                                p.id.clone(),
+                                p.name.clone(),
+                                host_str,
+                                identity_file.clone(),
+                                *use_keychain_password,
+                            ))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+
+                let mut ssh_pills = div().flex().items_center().flex_wrap().gap_1();
+                for (proj_id, name, host_str, id_file, use_kc) in ssh_projects {
+                    ssh_pills = ssh_pills.child(
+                        div()
+                            .id(gpui::SharedString::from(format!("remote-ssh-fill-{proj_id}")))
+                            .px_2()
+                            .py(px(2.0))
+                            .rounded(px(99.0))
+                            .bg(palette::surface_hover())
+                            .border_1()
+                            .border_color(palette::border())
+                            .cursor_pointer()
+                            .text_size(px(10.0))
+                            .text_color(palette::text_secondary())
+                            .hover(|s| {
+                                s.border_color(palette::accent_border())
+                                    .text_color(palette::text_primary())
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _w, cx| {
+                                    let h = host_str.clone();
+                                    let idf = id_file.clone().unwrap_or_default();
+                                    this.remote_ssh_host_input
+                                        .update(cx, |ti, cx| ti.set_text(h, cx));
+                                    this.remote_ssh_identity_input
+                                        .update(cx, |ti, cx| ti.set_text(idf, cx));
+                                    this.remote_ssh_use_keychain = use_kc;
+                                    // Auto-suggest https://<ip-or-host> if public URL is still empty.
+                                    if this
+                                        .remote_custom_url_input
+                                        .read(cx)
+                                        .text()
+                                        .trim()
+                                        .is_empty()
+                                    {
+                                        if let Ok(parsed) =
+                                            crate::remote_ssh::parse_ssh_target_input(
+                                                &host_str, "",
+                                            )
+                                        {
+                                            let bare_host = parsed
+                                                .host
+                                                .rsplit_once('@')
+                                                .map(|(_, h)| h)
+                                                .unwrap_or(&parsed.host);
+                                            let url = format!("https://{bare_host}");
+                                            this.remote_custom_url_input
+                                                .update(cx, |ti, cx| ti.set_text(url, cx));
+                                        }
+                                    }
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }),
                             )
-                        } else {
-                            format!(
-                                "Breso listens on 127.0.0.1:{port_preview}. Forward frpc, ngrok, Caddy, or Nginx to this upstream (with WebSocket Upgrade enabled)."
+                            .child(format!(
+                                "{} · {}",
+                                lang.t("Use SSH", "复用"),
+                                name
+                            )),
+                    );
+                }
+
+                let use_kc = self.remote_ssh_use_keychain;
+                div()
+                    .p_3()
+                    .rounded(px(8.0))
+                    .bg(palette::surface())
+                    .border_1()
+                    .border_color(palette::border())
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(palette::text_muted())
+                                            .child(lang.t(
+                                                "PUBLIC HTTPS URL",
+                                                "公网访问地址 (HTTPS)",
+                                            )),
+                                    )
+                                    .child(self.remote_custom_url_input.clone()),
                             )
-                        }),
-                )
-                .into_any_element(),
+                            .child(
+                                div()
+                                    .w(px(120.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(palette::text_muted())
+                                            .child(lang.t("LOCAL PORT", "本机固定端口")),
+                                    )
+                                    .child(self.remote_local_port_input.clone()),
+                            ),
+                    )
+                    .child(div().h(px(1.0)).w_full().bg(palette::border()))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette::text_secondary())
+                                    .child(lang.t(
+                                        "AUTO SSH REVERSE TUNNEL (VPS, OPTIONAL)",
+                                        "自动托管 SSH 反向隧道（自有 VPS，可选）",
+                                    )),
+                            )
+                            .child(ssh_pills),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(palette::text_muted())
+                                            .child(lang.t("VPS HOST", "VPS 地址 (user@host[:port])")),
+                                    )
+                                    .child(self.remote_ssh_host_input.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(palette::text_muted())
+                                            .child(lang.t(
+                                                "SSH KEY PATH (OPTIONAL)",
+                                                "私钥路径（可选）",
+                                            )),
+                                    )
+                                    .child(self.remote_ssh_identity_input.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1().child(self.remote_ssh_password_input.clone()))
+                            .child(
+                                div()
+                                    .id("remote-ssh-use-keychain-toggle")
+                                    .flex_shrink_0()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .text_size(px(10.5))
+                                    .border_1()
+                                    .border_color(if use_kc {
+                                        palette::accent_border()
+                                    } else {
+                                        palette::border()
+                                    })
+                                    .bg(if use_kc {
+                                        palette::accent_soft()
+                                    } else {
+                                        palette::surface_hover()
+                                    })
+                                    .text_color(if use_kc {
+                                        palette::accent()
+                                    } else {
+                                        palette::text_secondary()
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _w, cx| {
+                                            this.remote_ssh_use_keychain =
+                                                !this.remote_ssh_use_keychain;
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(if use_kc {
+                                        lang.t("Keychain: ON", "钥匙串密码: 开")
+                                    } else {
+                                        lang.t("Keychain: OFF", "钥匙串密码: 关")
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(palette::text_muted())
+                            .child(if lang.is_zh() {
+                                format!(
+                                    "填了 VPS 地址后，Breso 会自动托管 `ssh -R 127.0.0.1:{port_preview}:127.0.0.1:{port_preview}` 并在断线时重连（无需脚本）；留空则沿用外部 frpc / ngrok / Caddy。"
+                                )
+                            } else {
+                                format!(
+                                    "When VPS host is set, Breso manages `ssh -R 127.0.0.1:{port_preview}:127.0.0.1:{port_preview}` with auto-reconnect (no external script needed). Leave blank for external frpc/ngrok/Caddy."
+                                )
+                            }),
+                    )
+                    .into_any_element()
+            }
         };
 
         let live_status_note = self.remote_control.as_ref().map(|rc| {
@@ -3692,7 +3913,13 @@ impl BresoWorkspace {
             .flex()
             .flex_col()
             .gap_3()
-            .on_mouse_down(MouseButton::Left, |_, _w, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _w, cx| {
+                    this.dismiss_team_pickers(cx);
+                    cx.stop_propagation();
+                }),
+            )
             .child(
                 div()
                     .text_size(px(14.0))
@@ -3767,7 +3994,13 @@ impl BresoWorkspace {
             .flex()
             .flex_col()
             .gap_3()
-            .on_mouse_down(MouseButton::Left, |_, _w, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _w, cx| {
+                    this.dismiss_team_pickers(cx);
+                    cx.stop_propagation();
+                }),
+            )
             .child(
                 div()
                     .text_size(px(14.0))
@@ -3904,7 +4137,13 @@ impl BresoWorkspace {
             .flex()
             .flex_col()
             .gap_3()
-            .on_mouse_down(MouseButton::Left, |_, _w, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _w, cx| {
+                    this.dismiss_team_pickers(cx);
+                    cx.stop_propagation();
+                }),
+            )
             .child(
                 div()
                     .text_size(px(14.0))
@@ -4309,7 +4548,13 @@ impl BresoWorkspace {
             .flex()
             .flex_col()
             .gap_3()
-            .on_mouse_down(MouseButton::Left, |_, _w, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _w, cx| {
+                    this.dismiss_team_pickers(cx);
+                    cx.stop_propagation();
+                }),
+            )
             .child(
                 div()
                     .flex()
@@ -4888,7 +5133,13 @@ impl BresoWorkspace {
             .flex()
             .flex_col()
             .gap_3()
-            .on_mouse_down(MouseButton::Left, |_, _w, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _w, cx| {
+                    this.dismiss_team_pickers(cx);
+                    cx.stop_propagation();
+                }),
+            )
             .child(
                 div()
                     .flex()

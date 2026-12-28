@@ -477,6 +477,7 @@ impl RemoteControlHandle {
         let tunnel_bg = Arc::clone(&tunnel);
         let custom_public_url = config.custom_public_url.clone();
         let cloudflare_token = config.cloudflare_tunnel_token.clone();
+        let custom_ssh = CustomSshTunnelSpec::from_config(config);
         std::thread::Builder::new()
             .name("breso-remote-tunnel".to_string())
             .spawn(move || {
@@ -485,6 +486,7 @@ impl RemoteControlHandle {
                     local_port,
                     custom_public_url,
                     cloudflare_token,
+                    custom_ssh,
                     shared_tun,
                     tunnel_bg,
                 );
@@ -755,11 +757,105 @@ enum TunnelAttemptOutcome {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomSshTunnelSpec {
+    pub host: String,
+    pub identity: Option<String>,
+    pub remote_port: u16,
+    pub use_keychain: bool,
+}
+
+impl CustomSshTunnelSpec {
+    pub fn from_config(config: &RemoteControlConfig) -> Option<Self> {
+        let host = config
+            .custom_ssh_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_string();
+        let identity = config
+            .custom_ssh_identity
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        Some(Self {
+            host,
+            identity,
+            remote_port: config.effective_custom_ssh_remote_port(),
+            use_keychain: config.custom_ssh_use_keychain,
+        })
+    }
+}
+
+/// Builds validated OpenSSH reverse-tunnel arguments (`ssh -T -N -R 127.0.0.1:<r>:127.0.0.1:<l>`).
+pub fn build_custom_ssh_args(
+    spec: &CustomSshTunnelSpec,
+    local_port: u16,
+) -> Result<(Vec<String>, String), String> {
+    let parsed = crate::remote_ssh::parse_ssh_target_input(&spec.host, "")?;
+    let account = format!("ssh:{}:{}", parsed.host, parsed.port.unwrap_or(22));
+    let mut args = vec![
+        "-T".to_string(),
+        "-N".to_string(),
+        "-o".to_string(),
+        "ConnectTimeout=12".to_string(),
+        "-o".to_string(),
+        "StrictHostKeyChecking=accept-new".to_string(),
+        "-o".to_string(),
+        "ExitOnForwardFailure=yes".to_string(),
+        "-o".to_string(),
+        "ServerAliveInterval=30".to_string(),
+        "-o".to_string(),
+        "ServerAliveCountMax=3".to_string(),
+    ];
+    if spec.use_keychain {
+        args.push("-o".to_string());
+        args.push("BatchMode=no".to_string());
+        args.push("-o".to_string());
+        args.push("NumberOfPasswordPrompts=1".to_string());
+    } else {
+        args.push("-o".to_string());
+        args.push("BatchMode=yes".to_string());
+    }
+    if let Some(port) = parsed.port {
+        args.push("-p".to_string());
+        args.push(port.to_string());
+    }
+    if let Some(ref id_raw) = spec.identity {
+        let trimmed = id_raw.trim();
+        if trimmed.starts_with('-') || trimmed.contains('\n') || trimmed.contains('\r') {
+            return Err("Invalid SSH identity file path".to_string());
+        }
+        let expanded = if let Some(rest) = trimmed
+            .strip_prefix("~/")
+            .or_else(|| trimmed.strip_prefix("~\\"))
+        {
+            dirs::home_dir()
+                .map(|h| h.join(rest).to_string_lossy().into_owned())
+                .unwrap_or_else(|| trimmed.to_string())
+        } else {
+            trimmed.to_string()
+        };
+        args.push("-i".to_string());
+        args.push(expanded);
+    }
+    args.push("-R".to_string());
+    args.push(format!(
+        "127.0.0.1:{}:127.0.0.1:{local_port}",
+        spec.remote_port
+    ));
+    args.push("--".to_string());
+    args.push(parsed.host);
+    Ok((args, account))
+}
+
 fn establish_selected_tunnel(
     transport: RemoteTransportKind,
     local_port: u16,
     custom_public_url: Option<String>,
     cloudflare_token: Option<String>,
+    custom_ssh: Option<CustomSshTunnelSpec>,
     shared: Arc<ServerShared>,
     tunnel: Arc<Mutex<TunnelGuard>>,
 ) {
@@ -780,7 +876,13 @@ fn establish_selected_tunnel(
             );
         }
         RemoteTransportKind::CustomUrl => {
-            establish_custom_url_tunnel(custom_public_url, &shared);
+            establish_custom_url_tunnel(
+                local_port,
+                custom_public_url,
+                custom_ssh,
+                &shared,
+                &tunnel,
+            );
         }
     }
 }
@@ -1128,7 +1230,13 @@ fn sleep_with_stop(shared: &Arc<ServerShared>, duration: Duration) -> bool {
     !shared.stop.load(Ordering::Acquire)
 }
 
-fn establish_custom_url_tunnel(custom_public_url: Option<String>, shared: &Arc<ServerShared>) {
+fn establish_custom_url_tunnel(
+    local_port: u16,
+    custom_public_url: Option<String>,
+    custom_ssh: Option<CustomSshTunnelSpec>,
+    shared: &Arc<ServerShared>,
+    tunnel: &Arc<Mutex<TunnelGuard>>,
+) {
     let url = custom_public_url
         .as_deref()
         .map(|s| s.trim().trim_end_matches('/').to_string())
@@ -1141,8 +1249,156 @@ fn establish_custom_url_tunnel(custom_public_url: Option<String>, shared: &Arc<S
         );
         return;
     }
-    set_status_hint(shared, RemoteStatusHint::LivePublic);
-    set_running_url(shared, url);
+
+    let Some(spec) = custom_ssh else {
+        set_status_hint(shared, RemoteStatusHint::LivePublic);
+        set_running_url(shared, url);
+        return;
+    };
+
+    let (args, keychain_account) = match build_custom_ssh_args(&spec, local_port) {
+        Ok(v) => v,
+        Err(e) => {
+            set_error(shared, RemoteErrorKind::ConfigRequired, format!("ssh: {e}"));
+            return;
+        }
+    };
+
+    let mut backoff_secs = 2u64;
+    let mut ever_connected = false;
+    while !shared.stop.load(Ordering::Acquire) {
+        set_status_hint(shared, RemoteStatusHint::ConnectingTunnel);
+        let mut cmd = platform::background_command("ssh");
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        if spec.use_keychain {
+            crate::remote_ssh::apply_ssh_askpass_account_cmd(&mut cmd, &keychain_account);
+        }
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                set_error(
+                    shared,
+                    RemoteErrorKind::SetupFailed,
+                    format!("ssh: failed launching OpenSSH ({e})"),
+                );
+                return;
+            }
+        };
+        let stderr_buf: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let stderr_handle = child.stderr.take().map(|stderr| {
+            let buf = Arc::clone(&stderr_buf);
+            std::thread::spawn(move || {
+                let reader = BufReader::new(stderr);
+                for line in reader.lines().map_while(Result::ok) {
+                    let t = line.trim().to_string();
+                    if !t.is_empty() {
+                        if let Ok(mut g) = buf.lock() {
+                            if g.len() < 20 {
+                                g.push(t);
+                            }
+                        }
+                    }
+                }
+            })
+        });
+        if let Ok(mut g) = tunnel.lock() {
+            g.child = Some(child);
+        }
+
+        // Wait up to ~12s for SSH tunnel + public HTTPS `/api/health` to come online.
+        let mut reached = false;
+        let mut exited_early = false;
+        let mut last_health_err = String::new();
+        for attempt in 0..8 {
+            if shared.stop.load(Ordering::Acquire) {
+                kill_tunnel_child(tunnel);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(if attempt == 0 { 900 } else { 1100 }));
+            let done = tunnel
+                .lock()
+                .ok()
+                .and_then(|mut g| g.child.as_mut().and_then(|c| c.try_wait().ok().flatten()))
+                .is_some();
+            if done {
+                exited_early = true;
+                break;
+            }
+            match verify_public_url_reachable(&url) {
+                Ok(()) => {
+                    reached = true;
+                    break;
+                }
+                Err(e) => last_health_err = e,
+            }
+        }
+
+        if reached {
+            ever_connected = true;
+            backoff_secs = 2;
+            set_status_hint(shared, RemoteStatusHint::LivePublic);
+            set_running_url(shared, url.clone());
+            // Keep monitoring child until stop or drop.
+            while !shared.stop.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(800));
+                let done = tunnel
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.child.as_mut().and_then(|c| c.try_wait().ok().flatten()))
+                    .is_some();
+                if done {
+                    break;
+                }
+            }
+            kill_tunnel_child(tunnel);
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
+            if shared.stop.load(Ordering::Acquire) {
+                return;
+            }
+            log::warn!("Managed VPS SSH tunnel dropped; reconnecting...");
+            set_status_hint(shared, RemoteStatusHint::ConnectingTunnel);
+            if let Ok(mut p) = shared.phase.lock() {
+                *p = RemoteServerPhase::Starting;
+            }
+        } else {
+            kill_tunnel_child(tunnel);
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
+            if !ever_connected {
+                let diag = if exited_early {
+                    stderr_buf
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.last().cloned())
+                        .unwrap_or_else(|| "SSH exited before tunnel was ready".to_string())
+                } else if !last_health_err.is_empty() {
+                    format!("VPS reachable check failed ({last_health_err})")
+                } else {
+                    "VPS tunnel timed out".to_string()
+                };
+                set_error(
+                    shared,
+                    RemoteErrorKind::SetupFailed,
+                    format!("ssh: {}", truncate_diag(&diag, 120)),
+                );
+                return;
+            }
+        }
+
+        for _ in 0..(backoff_secs * 5) {
+            if shared.stop.load(Ordering::Acquire) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        backoff_secs = (backoff_secs * 2).min(10);
+    }
 }
 
 fn kill_tunnel_child(tunnel: &Arc<Mutex<TunnelGuard>>) {
@@ -3164,6 +3420,57 @@ mod tests {
         assert_eq!(cfg.effective_fixed_local_port(), 41900);
         cfg.custom_local_port = Some(43210);
         assert_eq!(cfg.effective_fixed_local_port(), 43210);
+    }
+
+    #[test]
+    fn builds_managed_vps_ssh_reverse_tunnel_args_safely() {
+        let spec = CustomSshTunnelSpec {
+            host: "root@203.0.113.10:2222".to_string(),
+            identity: Some("~/.ssh/id_ed25519".to_string()),
+            remote_port: 41900,
+            use_keychain: true,
+        };
+        let (args, account) = build_custom_ssh_args(&spec, 41900).unwrap();
+        assert_eq!(account, "ssh:root@203.0.113.10:2222");
+        assert!(args.contains(&"BatchMode=no".to_string()));
+        assert!(args.contains(&"NumberOfPasswordPrompts=1".to_string()));
+        assert!(args.contains(&"-p".to_string()));
+        assert!(args.contains(&"2222".to_string()));
+        assert!(args.contains(&"-R".to_string()));
+        assert!(args.contains(&"127.0.0.1:41900:127.0.0.1:41900".to_string()));
+        let dash_pos = args.iter().position(|a| a == "--").unwrap();
+        assert_eq!(
+            args.get(dash_pos + 1).map(String::as_str),
+            Some("root@203.0.113.10")
+        );
+
+        // Key-only mode uses BatchMode=yes so it never blocks on password prompts.
+        let key_spec = CustomSshTunnelSpec {
+            host: "root@203.0.113.10".to_string(),
+            identity: None,
+            remote_port: 42000,
+            use_keychain: false,
+        };
+        let (key_args, key_acct) = build_custom_ssh_args(&key_spec, 41900).unwrap();
+        assert_eq!(key_acct, "ssh:root@203.0.113.10:22");
+        assert!(key_args.contains(&"BatchMode=yes".to_string()));
+        assert!(key_args.contains(&"127.0.0.1:42000:127.0.0.1:41900".to_string()));
+
+        // Leading dash injection rejected both directly and after `ssh://` scheme stripping.
+        let bad = CustomSshTunnelSpec {
+            host: "-oProxyCommand=bad".to_string(),
+            identity: None,
+            remote_port: 41900,
+            use_keychain: false,
+        };
+        assert!(build_custom_ssh_args(&bad, 41900).is_err());
+        let bad_scheme = CustomSshTunnelSpec {
+            host: "ssh://-oProxyCommand=bad".to_string(),
+            identity: None,
+            remote_port: 41900,
+            use_keychain: false,
+        };
+        assert!(build_custom_ssh_args(&bad_scheme, 41900).is_err());
     }
 
     #[test]

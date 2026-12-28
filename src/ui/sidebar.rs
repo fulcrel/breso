@@ -22,7 +22,7 @@ impl BresoWorkspace {
         let lang = self.config.language;
         let chrome = self.chrome();
         let compact = self.config.sidebar_density == "compact";
-        let all_sessions = self.all_session_infos();
+        let all_sessions: Vec<SessionInfo> = self.all_session_infos();
         let filter_q = self.sidebar_filter.trim().to_lowercase();
         let all_waiting_sessions: Vec<SessionInfo> = all_sessions
             .iter()
@@ -52,20 +52,9 @@ impl BresoWorkspace {
             .filter(|s| s.status == SessionStatus::Running)
             .count();
 
-        // Hide bound post-turn subagent sessions from top-level rows; they render nested
-        // beneath their parent main task directly in the project tree.
-        let bound_subagent_sids: std::collections::HashSet<String> = self
-            .subagent_sets
-            .iter()
-            .flat_map(|set| set.bound_sessions.values().cloned())
-            .collect();
-
         // Group sessions by project_id preserving task order
         let mut sessions_by_project: HashMap<String, Vec<SessionInfo>> = HashMap::new();
         for s in all_sessions {
-            if bound_subagent_sids.contains(&s.id) {
-                continue;
-            }
             sessions_by_project
                 .entry(s.project_id.clone())
                 .or_default()
@@ -1142,10 +1131,6 @@ impl BresoWorkspace {
                         task_tree = task_tree
                             .child(self.render_team_member_nested_row(&run, member, chrome, cx));
                     }
-                } else if self.task_supports_subagents(&s.id, &s.agent_id) {
-                    for sa_row in self.render_subagent_nested_rows(&s.id, chrome, cx) {
-                        task_tree = task_tree.child(sa_row);
-                    }
                 }
             }
 
@@ -1450,64 +1435,6 @@ impl BresoWorkspace {
                                     .child("⑂"),
                             )
                         })
-                        .when_some(
-                            self.task_supports_subagents(&s.id, &s.agent_id)
-                                .then(|| self.subagent_pill_summary(&s.id))
-                                .flatten(),
-                            |d, (total, running, has_issue, paused)| {
-                                let expanded = self.expanded_subagent_tasks.contains(&s.id);
-                                let tid_toggle = s.id.clone();
-                                let arrow = if expanded { "▾" } else { "▸" };
-                                let label = if running > 0 {
-                                    format!("{arrow} {running}/{total}")
-                                } else if has_issue {
-                                    format!("{arrow} {total}!")
-                                } else if paused {
-                                    if self.config.language.is_zh() {
-                                        format!("{arrow} {total} 手动")
-                                    } else {
-                                        format!("{arrow} {total} manual")
-                                    }
-                                } else {
-                                    format!("{arrow} {total}")
-                                };
-                                let tokens = chrome.status_tokens();
-                                let (bg, fg) = if running > 0 || has_issue {
-                                    (tokens.attention_soft, tokens.attention)
-                                } else if paused {
-                                    (chrome.surface, chrome.text_muted)
-                                } else if expanded {
-                                    (chrome.accent_soft, chrome.accent)
-                                } else {
-                                    (chrome.surface_hover, chrome.text_muted)
-                                };
-                                d.child(
-                                    div()
-                                        .px_1()
-                                        .py(px(1.0))
-                                        .rounded(px(4.0))
-                                        .bg(bg)
-                                        .cursor_pointer()
-                                        .text_size(px(9.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(fg)
-                                        .hover(|st| st.opacity(0.85))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _w, cx| {
-                                                if !this.expanded_subagent_tasks.remove(&tid_toggle)
-                                                {
-                                                    this.expanded_subagent_tasks
-                                                        .insert(tid_toggle.clone());
-                                                }
-                                                cx.notify();
-                                                cx.stop_propagation();
-                                            }),
-                                        )
-                                        .child(label),
-                                )
-                            },
-                        )
                         .child(
                             div()
                                 .px_1()
@@ -1827,13 +1754,17 @@ impl BresoWorkspace {
         let lang = self.config.language;
         let sid_ren = s.id.clone();
         let title_ren = s.title.clone();
+        let sid_resume = s.id.clone();
         let sid_res = s.id.clone();
         let sid_cls = s.id.clone();
 
-        let supports_subagents = self.task_supports_subagents(&s.id, &s.agent_id);
-        let sid_sa = s.id.clone();
-        let menu_w = 176.0;
-        let menu_h = if supports_subagents { 142.0 } else { 104.0 };
+        let is_team_parent = self.team_runs.iter().any(|r| r.id == s.id);
+        let can_restart_resume = !is_team_parent && s.agent_id != "shell";
+        let can_restart_fresh = !is_team_parent;
+        let menu_w = 196.0;
+        let menu_h = 76.0
+            + if can_restart_resume { 28.0 } else { 0.0 }
+            + if can_restart_fresh { 28.0 } else { 0.0 };
         let (left, top) = compute_clamped_menu_origin(
             f32::from(pos.x),
             f32::from(pos.y),
@@ -1859,47 +1790,45 @@ impl BresoWorkspace {
             .gap(px(1.0))
             .on_mouse_down(MouseButton::Left, |_, _w, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _w, cx| cx.stop_propagation());
-        if supports_subagents {
-            menu = menu
-                .child(context_menu_item(
-                    lang.t("Subagents…", "后置 Subagents…"),
-                    false,
-                    cx.listener(move |this, _, _w, cx| {
-                        this.open_subagents_modal(&sid_sa, cx);
-                        cx.stop_propagation();
-                    }),
-                ))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .my_1()
-                        .h(px(1.0))
-                        .w_full()
-                        .bg(palette::border()),
-                );
-        }
-        menu.child(context_menu_item(
+        menu = menu.child(context_menu_item(
             lang.t("Rename Task", "重命名任务"),
             false,
             cx.listener(move |this, _, window, cx| {
                 this.begin_rename_session(&sid_ren, &title_ren, window, cx);
                 cx.stop_propagation();
             }),
-        ))
-        .child(context_menu_item(
-            lang.t("Restart Fresh (New Chat)", "全新重启（新对话）"),
-            false,
-            cx.listener(move |this, _, window, cx| {
-                this.resume_session(
-                    &sid_res,
-                    crate::ui::workspace::ResumeMode::RestartFresh,
-                    window,
-                    cx,
-                );
-                cx.stop_propagation();
-            }),
-        ))
-        .child(
+        ));
+        if can_restart_resume {
+            menu = menu.child(context_menu_item(
+                lang.t("Restart (Resume Chat)", "重启（恢复当前对话）"),
+                false,
+                cx.listener(move |this, _, window, cx| {
+                    this.resume_session(
+                        &sid_resume,
+                        crate::ui::workspace::ResumeMode::RestartResume,
+                        window,
+                        cx,
+                    );
+                    cx.stop_propagation();
+                }),
+            ));
+        }
+        if can_restart_fresh {
+            menu = menu.child(context_menu_item(
+                lang.t("Restart Fresh (New Chat)", "全新重启（新对话）"),
+                false,
+                cx.listener(move |this, _, window, cx| {
+                    this.resume_session(
+                        &sid_res,
+                        crate::ui::workspace::ResumeMode::RestartFresh,
+                        window,
+                        cx,
+                    );
+                    cx.stop_propagation();
+                }),
+            ));
+        }
+        menu.child(
             div()
                 .flex_shrink_0()
                 .my_1()

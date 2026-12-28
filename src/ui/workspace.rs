@@ -212,9 +212,6 @@ pub enum ActiveModal {
     Broadcast {
         targets: Vec<String>,
     },
-    Subagents {
-        main_task_id: String,
-    },
 }
 
 #[derive(Clone, Debug)]
@@ -328,17 +325,6 @@ pub struct BresoWorkspace {
     /// Fingerprint of Team/member states to refresh Sidebar/Mission Control previews on changes.
     pub team_ui_fingerprint: String,
 
-    // Cross-harness Post-Turn Subagents (Fan-Out -> Gather -> Return-Once)
-    pub subagent_sets: Vec<crate::core::post_turn::TaskSubagentSet>,
-    pub subagent_name_input: Entity<TextInput>,
-    pub subagent_model_input: Entity<TextInput>,
-    pub subagent_prompt_input: Entity<TextInput>,
-    pub subagent_draft_agent: String,
-    pub subagent_agent_picker: bool,
-    pub expanded_subagent_tasks: HashSet<String>,
-    /// Live cancellation flags for running headless post-turn subagent subprocesses.
-    pub subagent_cancel_flags: HashMap<String, Arc<std::sync::atomic::AtomicBool>>,
-
     // Sidebar state
     pub sidebar_open: bool,
     pub sidebar_filter_input: Entity<TextInput>,
@@ -425,6 +411,10 @@ pub struct BresoWorkspace {
     pub remote_custom_url_input: Entity<TextInput>,
     pub remote_cf_token_input: Entity<TextInput>,
     pub remote_local_port_input: Entity<TextInput>,
+    pub remote_ssh_host_input: Entity<TextInput>,
+    pub remote_ssh_identity_input: Entity<TextInput>,
+    pub remote_ssh_password_input: Entity<TextInput>,
+    pub remote_ssh_use_keychain: bool,
     pub remote_tailscale_probe: Option<TailscaleProbeResult>,
     pub remote_tailscale_probing: bool,
     last_remote_devices_gen: u64,
@@ -503,6 +493,7 @@ impl BresoWorkspace {
                     resolved_path: None,
                 })
                 .collect(),
+            discovered_models: HashMap::new(),
         };
 
         let weak_resume = cx.weak_entity();
@@ -673,14 +664,16 @@ impl BresoWorkspace {
             workflow_model_inputs.push(cx.new(|cx| {
                 TextInput::new(model_placeholder, cx)
                     .with_font_size(11.5)
-                    .on_submit(move |_val, window, cx| {
+                    .on_submit(move |_val, _window, cx| {
                         let _ = weak_m_sub.update(cx, |this, cx| {
-                            this.submit_team_modal(window, cx);
+                            this.dismiss_team_pickers(cx);
                         });
                     })
                     .on_escape(move |window, cx| {
                         let _ = weak_m_esc.update(cx, |this, cx| {
-                            this.close_modal(window, cx);
+                            if !this.dismiss_team_pickers(cx) {
+                                this.close_modal(window, cx);
+                            }
                         });
                     })
             }));
@@ -698,14 +691,16 @@ impl BresoWorkspace {
             swarm_role_models.push(cx.new(|cx| {
                 TextInput::new(swarm_model_placeholder, cx)
                     .with_font_size(11.5)
-                    .on_submit(move |_val, window, cx| {
+                    .on_submit(move |_val, _window, cx| {
                         let _ = weak_m_sub.update(cx, |this, cx| {
-                            this.submit_team_modal(window, cx);
+                            this.dismiss_team_pickers(cx);
                         });
                     })
                     .on_escape(move |window, cx| {
                         let _ = weak_m_esc.update(cx, |this, cx| {
-                            this.close_modal(window, cx);
+                            if !this.dismiss_team_pickers(cx) {
+                                this.close_modal(window, cx);
+                            }
                         });
                     })
             }));
@@ -715,14 +710,16 @@ impl BresoWorkspace {
         let swarm_model_input = cx.new(|cx| {
             TextInput::new(swarm_model_placeholder, cx)
                 .with_font_size(11.5)
-                .on_submit(move |_val, window, cx| {
+                .on_submit(move |_val, _window, cx| {
                     let _ = weak_sm_sub.update(cx, |this, cx| {
-                        this.submit_team_modal(window, cx);
+                        this.dismiss_team_pickers(cx);
                     });
                 })
                 .on_escape(move |window, cx| {
                     let _ = weak_sm_esc.update(cx, |this, cx| {
-                        this.close_modal(window, cx);
+                        if !this.dismiss_team_pickers(cx) {
+                            this.close_modal(window, cx);
+                        }
                     });
                 })
         });
@@ -1194,7 +1191,6 @@ impl BresoWorkspace {
                     weak_team_tick
                         .update(app, |this, cx| {
                             this.tick_team_runs(window, cx);
-                            this.tick_post_turn_subagents(window, cx);
                         })
                         .is_ok()
                 });
@@ -1224,7 +1220,17 @@ impl BresoWorkspace {
             this.window_is_active = active;
             if active {
                 if let Some(sid) = this.active_session_id.clone() {
-                    if this
+                    if this.view_mode == WorkspaceViewMode::Terminal
+                        && matches!(this.modal, ActiveModal::None)
+                        && this.should_auto_dismiss_on_select(&sid)
+                    {
+                        if let Some(sess) = this.sessions.get(&sid) {
+                            if sess.info_snapshot().status == SessionStatus::Attention {
+                                sess.acknowledge_attention();
+                                this.notified_attention_sessions.remove(&sid);
+                            }
+                        }
+                    } else if this
                         .sessions
                         .get(&sid)
                         .is_some_and(|s| s.info_snapshot().status == SessionStatus::Attention)
@@ -1338,20 +1344,43 @@ impl BresoWorkspace {
             ti.set_text(initial_remote_port, cx);
             ti
         });
-        let first_session_id = tasks.first().map(|t| t.id.clone());
-        let mut subagent_sets = crate::core::post_turn::load_sets();
-        crate::core::post_turn::normalize_loaded_sets(&mut subagent_sets);
-        let subagent_name_input =
-            cx.new(|cx| TextInput::new("Name (e.g. Plan Check)", cx).with_font_size(11.5));
-        let subagent_model_input =
-            cx.new(|cx| TextInput::new("Model (optional)", cx).with_font_size(11.5));
-        let subagent_prompt_input = cx.new(|cx| {
+        let initial_remote_ssh_host = config
+            .remote_control
+            .custom_ssh_host
+            .clone()
+            .unwrap_or_default();
+        let remote_ssh_host_input = cx.new(|cx| {
+            let mut ti = TextInput::new("user@vps.example.com (optional)", cx).with_font_size(11.5);
+            if !initial_remote_ssh_host.is_empty() {
+                ti.set_text(initial_remote_ssh_host, cx);
+            }
+            ti
+        });
+        let initial_remote_ssh_identity = config
+            .remote_control
+            .custom_ssh_identity
+            .clone()
+            .unwrap_or_default();
+        let remote_ssh_identity_input = cx.new(|cx| {
+            let mut ti = TextInput::new("~/.ssh/id_ed25519 (optional)", cx).with_font_size(11.5);
+            if !initial_remote_ssh_identity.is_empty() {
+                ti.set_text(initial_remote_ssh_identity, cx);
+            }
+            ti
+        });
+        let remote_ssh_password_input = cx.new(|cx| {
             TextInput::new(
-                "Instructions (blank = read-only check of assumptions, risks & edge cases)",
+                format!(
+                    "Password -> {} (optional)",
+                    platform::keychain_display_name()
+                ),
                 cx,
             )
             .with_font_size(11.5)
+            .with_masked(true)
         });
+        let remote_ssh_use_keychain = config.remote_control.custom_ssh_use_keychain;
+        let first_session_id = tasks.first().map(|t| t.id.clone());
         let initial_available: Vec<String> = config
             .agents
             .iter()
@@ -1408,14 +1437,6 @@ impl BresoWorkspace {
             swarm_model_picker: false,
             team_board_input,
             team_ui_fingerprint: String::new(),
-            subagent_sets,
-            subagent_name_input,
-            subagent_model_input,
-            subagent_prompt_input,
-            subagent_draft_agent: String::new(),
-            subagent_agent_picker: false,
-            expanded_subagent_tasks: HashSet::new(),
-            subagent_cancel_flags: HashMap::new(),
             sidebar_open: true,
             sidebar_filter_input,
             sidebar_filter: String::new(),
@@ -1488,6 +1509,10 @@ impl BresoWorkspace {
             remote_custom_url_input,
             remote_cf_token_input,
             remote_local_port_input,
+            remote_ssh_host_input,
+            remote_ssh_identity_input,
+            remote_ssh_password_input,
+            remote_ssh_use_keychain,
             remote_tailscale_probe: None,
             remote_tailscale_probing: false,
             last_remote_devices_gen: 0,
@@ -1849,8 +1874,9 @@ impl BresoWorkspace {
             .iter()
             .map(|p| (p.id.clone(), p.name.clone()))
             .collect();
+        let visible_sessions: Vec<SessionInfo> = self.all_session_infos();
         crate::ui::mission_control::build_mission_board(
-            self.all_session_infos(),
+            visible_sessions,
             &digests,
             self.mission_filter,
             waiting_only,
@@ -1893,8 +1919,14 @@ impl BresoWorkspace {
             .is_none_or(|r| r.status == team::TeamStatus::Completed)
     }
 
+    fn is_team_owned_session(&self, session_id: &str) -> bool {
+        self.team_runs
+            .iter()
+            .any(|r| r.id == session_id || r.members.iter().any(|m| m.task_id == session_id))
+    }
+
     fn should_auto_dismiss_on_select(&self, session_id: &str) -> bool {
-        if self.team_runs.iter().any(|r| r.id == session_id) {
+        if self.is_team_owned_session(session_id) {
             return false;
         }
         let Some(sess) = self.sessions.get(session_id) else {
@@ -1925,6 +1957,18 @@ impl BresoWorkspace {
         self.view_mode = mode;
         if mode != WorkspaceViewMode::Terminal {
             self.mission_focus_id = self.visible_mission_session_ids().first().cloned();
+        } else if matches!(self.modal, ActiveModal::None) {
+            if let Some(sid) = self.active_session_id.clone() {
+                if self.should_auto_dismiss_on_select(&sid) {
+                    if let Some(sess) = self.sessions.get(&sid) {
+                        if sess.info_snapshot().status == SessionStatus::Attention {
+                            sess.acknowledge_attention();
+                            self.notified_attention_sessions.remove(&sid);
+                            cx.dismiss_system_notification(&sid).detach();
+                        }
+                    }
+                }
+            }
         }
         let fh = if mode == WorkspaceViewMode::Terminal {
             self.terminal_view.read(cx).focus_handle(cx)
@@ -2627,11 +2671,22 @@ impl BresoWorkspace {
         self.tasks.retain(|t| t.project_id != project_id);
         self.config.projects.retain(|p| p.id != project_id);
         if let Some(account) = removed_keychain_account {
-            let still_used = self
-                .config
-                .projects
-                .iter()
-                .any(|p| p.target.keychain_account().as_deref() == Some(account.as_str()));
+            let used_by_remote_vps = self.config.remote_control.custom_ssh_use_keychain
+                && self
+                    .config
+                    .remote_control
+                    .custom_ssh_host
+                    .as_deref()
+                    .and_then(|raw| crate::remote_ssh::parse_ssh_target_input(raw, "").ok())
+                    .map(|p| format!("ssh:{}:{}", p.host, p.port.unwrap_or(22)))
+                    .as_deref()
+                    == Some(account.as_str());
+            let still_used = used_by_remote_vps
+                || self
+                    .config
+                    .projects
+                    .iter()
+                    .any(|p| p.target.keychain_account().as_deref() == Some(account.as_str()));
             if !still_used {
                 let _ = platform::delete_secret(&account);
             }
@@ -3233,35 +3288,6 @@ impl BresoWorkspace {
             initial_command,
             use_worktree,
             None,
-            extra_args,
-            activate,
-            window,
-            cx,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn create_task_session_with_cwd(
-        &mut self,
-        project_id: &str,
-        agent_id: &str,
-        launch_mode: LaunchMode,
-        custom_title_raw: Option<String>,
-        initial_command: Option<String>,
-        override_cwd: Option<String>,
-        extra_args: Vec<String>,
-        activate: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<String> {
-        self.create_task_session_inner(
-            project_id,
-            agent_id,
-            launch_mode,
-            custom_title_raw,
-            initial_command,
-            false,
-            override_cwd,
             extra_args,
             activate,
             window,
@@ -4229,7 +4255,6 @@ impl BresoWorkspace {
             .any(|p| !p.pinned && !active_pids.contains(&p.id) && !p.collapsed);
 
         if idle_projects_open {
-            self.expanded_subagent_tasks.clear();
             for p in &mut self.config.projects {
                 if !p.pinned && !active_pids.contains(&p.id) {
                     p.collapsed = true;
@@ -4351,6 +4376,26 @@ impl BresoWorkspace {
         });
         let lang = self.config.language;
         for (sid, info) in infos {
+            let is_currently_viewed = self.view_mode == WorkspaceViewMode::Terminal
+                && self.window_is_active
+                && matches!(self.modal, ActiveModal::None)
+                && self.active_session_id.as_deref() == Some(sid.as_str());
+            // Auto-acknowledge non-Approval completion/heuristic notices watched live in the
+            // foreground (excluding Team member sessions so `tick_team_runs` observes TurnFinished
+            // and auto-advances Workflow stages / Swarm coordinators deterministically).
+            if is_currently_viewed
+                && info.status == SessionStatus::Attention
+                && !self.is_team_owned_session(&sid)
+            {
+                if let Some(sess) = self.sessions.get(&sid) {
+                    if sess.digest().attention_kind != Some(crate::models::AttentionKind::Approval)
+                    {
+                        sess.acknowledge_attention();
+                        self.notified_attention_sessions.remove(&sid);
+                        continue;
+                    }
+                }
+            }
             let proj_name = self
                 .config
                 .projects
@@ -4359,8 +4404,6 @@ impl BresoWorkspace {
                 .map(|p| p.name.clone())
                 .unwrap_or_else(|| "Breso".to_string());
 
-            let is_currently_viewed =
-                self.window_is_active && self.active_session_id.as_deref() == Some(sid.as_str());
             let already_notified = self.notified_attention_sessions.contains(&sid);
             match notifications::evaluate_attention_notification(
                 self.config.desktop_notifications,
@@ -4494,7 +4537,7 @@ impl BresoWorkspace {
         }
     }
 
-    fn sync_companion_to_active(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn sync_companion_to_active(&mut self, cx: &mut Context<Self>) {
         self.sync_companion_to_active_with_spawn(true, cx);
     }
 
@@ -5217,6 +5260,41 @@ impl BresoWorkspace {
                     .to_string());
             }
             self.config.remote_control.custom_local_port = Some(port);
+        }
+
+        let ssh_host_txt = self
+            .remote_ssh_host_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        if ssh_host_txt.is_empty() {
+            self.config.remote_control.custom_ssh_host = None;
+            self.config.remote_control.custom_ssh_identity = None;
+            self.config.remote_control.custom_ssh_use_keychain = false;
+        } else {
+            let parsed = remote_ssh::parse_ssh_target_input(&ssh_host_txt, "")?;
+            self.config.remote_control.custom_ssh_host = Some(ssh_host_txt.clone());
+            let id_txt = self
+                .remote_ssh_identity_input
+                .read(cx)
+                .text()
+                .trim()
+                .to_string();
+            self.config.remote_control.custom_ssh_identity = if id_txt.is_empty() {
+                None
+            } else {
+                Some(id_txt)
+            };
+            let pw_txt = self.remote_ssh_password_input.read(cx).text().to_string();
+            if !pw_txt.is_empty() {
+                let account = format!("ssh:{}:{}", parsed.host, parsed.port.unwrap_or(22));
+                platform::store_secret(&account, &pw_txt)?;
+                self.remote_ssh_use_keychain = true;
+                self.remote_ssh_password_input
+                    .update(cx, |ti, cx| ti.clear(cx));
+            }
+            self.config.remote_control.custom_ssh_use_keychain = self.remote_ssh_use_keychain;
         }
         Ok(())
     }
@@ -6986,8 +7064,33 @@ impl BresoWorkspace {
         cx.notify();
     }
 
+    pub(crate) fn dismiss_team_pickers(&mut self, cx: &mut Context<Self>) -> bool {
+        let any_open = self.workflow_picker_stage.is_some()
+            || self.workflow_model_picker.is_some()
+            || self.swarm_agent_picker
+            || self.swarm_model_picker
+            || self.swarm_role_picker.is_some()
+            || self.swarm_role_model_picker.is_some();
+        if any_open {
+            self.workflow_picker_stage = None;
+            self.workflow_model_picker = None;
+            self.swarm_agent_picker = false;
+            self.swarm_model_picker = false;
+            self.swarm_role_picker = None;
+            self.swarm_role_model_picker = None;
+            cx.notify();
+        }
+        any_open
+    }
+
     pub fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.modal = ActiveModal::None;
+        self.workflow_picker_stage = None;
+        self.workflow_model_picker = None;
+        self.swarm_agent_picker = false;
+        self.swarm_model_picker = false;
+        self.swarm_role_picker = None;
+        self.swarm_role_model_picker = None;
         self.open_context_menu = None;
         self.proxy_menu_open = false;
         self.external_menu_open = false;
@@ -7014,7 +7117,7 @@ impl BresoWorkspace {
             .map(|p| (p.id.clone(), p.name.clone()))
             .collect();
 
-        let mut sessions = self.all_session_infos();
+        let mut sessions: Vec<SessionInfo> = self.all_session_infos();
         sessions.sort_by_key(|s| match s.status {
             SessionStatus::Attention => 0,
             SessionStatus::Running => 1,
@@ -7099,7 +7202,7 @@ impl BresoWorkspace {
     /// Returns session IDs ordered exactly as rendered top-to-bottom in the Sidebar
     /// (Pinned projects -> Ungrouped projects -> Grouped projects).
     pub fn visible_sidebar_session_ids(&self) -> Vec<String> {
-        let all = self.all_session_infos();
+        let all: Vec<SessionInfo> = self.all_session_infos();
         let mut by_project: HashMap<&str, Vec<&str>> = HashMap::new();
         for s in &all {
             by_project
@@ -7249,7 +7352,9 @@ impl BresoWorkspace {
                 || self.renaming_session_id.is_some()
                 || self.adding_group)
         {
-            self.close_modal(window, cx);
+            if !self.dismiss_team_pickers(cx) {
+                self.close_modal(window, cx);
+            }
             cx.stop_propagation();
             return;
         }
@@ -7774,15 +7879,7 @@ impl Render for BresoWorkspace {
                 if let Some(run) = active_team {
                     stage = stage.child(self.render_team_detail(&run, stage_width, chrome, cx));
                 } else if self.active_session_id.is_some() {
-                    stage = stage.child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .min_h_0()
-                            .overflow_hidden()
-                            .child(self.terminal_view.clone()),
-                    );
+                    stage = stage.child(self.terminal_view.clone());
                 } else {
                     stage = stage.child(self.render_welcome_bento(chrome, cx));
                 }

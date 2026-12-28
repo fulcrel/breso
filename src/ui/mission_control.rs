@@ -632,7 +632,7 @@ impl BresoWorkspace {
         chrome: ThemeChrome,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let all_sessions = self.all_session_infos();
+        let all_sessions: Vec<SessionInfo> = self.all_session_infos();
         let running_count = all_sessions
             .iter()
             .filter(|s| s.status == SessionStatus::Running)
@@ -774,7 +774,7 @@ impl BresoWorkspace {
     ) -> impl IntoElement {
         let lang = self.config.language;
         let mono = self.font_family.as_str();
-        let all_sessions = self.all_session_infos();
+        let all_sessions: Vec<SessionInfo> = self.all_session_infos();
         let board = self.mission_board();
         let digests = self.sessions.digests(None);
         let now_ms = now_epoch_ms();

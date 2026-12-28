@@ -47,6 +47,7 @@ pub fn probe_environment(agents: &[AgentPreset]) -> DetectedEnvironment {
 
     let installed_terminals = platform::detect_installed_terminals();
     let detected_agents = resolve_detected_agents(agents, &shell, &shell_path_env, &shell_resolved);
+    let discovered_models = discover_local_models();
 
     DetectedEnvironment {
         shell,
@@ -57,6 +58,7 @@ pub fn probe_environment(agents: &[AgentPreset]) -> DetectedEnvironment {
         recommended_mode,
         installed_terminals,
         detected_agents,
+        discovered_models,
     }
 }
 
@@ -296,9 +298,243 @@ fn resolve_detected_agents(
         .collect()
 }
 
+/// Discovers real, non-secret model IDs from each CLI's local non-credential cache/config
+/// plus documented permanent CLI aliases (`sonnet`/`opus`/`haiku`, `auto`/`pro`/`flash`, etc.).
+/// Strictly NEVER reads credential/auth files or API keys.
+pub fn discover_local_models() -> HashMap<String, Vec<String>> {
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    let home = dirs::home_dir();
+
+    // 1. Codex: `$CODEX_HOME` or `~/.codex/` -> `config.toml` (model/review_model) + `models_cache.json`
+    let codex_home = std::env::var("CODEX_HOME")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| home.as_ref().map(|h| h.join(".codex")));
+    if let Some(ref ch) = codex_home {
+        let mut codex_models = Vec::new();
+        if let Ok(raw) = std::fs::read_to_string(ch.join("config.toml")) {
+            for m in parse_codex_config_models(&raw) {
+                push_unique_model(&mut codex_models, &m);
+            }
+        }
+        if let Ok(raw) = std::fs::read_to_string(ch.join("models_cache.json")) {
+            for m in parse_codex_models_cache(&raw) {
+                push_unique_model(&mut codex_models, &m);
+            }
+        }
+        if !codex_models.is_empty() {
+            out.insert("codex".to_string(), codex_models);
+        }
+    }
+
+    // 2. Claude Code: `~/.claude/settings.json` (`model` key only) + permanent official CLI aliases
+    let mut claude_models = Vec::new();
+    if let Some(ref h) = home {
+        if let Ok(raw) = std::fs::read_to_string(h.join(".claude").join("settings.json")) {
+            for m in parse_json_model_fields(&raw, &["model"]) {
+                push_unique_model(&mut claude_models, &m);
+            }
+        }
+    }
+    for alias in ["sonnet", "opus", "haiku"] {
+        push_unique_model(&mut claude_models, alias);
+    }
+    out.insert("claude".to_string(), claude_models);
+
+    // 3. Antigravity (`agy`): `~/.gemini/antigravity-cli/settings.json` (`model`) + stable aliases
+    let mut agy_models = Vec::new();
+    if let Some(ref h) = home {
+        for rel in [
+            h.join(".gemini")
+                .join("antigravity-cli")
+                .join("settings.json"),
+            h.join(".gemini").join("antigravity").join("settings.json"),
+        ] {
+            if let Ok(raw) = std::fs::read_to_string(rel) {
+                for m in parse_json_model_fields(&raw, &["model", "defaultModel"]) {
+                    push_unique_model(&mut agy_models, &m);
+                }
+            }
+        }
+    }
+    for alias in ["pro", "flash", "flash_lite"] {
+        push_unique_model(&mut agy_models, alias);
+    }
+    out.insert("agy".to_string(), agy_models);
+
+    // 4. Gemini CLI: `~/.gemini/settings.json` (`model` / `model.name`) + official CLI aliases
+    let mut gemini_models = Vec::new();
+    if let Some(ref h) = home {
+        if let Ok(raw) = std::fs::read_to_string(h.join(".gemini").join("settings.json")) {
+            for m in parse_json_model_fields(&raw, &["model"]) {
+                push_unique_model(&mut gemini_models, &m);
+            }
+        }
+    }
+    for alias in ["auto", "pro", "flash", "flash-lite"] {
+        push_unique_model(&mut gemini_models, alias);
+    }
+    out.insert("gemini".to_string(), gemini_models);
+
+    // 5. OpenCode: `~/.config/opencode/opencode.json` (`model`, `small_model`)
+    if let Some(ref h) = home {
+        let mut oc_models = Vec::new();
+        for name in ["opencode.json", "opencode.jsonc"] {
+            if let Ok(raw) = std::fs::read_to_string(h.join(".config").join("opencode").join(name))
+            {
+                for m in parse_json_model_fields(&raw, &["model", "small_model"]) {
+                    push_unique_model(&mut oc_models, &m);
+                }
+            }
+        }
+        if !oc_models.is_empty() {
+            out.insert("opencode".to_string(), oc_models);
+        }
+    }
+
+    out
+}
+
+fn push_unique_model(list: &mut Vec<String>, raw: &str) {
+    let m = raw.trim();
+    if m.is_empty()
+        || m.len() > 96
+        || m.starts_with('-')
+        || m.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return;
+    }
+    if !list.iter().any(|existing| existing == m) {
+        list.push(m.to_string());
+    }
+}
+
+fn parse_codex_config_models(toml_raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_table = false;
+    for line in toml_raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            in_table = true;
+            continue;
+        }
+        if in_table {
+            continue;
+        }
+        if let Some((key, val)) = trimmed.split_once('=') {
+            let k = key.trim();
+            if k == "model" || k == "review_model" {
+                let v = val
+                    .split('#')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_matches('"')
+                    .trim_matches('\'');
+                push_unique_model(&mut out, v);
+            }
+        }
+    }
+    out
+}
+
+fn parse_codex_models_cache(json_raw: &str) -> Vec<String> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(json_raw) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.get("models").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<(i64, String)> = Vec::new();
+    for item in arr {
+        let visibility = item
+            .get("visibility")
+            .and_then(|v| v.as_str())
+            .unwrap_or("list");
+        let supported = item
+            .get("supported_in_api")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        if visibility == "hidden" || !supported {
+            continue;
+        }
+        if let Some(slug) = item.get("slug").and_then(|v| v.as_str()) {
+            let prio = item
+                .get("priority")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(1000);
+            entries.push((prio, slug.trim().to_string()));
+        }
+    }
+    entries.sort_by_key(|(prio, _)| *prio);
+    let mut out = Vec::new();
+    for (_, slug) in entries {
+        push_unique_model(&mut out, &slug);
+    }
+    out
+}
+
+fn parse_json_model_fields(json_raw: &str, keys: &[&str]) -> Vec<String> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(json_raw) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for key in keys {
+        match val.get(*key) {
+            Some(serde_json::Value::String(s)) => push_unique_model(&mut out, s),
+            Some(serde_json::Value::Object(obj)) => {
+                if let Some(name) = obj.get("name").and_then(|v| v.as_str()) {
+                    push_unique_model(&mut out, name);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_codex_models_cache_and_config_safely() {
+        let toml = r#"
+# user comment
+model = "gpt-5.4"
+review_model = "gpt-5.4-mini"
+
+[model_providers.custom]
+model = "ignored-in-subtable"
+"#;
+        assert_eq!(
+            parse_codex_config_models(toml),
+            vec!["gpt-5.4", "gpt-5.4-mini"]
+        );
+
+        let cache = r#"{
+            "models": [
+                {"slug": "gpt-5.3-codex", "visibility": "list", "supported_in_api": true, "priority": 2},
+                {"slug": "hidden-internal", "visibility": "hidden", "supported_in_api": true, "priority": 0},
+                {"slug": "gpt-5.4", "visibility": "list", "supported_in_api": true, "priority": 1},
+                {"slug": "unsupported-x", "visibility": "list", "supported_in_api": false, "priority": 0}
+            ]
+        }"#;
+        assert_eq!(
+            parse_codex_models_cache(cache),
+            vec!["gpt-5.4", "gpt-5.3-codex"]
+        );
+
+        let gemini_settings = r#"{"model": {"name": "gemini-2.5-pro"}}"#;
+        assert_eq!(
+            parse_json_model_fields(gemini_settings, &["model"]),
+            vec!["gemini-2.5-pro"]
+        );
+    }
 
     #[test]
     fn parses_scutil_proxy_output() {

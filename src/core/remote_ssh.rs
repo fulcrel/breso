@@ -58,6 +58,14 @@ fn breso_exe_for_askpass() -> String {
         .unwrap_or_else(|| "Breso".to_string())
 }
 
+/// Configure `SSH_ASKPASS` environment variables using an explicit Keychain account identifier.
+pub fn apply_ssh_askpass_account_cmd(cmd: &mut std::process::Command, account: &str) {
+    cmd.env("SSH_ASKPASS", breso_exe_for_askpass());
+    cmd.env("SSH_ASKPASS_REQUIRE", "force");
+    cmd.env("DISPLAY", "breso:0");
+    cmd.env(SSH_ASKPASS_ACCOUNT_ENV, account);
+}
+
 /// Configure `SSH_ASKPASS` environment variables on a standard `Command` when keychain auth is enabled.
 pub fn apply_ssh_askpass_env_cmd(cmd: &mut std::process::Command, target: &WorkspaceTarget) {
     if let WorkspaceTarget::Ssh {
@@ -66,10 +74,7 @@ pub fn apply_ssh_askpass_env_cmd(cmd: &mut std::process::Command, target: &Works
     } = target
     {
         if let Some(account) = target.keychain_account() {
-            cmd.env("SSH_ASKPASS", breso_exe_for_askpass());
-            cmd.env("SSH_ASKPASS_REQUIRE", "force");
-            cmd.env("DISPLAY", "breso:0");
-            cmd.env(SSH_ASKPASS_ACCOUNT_ENV, account);
+            apply_ssh_askpass_account_cmd(cmd, &account);
         }
     }
 }
@@ -161,6 +166,12 @@ pub fn parse_ssh_target_input(raw_host: &str, raw_path: &str) -> Result<ParsedSs
             path_override = Some(decoded_path);
         } else {
             host_part = rest.trim().to_string();
+        }
+        if host_part.is_empty() {
+            return Err("SSH host is required (e.g. my-devbox or user@host)".to_string());
+        }
+        if host_part.starts_with('-') {
+            return Err("SSH host cannot start with '-'".to_string());
         }
     }
 

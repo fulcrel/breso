@@ -115,6 +115,7 @@ pub struct TerminalView {
     hovered_url: Option<HoveredUrl>,
     cmd_held: bool,
     mouse_reported_down: bool,
+    was_focused: bool,
     _dirty_watcher: Option<Task<()>>,
     context_menu: Option<TerminalContextMenu>,
     search_open: bool,
@@ -200,6 +201,7 @@ impl TerminalView {
             hovered_url: None,
             cmd_held: false,
             mouse_reported_down: false,
+            was_focused: false,
             _dirty_watcher: None,
             context_menu: None,
             search_open: false,
@@ -246,6 +248,15 @@ impl TerminalView {
         session: Option<Arc<LiveTerminalSession>>,
         cx: &mut Context<Self>,
     ) {
+        if let Some(prev) = self.session.as_ref() {
+            let switching = match session.as_ref() {
+                Some(next) => !Arc::ptr_eq(prev, next),
+                None => true,
+            };
+            if switching && self.was_focused {
+                prev.set_focused(false);
+            }
+        }
         self.session = session.clone();
         self.last_rendered_gen = 0;
         self.last_hover_cell = None;
@@ -253,6 +264,7 @@ impl TerminalView {
         self.ime_preedit.clear();
         self.hovered_url = None;
         self.mouse_reported_down = false;
+        self.was_focused = false;
         self.context_menu = None;
 
         // Event-driven dirty notifier: sleeps at 0 Hz when idle, coalesces active PTY output at 120Hz (8ms)
@@ -1900,9 +1912,9 @@ impl gpui::Element for TerminalCanvasElement {
         }
 
         // Paint cursor respecting terminal DECSCUSR cursor shape (Block / Underline / Beam)
+        let cur_x = snap_px(origin_x + (cursor.column.0 as f32) * cell_width);
+        let cur_y = snap_px(origin_y + (cursor.line.0.max(0) as f32) * cell_height);
         if show_cursor {
-            let cur_x = snap_px(origin_x + (cursor.column.0 as f32) * cell_width);
-            let cur_y = snap_px(origin_y + (cursor.line.0.max(0) as f32) * cell_height);
             if self.focused {
                 match cursor_shape {
                     CursorShape::Underline => {
@@ -1951,47 +1963,52 @@ impl gpui::Element for TerminalCanvasElement {
                     border_style: Default::default(),
                 });
             }
+        }
 
-            if !self.ime_preedit.is_empty() {
-                let run = TextRun {
-                    len: self.ime_preedit.len(),
-                    font: base_font.clone(),
-                    color: rgb_to_rgba(self.theme.fg).into(),
-                    background_color: None,
-                    underline: Some(gpui::UnderlineStyle {
-                        thickness: px(1.5),
-                        color: Some(cursor_col.into()),
-                        wavy: false,
-                    }),
-                    strikethrough: None,
-                };
-                let shaped = text_system.shape_line(
-                    SharedString::from(self.ime_preedit.clone()),
-                    font_size,
-                    &[run],
-                    None,
-                );
-                let pill_w = shaped.width + px(6.0);
-                // Clamp preedit overlay inside right viewport edge so CJK input near EOL is never clipped
-                let max_x = f32::from(bounds.origin.x + bounds.size.width - pill_w - px(4.0))
-                    .max(f32::from(bounds.origin.x) + 4.0);
-                let clamped_x = (cur_x - 2.0).min(max_x);
-                window.paint_quad(fill(
-                    Bounds::new(
-                        point(px(clamped_x), px(cur_y)),
-                        size(pill_w, px(cell_height)),
-                    ),
-                    rgba(0x1f2937ee),
-                ));
-                let _ = shaped.paint(
-                    point(px(clamped_x + 3.0), px(cur_y)),
-                    px(cell_height),
-                    gpui::TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                );
-            }
+        // Render IME preedit even when a TUI hides the hardware cursor (`\x1b[?25l`, e.g. Codex)
+        // or the viewport is scrolled up, so active/stuck composition is never invisible.
+        if self.session.is_live() && !self.ime_preedit.is_empty() {
+            let run = TextRun {
+                len: self.ime_preedit.len(),
+                font: base_font.clone(),
+                color: rgb_to_rgba(self.theme.fg).into(),
+                background_color: None,
+                underline: Some(gpui::UnderlineStyle {
+                    thickness: px(1.5),
+                    color: Some(cursor_col.into()),
+                    wavy: false,
+                }),
+                strikethrough: None,
+            };
+            let shaped = text_system.shape_line(
+                SharedString::from(self.ime_preedit.clone()),
+                font_size,
+                &[run],
+                None,
+            );
+            let pill_w = shaped.width + px(6.0);
+            // Clamp preedit overlay inside right viewport edge so CJK input near EOL is never clipped
+            let max_x = f32::from(bounds.origin.x + bounds.size.width - pill_w - px(4.0))
+                .max(f32::from(bounds.origin.x) + 4.0);
+            let max_y = f32::from(bounds.origin.y + bounds.size.height - px(cell_height + 2.0))
+                .max(f32::from(bounds.origin.y) + 2.0);
+            let clamped_x = (cur_x - 2.0).min(max_x);
+            let clamped_y = cur_y.clamp(f32::from(bounds.origin.y) + 2.0, max_y);
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(px(clamped_x), px(clamped_y)),
+                    size(pill_w, px(cell_height)),
+                ),
+                rgba(0x1f2937ee),
+            ));
+            let _ = shaped.paint(
+                point(px(clamped_x + 3.0), px(clamped_y)),
+                px(cell_height),
+                gpui::TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
         }
     }
 }
@@ -2039,7 +2056,14 @@ impl Render for TerminalView {
                 .into_any_element();
         };
 
-        let focused = self.focus_handle.is_focused(window);
+        let focused = self.focus_handle.is_focused(window) && window.is_window_active();
+        if self.was_focused != focused {
+            self.was_focused = focused;
+            if !focused && !self.ime_preedit.is_empty() {
+                self.ime_preedit.clear();
+            }
+            sess.set_focused(focused);
+        }
         let is_live = sess.is_live();
         let display_offset = sess.display_offset();
         let match_count = self.search_matches.len();
