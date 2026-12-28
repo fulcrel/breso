@@ -128,7 +128,7 @@ impl PromptInputCapture {
                     }
                 }
                 AnsiInputState::Ss3 => {
-                    if matches!(ch, 'A' | 'B' | 'C' | 'D') {
+                    if matches!(ch, 'A'..='D') {
                         self.buf.clear();
                     }
                     self.state = AnsiInputState::Normal;
